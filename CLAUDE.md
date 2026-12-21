@@ -44,7 +44,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo test -p alignwave-core --test <name>        # e.g. fasta, scoring, kernel_scalar, engine_forward
-RUSTFLAGS="-C target-feature=+simd128" cargo build -p alignwave-core -p alignwave-wasm --target wasm32-unknown-unknown
+RUSTFLAGS="-C target-feature=+simd128" cargo build -p alignwave-wasm --target wasm32-unknown-unknown   # wasm only, as in CI: building core alongside would unify features and pull in rayon
 ```
 
 Later tasks add: `wasm-pack test --node crates/alignwave-wasm`, `maturin develop -m crates/alignwave-py/Cargo.toml && pytest crates/alignwave-py/tests`, `npm --prefix web run test:e2e`.
