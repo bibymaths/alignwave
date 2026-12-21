@@ -125,8 +125,23 @@ impl DirStore {
 impl CheckpointStore for DirStore {
     fn put(&self, t: TileCoords, r: &TileResult) -> Result<()> {
         let path = self.path(t.ti, t.tj);
-        std::fs::write(&path, codec::encode(t, r))
-            .map_err(|e| AwError::Store(format!("cannot write {}: {e}", path.display())))
+        // Write to a temp file, fsync, then rename: a reader sees the old
+        // file, none, or the complete new one, never a partial tile.
+        let mut tmp_name = path.as_os_str().to_owned();
+        tmp_name.push(".tmp");
+        let tmp = PathBuf::from(tmp_name);
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&codec::encode(t, r))?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &path)
+        };
+        write().map_err(|e| {
+            // Best effort; never mask the original error.
+            let _ = std::fs::remove_file(&tmp);
+            AwError::Store(format!("cannot write {}: {e}", path.display()))
+        })
     }
     fn bottom(&self, ti: usize, tj: usize) -> Result<Boundary> {
         self.load(ti, tj).map(|r| r.bottom)
