@@ -1,0 +1,215 @@
+//! Substitution matrices (NCBI text format) with quarter-unit scores.
+
+use super::{to_units, SCALE};
+use crate::{AwError, Result};
+
+const NONE: u8 = 255;
+
+const BUILTINS: [(&str, &str); 10] = [
+    ("EDNAFULL", include_str!("../../data/matrices/EDNAFULL")),
+    ("BLOSUM45", include_str!("../../data/matrices/BLOSUM45")),
+    ("BLOSUM50", include_str!("../../data/matrices/BLOSUM50")),
+    ("BLOSUM62", include_str!("../../data/matrices/BLOSUM62")),
+    ("BLOSUM80", include_str!("../../data/matrices/BLOSUM80")),
+    ("BLOSUM90", include_str!("../../data/matrices/BLOSUM90")),
+    ("PAM30", include_str!("../../data/matrices/PAM30")),
+    ("PAM70", include_str!("../../data/matrices/PAM70")),
+    ("PAM120", include_str!("../../data/matrices/PAM120")),
+    ("PAM250", include_str!("../../data/matrices/PAM250")),
+];
+
+/// A square substitution matrix; scores are in quarter units.
+///
+/// Residue lookup is case-insensitive. `U` scores as `T` when the matrix has no
+/// `U` residue. Any other residue not in the matrix scores as the matrix's `*`
+/// row, else `N`, else `X`; if none exists it scores as the matrix minimum.
+#[derive(Debug, Clone)]
+pub struct SubstMatrix {
+    pub name: String,
+    idx: [u8; 256],
+    /// Number of real residues.
+    size: usize,
+    /// Row length of `table` (`size`, or `size + 1` with a virtual minimum slot).
+    stride: usize,
+    table: Vec<i32>,
+}
+
+impl SubstMatrix {
+    /// Load a built-in matrix by (case-insensitive) name.
+    pub fn builtin(name: &str) -> Result<SubstMatrix> {
+        let up = name.to_ascii_uppercase();
+        match BUILTINS.iter().find(|(n, _)| *n == up) {
+            Some((n, text)) => SubstMatrix::from_ncbi(n, text),
+            None => Err(AwError::InvalidInput(format!(
+                "unknown matrix '{name}'; built-in matrices: {}",
+                BUILTINS.map(|(n, _)| n).join(", ")
+            ))),
+        }
+    }
+
+    /// Parse the NCBI text format: `#` comments, a header row of residue
+    /// letters, then one row per residue (`<letter> <integers...>`). Values are
+    /// integers and are multiplied by [`SCALE`].
+    pub fn from_ncbi(name: &str, text: &str) -> Result<SubstMatrix> {
+        let perr = |line: usize, msg: String| AwError::Parse {
+            file: name.to_string(),
+            line,
+            msg,
+        };
+        let mut letters: Vec<u8> = Vec::new();
+        let mut vals: Vec<Vec<i32>> = Vec::new();
+        let mut header_line = 0;
+        for (i, raw) in text.lines().enumerate() {
+            let ln = i + 1;
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            if letters.is_empty() {
+                for t in &toks {
+                    if t.len() != 1 || !t.as_bytes()[0].is_ascii_graphic() {
+                        return Err(perr(ln, format!("bad header residue '{t}'")));
+                    }
+                    letters.push(t.as_bytes()[0].to_ascii_uppercase());
+                }
+                for (k, l) in letters.iter().enumerate() {
+                    if letters[..k].contains(l) {
+                        return Err(perr(ln, format!("duplicate residue '{}'", *l as char)));
+                    }
+                }
+                header_line = ln;
+                continue;
+            }
+            let row = vals.len();
+            if row >= letters.len() {
+                return Err(perr(ln, "more rows than header residues".into()));
+            }
+            if toks.len() != letters.len() + 1 {
+                return Err(perr(
+                    ln,
+                    format!(
+                        "row has {} values, expected {}",
+                        toks.len().saturating_sub(1),
+                        letters.len()
+                    ),
+                ));
+            }
+            if toks[0].as_bytes() != [letters[row]]
+                && toks[0].as_bytes() != [letters[row].to_ascii_lowercase()]
+            {
+                return Err(perr(
+                    ln,
+                    format!(
+                        "row label '{}' does not match header residue '{}'",
+                        toks[0], letters[row] as char
+                    ),
+                ));
+            }
+            let mut r = Vec::with_capacity(letters.len());
+            for t in &toks[1..] {
+                let v: i32 = t
+                    .parse()
+                    .map_err(|_| perr(ln, format!("not an integer: '{t}'")))?;
+                r.push(
+                    v.checked_mul(SCALE)
+                        .ok_or_else(|| perr(ln, format!("value {v} out of range")))?,
+                );
+            }
+            vals.push(r);
+        }
+        if letters.is_empty() {
+            return Err(perr(1, "no header row".into()));
+        }
+        if vals.len() != letters.len() {
+            return Err(perr(
+                header_line,
+                format!("{} rows for {} header residues", vals.len(), letters.len()),
+            ));
+        }
+        let table: Vec<i32> = vals.into_iter().flatten().collect();
+        Ok(Self::assemble(name, &letters, table))
+    }
+
+    /// Match/mismatch matrix over `alphabet` (match on identical residues).
+    pub fn simple(matches: f64, mismatch: f64, alphabet: &[u8]) -> Result<SubstMatrix> {
+        let (m, x) = (to_units(matches)?, to_units(mismatch)?);
+        let letters: Vec<u8> = alphabet.iter().map(|c| c.to_ascii_uppercase()).collect();
+        for (k, l) in letters.iter().enumerate() {
+            if letters[..k].contains(l) {
+                return Err(AwError::InvalidInput(format!(
+                    "duplicate residue '{}' in alphabet",
+                    *l as char
+                )));
+            }
+        }
+        if letters.is_empty() {
+            return Err(AwError::InvalidInput("empty alphabet".into()));
+        }
+        let n = letters.len();
+        let mut table = vec![x; n * n];
+        for i in 0..n {
+            table[i * n + i] = m;
+        }
+        Ok(Self::assemble("simple", &letters, table))
+    }
+
+    fn assemble(name: &str, letters: &[u8], table: Vec<i32>) -> SubstMatrix {
+        let n = letters.len();
+        let mut idx = [NONE; 256];
+        for (k, &l) in letters.iter().enumerate() {
+            idx[l as usize] = k as u8;
+            idx[l.to_ascii_lowercase() as usize] = k as u8;
+        }
+        // RNA alias: U scores as T when the matrix has no U.
+        if idx[b'U' as usize] == NONE && idx[b'T' as usize] != NONE {
+            idx[b'U' as usize] = idx[b'T' as usize];
+            idx[b'u' as usize] = idx[b'T' as usize];
+        }
+        let fallback = b"*NX".iter().map(|c| idx[*c as usize]).find(|&i| i != NONE);
+        let (stride, table, unknown) = match fallback {
+            Some(f) => (n, table, f),
+            None => {
+                // Virtual extra slot scoring the matrix minimum.
+                let min = table.iter().copied().min().unwrap_or(0);
+                let s = n + 1;
+                let mut t = vec![min; s * s];
+                for i in 0..n {
+                    t[i * s..i * s + n].copy_from_slice(&table[i * n..(i + 1) * n]);
+                }
+                (s, t, n as u8)
+            }
+        };
+        for v in idx.iter_mut() {
+            if *v == NONE {
+                *v = unknown;
+            }
+        }
+        SubstMatrix {
+            name: name.to_string(),
+            idx,
+            size: n,
+            stride,
+            table,
+        }
+    }
+
+    /// Score of aligning `a` with `b`, in quarter units.
+    #[inline]
+    pub fn score(&self, a: u8, b: u8) -> i32 {
+        let (i, j) = (self.idx[a as usize] as usize, self.idx[b as usize] as usize);
+        self.table[i * self.stride + j]
+    }
+
+    /// Row/column index of a residue (unknown residues map to the fallback
+    /// slot). The index may equal `size()` for the virtual minimum slot.
+    #[inline]
+    pub fn index(&self, a: u8) -> u8 {
+        self.idx[a as usize]
+    }
+
+    /// Number of residues in the matrix.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+}

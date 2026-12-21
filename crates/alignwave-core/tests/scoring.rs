@@ -1,0 +1,104 @@
+use alignwave_core::*;
+
+#[test]
+fn blosum62_values() {
+    let m = SubstMatrix::builtin("blosum62").unwrap();
+    assert_eq!(m.score(b'W', b'W'), 11 * 4);
+    assert_eq!(m.score(b'A', b'R'), -4);
+}
+#[test]
+fn ednafull_values() {
+    let m = SubstMatrix::builtin("EDNAFULL").unwrap();
+    assert_eq!(m.score(b'A', b'A'), 5 * 4);
+    assert_eq!(m.score(b'A', b'T'), -4 * 4);
+    assert_eq!(m.score(b'U', b'A'), m.score(b'T', b'A'));
+}
+#[test]
+fn matches_rust_bio() {
+    let m = SubstMatrix::builtin("PAM250").unwrap();
+    for a in b"ARNDCQEGHILKMFPSTWYV" {
+        for b in b"ARNDCQEGHILKMFPSTWYV" {
+            assert_eq!(m.score(*a, *b), bio::scores::pam250(*a, *b) * 4);
+        }
+    }
+}
+#[test]
+fn quarter_units() {
+    assert_eq!(GapModel::new(-10.0, -0.5).unwrap().extend, -2);
+    assert!(GapModel::new(-10.0, -0.3).is_err());
+}
+#[test]
+fn all_builtins_load() {
+    for n in [
+        "EDNAFULL", "BLOSUM45", "BLOSUM50", "BLOSUM62", "BLOSUM80", "BLOSUM90", "PAM30", "PAM70",
+        "PAM120", "PAM250",
+    ] {
+        SubstMatrix::builtin(n).unwrap();
+    }
+}
+#[test]
+fn to_units_values_and_errors() {
+    assert_eq!(to_units(-0.25).unwrap(), -1);
+    assert_eq!(from_units(-6), -1.5);
+    for bad in [0.3, f64::NAN, f64::INFINITY] {
+        match to_units(bad) {
+            Err(AwError::InvalidInput(m)) => assert!(m.contains("multiple of 0.25"), "{m}"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+}
+#[test]
+fn positive_gaps_rejected() {
+    assert!(GapModel::new(1.0, -1.0).is_err());
+    assert!(GapModel::new(-1.0, 0.5).is_err());
+    assert_eq!(
+        GapModel::linear(-2.0).unwrap(),
+        GapModel {
+            open: -8,
+            extend: -8
+        }
+    );
+}
+#[test]
+fn from_ncbi_rejects_ragged() {
+    let ragged = "   A  C\nA  1 -1\nC -1\n";
+    assert!(matches!(
+        SubstMatrix::from_ncbi("bad", ragged),
+        Err(AwError::Parse { .. })
+    ));
+    let nonsquare = "   A  C\nA  1 -1\n";
+    assert!(matches!(
+        SubstMatrix::from_ncbi("bad", nonsquare),
+        Err(AwError::Parse { .. })
+    ));
+}
+#[test]
+fn unknown_residue_fallback() {
+    // BLOSUM62 has '*' (-4): '@' and 'J' are unknown.
+    let b = SubstMatrix::builtin("BLOSUM62").unwrap();
+    assert_eq!(b.score(b'J', b'A'), -4 * 4);
+    assert_eq!(b.score(b'@', b'@'), b.score(b'*', b'*'));
+    // EDNAFULL has no '*' but has N: unknown scores as N.
+    let e = SubstMatrix::builtin("EDNAFULL").unwrap();
+    assert_eq!(e.score(b'Z', b'A'), e.score(b'N', b'A'));
+    assert_eq!(e.score(b'Z', b'A'), -2 * 4);
+    // No fallback row: matrix minimum.
+    let s = SubstMatrix::simple(1.0, -1.0, b"ACGT").unwrap();
+    assert_eq!(s.score(b'Z', b'A'), -4);
+    assert_eq!(s.score(b'A', b'A'), 4);
+}
+#[test]
+fn simple_u_is_own_residue() {
+    let m = SubstMatrix::simple(1.0, -1.0, b"ACGTU").unwrap();
+    assert_eq!(m.score(b'U', b'T'), -4);
+    assert_eq!(m.score(b'U', b'U'), 4);
+    let t = SubstMatrix::simple(1.0, -1.0, b"ACGT").unwrap();
+    assert_eq!(t.score(b'U', b'T'), 4);
+    assert!(SubstMatrix::simple(1.0, -0.3, b"ACGT").is_err());
+}
+#[test]
+fn defaults() {
+    assert_eq!(default_matrix(Alphabet::Dna), "EDNAFULL");
+    assert_eq!(default_matrix(Alphabet::Rna), "EDNAFULL");
+    assert_eq!(default_matrix(Alphabet::Protein), "BLOSUM62");
+}
