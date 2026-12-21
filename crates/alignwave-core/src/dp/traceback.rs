@@ -87,7 +87,7 @@ impl TileView {
     ) -> Result<TileView> {
         let (ti, tj) = ((i - 1) / s.grid.tile, (j - 1) / s.grid.tile);
         assert!(
-            mask.map_or(true, |mk| mk.computed(ti, tj)),
+            mask.is_none_or(|mk| mk.computed(ti, tj)),
             "traceback entered skipped tile ({ti},{tj}) at cell ({i},{j})"
         );
         let (cells, top, left) = recompute_view(p, s, store, mask, ti, tj)?;
@@ -221,8 +221,8 @@ pub fn traceback_masked(
             match p.mode {
                 Mode::Global | Mode::Lcs => {
                     // Forced moves along row 0 / col 0 back to the corner.
-                    ops.extend(std::iter::repeat(Op::Up).take(i));
-                    ops.extend(std::iter::repeat(Op::Left).take(j));
+                    ops.extend(std::iter::repeat_n(Op::Up, i));
+                    ops.extend(std::iter::repeat_n(Op::Left, j));
                     i = 0;
                     j = 0;
                 }

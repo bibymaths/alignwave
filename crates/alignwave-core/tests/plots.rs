@@ -15,9 +15,9 @@ use std::time::Instant;
 use alignwave_core::msa::{run_msa, GapGrid, MsaOptions, MsaResult};
 use alignwave_core::plots::{
     blocks_comparison, builder_comparison, conservation_track, dendrogram, dp_heatmap,
-    gap_grid_surface, identity_heatmap, lod_mosaic, method_comparison, msa_plots, palette_json,
-    refine_trace, residue_support_panel, style, substitution_heatmap, LodMosaic, PlotFormat,
-    PlotSet,
+    gap_grid_surface, identity_heatmap, identity_order, lod_mosaic, method_comparison, msa_plots,
+    palette_json, refine_trace, residue_support_panel, style, substitution_heatmap, LodMosaic,
+    PlotFormat, PlotSet, IDENTITY_CELLS_MAX_SEQS,
 };
 use alignwave_core::*;
 
@@ -41,7 +41,11 @@ struct Pair {
     global: PairwiseResult,
     local: PairwiseResult,
     lcs: PairwiseResult,
+    /// Mosaic of the Global run.
     mosaic: LodMosaic,
+    /// Mosaics of the Local and Lcs runs.
+    local_mosaic: LodMosaic,
+    lcs_mosaic: LodMosaic,
     _dir: tempfile::TempDir,
 }
 
@@ -73,8 +77,13 @@ fn pair() -> &'static Pair {
             n: b.seq.len(),
             tile: PAIR_TILE,
         };
-        let store = DirStore::new(root.join(&global.run_id)).unwrap();
-        let mosaic = lod_mosaic(&store, grid).unwrap();
+        let mosaic_of = |r: &PairwiseResult| {
+            let store = DirStore::new(root.join(&r.run_id)).unwrap();
+            lod_mosaic(&store, grid, None).unwrap()
+        };
+        let mosaic = mosaic_of(&global);
+        let local_mosaic = mosaic_of(&local);
+        let lcs_mosaic = mosaic_of(&lcs);
         Pair {
             a,
             b,
@@ -83,6 +92,8 @@ fn pair() -> &'static Pair {
             local,
             lcs,
             mosaic,
+            local_mosaic,
+            lcs_mosaic,
             _dir: dir,
         }
     })
@@ -186,9 +197,33 @@ fn check_all(name: &str, render: impl Fn(&[PlotFormat]) -> Result<PlotSet>) {
 #[test]
 fn dp_heatmap_renders_with_path() {
     let p = pair();
-    check_all("dp_heatmap", |f| {
-        dp_heatmap(&p.mosaic, &p.global.path, "prot3 vs prot4", f)
+    check_all("dp_heatmap_global", |f| {
+        dp_heatmap(&p.mosaic, &p.global.path, Mode::Global, "prot3 vs prot4", f)
     });
+}
+
+#[test]
+fn one_dp_heatmap_per_mode() {
+    let p = pair();
+    for (mo, r) in [
+        (&p.mosaic, &p.global),
+        (&p.local_mosaic, &p.local),
+        (&p.lcs_mosaic, &p.lcs),
+    ] {
+        let name = format!("dp_heatmap_{}", r.mode.name());
+        let set = dp_heatmap(mo, &r.path, r.mode, &name, PDF_SVG).unwrap();
+        check(&set, &name, false);
+    }
+    // SemiGlobal: the name only depends on the mode.
+    let set = dp_heatmap(
+        &p.mosaic,
+        &p.global.path,
+        Mode::SemiGlobal,
+        "s",
+        &[PlotFormat::Svg],
+    )
+    .unwrap();
+    assert_eq!(set.files[0].0, "plots/dp_heatmap_semiglobal.svg");
 }
 
 #[test]
@@ -223,16 +258,149 @@ fn lod_mosaic_rejects_missing_tiles() {
         n: 40,
         tile: 16,
     };
-    assert!(lod_mosaic(&MemStore::new(), grid).is_err());
+    assert!(lod_mosaic(&MemStore::new(), grid, None).is_err());
+}
+
+/// A stored tile whose only content is its LOD grid.
+fn lod_tile(store: &MemStore, grid: TileGrid, ti: usize, tj: usize, lod: Vec<i32>) {
+    let t = grid.coords(ti, tj);
+    let r = TileResult {
+        lod,
+        ..Default::default()
+    };
+    store.put(t, &r).unwrap();
+}
+
+/// LOD value of bin `(r, c)` of tile `(ti, tj)`, quarter units.
+fn lod_value(ti: usize, tj: usize, r: usize, c: usize) -> i32 {
+    (1000 * ti + 100 * tj + 10 * r + c) as i32 * 4
+}
+
+#[test]
+fn lod_mosaic_exact_values_and_bins() {
+    // m = 40, n = 20, tile 32: tile rows of 32 and 8 rows (16 and 8 bins),
+    // one tile column of 20 columns (16 bins).
+    let grid = TileGrid {
+        m: 40,
+        n: 20,
+        tile: 32,
+    };
+    let store = MemStore::new();
+    let shape = [(16, 16), (8, 16)];
+    for (ti, &(gh, gw)) in shape.iter().enumerate() {
+        let mut lod: Vec<i32> = (0..gh * gw)
+            .map(|k| lod_value(ti, 0, k / gw, k % gw))
+            .collect();
+        if ti == 1 {
+            lod[5] = NEG_INF; // no finite H: NaN
+        }
+        lod_tile(&store, grid, ti, 0, lod);
+    }
+    let mo = lod_mosaic(&store, grid, None).unwrap();
+    assert_eq!((mo.rows, mo.cols, mo.m, mo.n), (24, 16, 40, 20));
+    // Full tile of 32 rows in 16 bins: bin b starts at local row 2b.
+    // Edge tile of 8 rows in 8 bins: one row per bin, from row 33.
+    let mut rows: Vec<usize> = (0..16).map(|b| 1 + 2 * b).collect();
+    rows.extend(33..=40);
+    assert_eq!(mo.row_start, rows);
+    // 20 columns in 16 bins: bin b starts at ceil(20 b / 16).
+    assert_eq!(
+        mo.col_start,
+        [1, 3, 4, 5, 6, 8, 9, 10, 11, 13, 14, 15, 16, 18, 19, 20]
+    );
+    for r in 0..24 {
+        for c in 0..16 {
+            let (ti, lr) = if r < 16 { (0, r) } else { (1, r - 16) };
+            let got = mo.values[r * 16 + c];
+            if ti == 1 && lr == 0 && c == 5 {
+                assert!(got.is_nan());
+            } else {
+                assert_eq!(got, (1000 * ti + 10 * lr + c) as f32, "bin ({r},{c})");
+            }
+        }
+    }
+}
+
+#[test]
+fn lod_mosaic_with_band_mask() {
+    // 4 x 4 tiles of 16; a band of +-5 diagonals computes only tiles with
+    // |ti - tj| <= 1; the others are never stored and become NaN.
+    let grid = TileGrid {
+        m: 64,
+        n: 64,
+        tile: 16,
+    };
+    let mask = dp::TileMask::band(grid, -5, 5);
+    let store = MemStore::new();
+    let mut skipped = 0;
+    for ti in 0..4 {
+        for tj in 0..4 {
+            if mask.computed(ti, tj) {
+                let lod = (0..256)
+                    .map(|k| lod_value(ti, tj, k / 16, k % 16))
+                    .collect();
+                lod_tile(&store, grid, ti, tj, lod);
+            } else {
+                skipped += 1;
+            }
+        }
+    }
+    assert!(skipped > 0);
+    let mo = lod_mosaic(&store, grid, Some(&mask)).unwrap();
+    assert_eq!((mo.rows, mo.cols), (64, 64));
+    for r in 0..64 {
+        for c in 0..64 {
+            let (ti, tj) = (r / 16, c / 16);
+            let v = mo.values[r * 64 + c];
+            if mask.computed(ti, tj) {
+                assert_eq!(v, lod_value(ti, tj, r % 16, c % 16) as f32 / 4.0);
+            } else {
+                assert!(v.is_nan(), "skipped tile ({ti},{tj}) must be NaN");
+            }
+        }
+    }
+    // Without the mask the skipped tiles are missing: a store error.
+    assert!(matches!(
+        lod_mosaic(&store, grid, None),
+        Err(AwError::Store(_))
+    ));
+    // A mask of another grid is InvalidInput.
+    let other = dp::TileMask::all(TileGrid {
+        m: 16,
+        n: 16,
+        tile: 16,
+    });
+    assert!(matches!(
+        lod_mosaic(&store, grid, Some(&other)),
+        Err(AwError::InvalidInput(_))
+    ));
+    // The masked mosaic renders (NaN bins grey).
+    let path = dp::Path {
+        start: (0, 0),
+        end: (64, 64),
+        ops: vec![dp::Op::Diag; 64],
+    };
+    check(
+        &dp_heatmap(&mo, &path, Mode::Global, "banded", PDF_SVG).unwrap(),
+        "dp_heatmap_global",
+        false,
+    );
 }
 
 #[test]
 fn residue_support_panel_renders() {
     let p = pair();
     let rep = residue_support(&p.global, &p.a.seq, &p.b.seq, &p.opts, None, 5).unwrap();
+    assert!(rep.rows.iter().any(|r| r.gap_proximity > 0));
     check_all("residue_support", |f| {
         residue_support_panel(&rep.rows, "residue support", f)
     });
+    // Both panels: the scores and the gap proximity.
+    let set = residue_support_panel(&rep.rows, "residue support", &[PlotFormat::Svg]).unwrap();
+    let svg = svg_text(&set, "residue_support");
+    for text in ["dp_score", "local_support", "gap proximity"] {
+        assert!(svg.contains(text), "missing {text}");
+    }
 }
 
 #[test]
@@ -377,10 +545,162 @@ fn formats_are_deduplicated_in_fixed_order() {
 #[test]
 fn titles_are_escaped() {
     let r = msa_result();
-    let set = refine_trace(&r.refine_trace, "a < b & \"c\"", PDF_SVG).unwrap();
-    check(&set, "refine_trace", false);
-    let set = dendrogram(r, "a < b & \"c\"", PDF_SVG).unwrap();
-    check(&set, "dendrogram", false);
+    let title = "a < b & \"c\" \u{1}";
+    for (name, set) in [
+        (
+            "refine_trace",
+            refine_trace(&r.refine_trace, title, PDF_SVG).unwrap(),
+        ),
+        ("dendrogram", dendrogram(r, title, PDF_SVG).unwrap()),
+    ] {
+        check(&set, name, false);
+        let svg = svg_text(&set, name);
+        assert!(svg.contains("a &lt; b &amp;"), "{name}: title not escaped");
+        assert_parses(&svg, name);
+    }
+}
+
+fn svg_text(set: &PlotSet, name: &str) -> String {
+    String::from_utf8(file(set, &format!("plots/{name}.svg")).to_vec()).unwrap()
+}
+
+/// `svg` is well-formed XML.
+fn assert_parses(svg: &str, name: &str) {
+    if let Err(e) = roxmltree::Document::parse(svg) {
+        panic!("{name}: SVG is not well-formed: {e}");
+    }
+}
+
+#[test]
+fn control_characters_in_ids_are_cleaned() {
+    let mut r = msa_result().clone();
+    r.msa.ids[0] = "seq\u{1}<&\"x".into();
+    let set = identity_heatmap(&r, "ids", PDF_SVG).unwrap();
+    check(&set, "identity_heatmap", false);
+    let svg = svg_text(&set, "identity_heatmap");
+    assert_parses(&svg, "identity_heatmap");
+    assert!(svg.contains("&lt;"));
+    assert!(!svg.contains('\u{1}'));
+    // The whole MSA set renders too (the dendrogram labels the same id).
+    let all = msa_plots(&r, PDF_SVG).unwrap();
+    for (path, bytes) in &all.files {
+        if path.ends_with(".svg") {
+            assert_parses(std::str::from_utf8(bytes).unwrap(), path);
+        }
+    }
+    // Block-set and method names too.
+    let none: &[Block] = &[Block {
+        a_start: 0,
+        b_start: 0,
+        len: 5,
+        identity: 1.0,
+    }];
+    let set = blocks_comparison(&[("m\u{1}<", none)], "t\u{2}", PDF_SVG).unwrap();
+    assert_parses(&svg_text(&set, "blocks_comparison"), "blocks_comparison");
+}
+
+/// A 3-taxon tree `((2, 0), 1)`: leaf order 2, 0, 1 (input order 0, 1, 2).
+fn tree_201() -> msa::Tree {
+    let node = |children: Option<(usize, usize)>, leaf: Option<usize>| msa::TreeNode {
+        children,
+        leaf,
+        branch_len: 0.1,
+    };
+    msa::Tree {
+        nodes: vec![
+            node(None, Some(0)),
+            node(None, Some(1)),
+            node(None, Some(2)),
+            node(Some((2, 0)), None),
+            node(Some((3, 1)), None),
+        ],
+    }
+}
+
+#[test]
+fn identity_heatmap_follows_the_guide_tree() {
+    let mut r = msa_result().clone();
+    assert_eq!(r.msa.ids.len(), 3);
+    r.tree = tree_201();
+    assert_eq!(identity_order(&r), [2, 0, 1]);
+    let svg = svg_text(
+        &identity_heatmap(&r, "ordered", &[PlotFormat::Svg]).unwrap(),
+        "identity_heatmap",
+    );
+    // The x tick labels come in domain order.
+    let pos = |id: &str| svg.find(&format!(">{id}<")).unwrap();
+    let (a, b, c) = (pos(&r.msa.ids[2]), pos(&r.msa.ids[0]), pos(&r.msa.ids[1]));
+    assert!(a < b && b < c, "x labels not in tree order");
+    // The dendrogram draws its leaves in the same order, top to bottom.
+    let d = svg_text(
+        &dendrogram(&r, "t", &[PlotFormat::Svg]).unwrap(),
+        "dendrogram",
+    );
+    let dp = |id: &str| d.find(&format!(">{id}<")).unwrap();
+    assert!(dp(&r.msa.ids[2]) < dp(&r.msa.ids[0]) && dp(&r.msa.ids[0]) < dp(&r.msa.ids[1]));
+    // A tree that does not cover the ids, or no tree: input order.
+    r.tree.nodes.clear();
+    assert_eq!(identity_order(&r), [0, 1, 2]);
+    r.tree = tree_201();
+    r.msa.ids.push("extra".into());
+    assert_eq!(identity_order(&r), [0, 1, 2, 3]);
+}
+
+#[test]
+fn identity_heatmap_rasters_above_128_sequences() {
+    let n = IDENTITY_CELLS_MAX_SEQS + 2;
+    let mut r = msa_result().clone();
+    r.msa.ids = (0..n).map(|k| format!("s{k}")).collect();
+    r.msa.rows = vec![b"A".to_vec(); n];
+    r.tree.nodes.clear();
+    r.identity = (0..n)
+        .map(|i| {
+            (0..n)
+                .map(|j| {
+                    if i == j {
+                        1.0
+                    } else {
+                        ((i * j) % 10) as f64 / 10.0
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    r.identity[1][2] = f64::NAN;
+    let set = identity_heatmap(&r, "many", ALL).unwrap();
+    check(&set, "identity_heatmap", true);
+    let svg = svg_text(&set, "identity_heatmap");
+    assert_parses(&svg, "identity_heatmap");
+    assert_eq!(embedded_png_size(&svg), (n as u32, n as u32));
+    // Labels are thinned to every ceil(130 / 40) = 4th sequence.
+    assert!(svg.contains(">s0<") && svg.contains(">s4<"));
+    assert!(!svg.contains(">s1<") && !svg.contains(">s3<"));
+    // At 128 sequences it stays a charton heatmap (no raster).
+    let k = IDENTITY_CELLS_MAX_SEQS;
+    r.msa.ids.truncate(k);
+    r.msa.rows.truncate(k);
+    r.identity.truncate(k);
+    r.identity.iter_mut().for_each(|row| row.truncate(k));
+    r.identity[1][2] = 0.5;
+    let svg = svg_text(
+        &identity_heatmap(&r, "128", &[PlotFormat::Svg]).unwrap(),
+        "identity_heatmap",
+    );
+    assert!(!svg.contains("data:image/png"));
+}
+
+/// Width and height of the PNG embedded in `svg` (from its IHDR chunk).
+fn embedded_png_size(svg: &str) -> (u32, u32) {
+    use base64::Engine;
+    let start = svg.find("data:image/png;base64,").expect("embedded PNG") + 22;
+    let end = start + svg[start..].find('"').unwrap();
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(&svg[start..end])
+        .unwrap();
+    assert!(png.starts_with(PNG_MAGIC));
+    assert_eq!(&png[12..16], b"IHDR");
+    let be = |k: usize| u32::from_be_bytes(png[k..k + 4].try_into().unwrap());
+    (be(16), be(20))
 }
 
 // ---------- degenerate data ----------
@@ -403,7 +723,9 @@ fn empty_inputs_give_valid_plots() {
         ops: vec![],
     };
     let empty = LodMosaic::uniform(0, 0, vec![]).unwrap();
-    no_data("dp_heatmap", |f| dp_heatmap(&empty, &path, "empty", f));
+    no_data("dp_heatmap_local", |f| {
+        dp_heatmap(&empty, &path, Mode::Local, "empty", f)
+    });
     no_data("residue_support", |f| {
         residue_support_panel(&[], "empty", f)
     });
@@ -548,7 +870,7 @@ fn mosaic_and_path_validation() {
         ops: vec![dp::Op::Diag; 4],
     };
     assert!(matches!(
-        dp_heatmap(&mo, &off, "t", PDF_SVG),
+        dp_heatmap(&mo, &off, Mode::Global, "t", PDF_SVG),
         Err(AwError::InvalidInput(_))
     ));
     // NaN cells (no data) are fine.
@@ -559,8 +881,8 @@ fn mosaic_and_path_validation() {
         ops: vec![dp::Op::Diag; 2],
     };
     check(
-        &dp_heatmap(&nan, &p, "nan", PDF_SVG).unwrap(),
-        "dp_heatmap",
+        &dp_heatmap(&nan, &p, Mode::Global, "nan", PDF_SVG).unwrap(),
+        "dp_heatmap_global",
         false,
     );
 }
@@ -613,9 +935,14 @@ fn dp_heatmap_10k_mosaic_under_5s() {
         ops,
     };
     let t = Instant::now();
-    let set = dp_heatmap(&mo, &path, "10k x 10k", ALL).unwrap();
+    let set = dp_heatmap(&mo, &path, Mode::Global, "10k x 10k", ALL).unwrap();
     let dt = t.elapsed();
     eprintln!("dp_heatmap of a {n} x {n} mosaic (PDF + SVG + PNG): {dt:?}");
-    check(&set, "dp_heatmap", true);
+    check(&set, "dp_heatmap_global", true);
+    // Max-pooled to 512 x 512 bins: the embedded raster is 512 x 512.
+    assert_eq!(
+        embedded_png_size(&svg_text(&set, "dp_heatmap_global")),
+        (512, 512)
+    );
     assert!(dt.as_secs_f64() < 5.0, "10k mosaic took {dt:?}");
 }

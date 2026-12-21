@@ -63,7 +63,7 @@ fn random_seq(alpha: &[u8], len: usize, next: &mut impl FnMut() -> u64) -> Vec<u
 fn mutate(s: &[u8], alpha: &[u8], every: u64, next: &mut impl FnMut() -> u64) -> Vec<u8> {
     s.iter()
         .map(|&c| {
-            if next() % every == 0 {
+            if next().is_multiple_of(every) {
                 alpha[(next() % alpha.len() as u64) as usize]
             } else {
                 c

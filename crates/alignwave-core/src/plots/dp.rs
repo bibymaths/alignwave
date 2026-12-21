@@ -2,11 +2,11 @@
 //! max-pooled to at most [`HEATMAP_MAX_BINS`] squared bins, with the
 //! alignment path on top.
 
-use super::style::{self, rgb, viridis};
-use super::svg::{label, ticks, Anchor, Svg};
+use super::style;
+use super::svg::{colour_bar, heat_png, label, ticks, Anchor, Svg};
 use super::{finish, finish_no_data, formats, PlotFormat, PlotSet};
 use crate::dp::types::LOD_MAX;
-use crate::dp::{CheckpointStore, Op, Path, TileGrid, NEG_INF};
+use crate::dp::{CheckpointStore, Mode, Op, Path, TileGrid, TileMask, NEG_INF};
 use crate::{AwError, Result, SCALE};
 
 /// Side cap of the heatmap raster: [`dp_heatmap`] max-pools a larger
@@ -126,11 +126,25 @@ fn bin_starts(len: usize) -> Vec<usize> {
 /// first DP row / column of each bin. Values are converted to reported
 /// units; a value at or below `NEG_INF / 2` (no finite H) becomes `NaN`.
 ///
+/// `mask` is the run's [`TileMask`] for a masked (banded) run, `None` for
+/// a full run. Tiles the mask skipped are never read from `store`; their
+/// bins are `NaN` (no data).
+///
+/// Anchored pairwise runs ([`crate::PairwiseResult::windows`]) have one
+/// tile grid per window and no single grid over the whole DP, so they have
+/// no mosaic and no [`dp_heatmap`]; composing the windows' mosaics is not
+/// implemented.
+///
 /// A grid with `m == 0` or `n == 0` gives an empty mosaic. Errors:
-/// `InvalidInput` for `tile == 0`; a store error (a tile that was never
-/// stored, as in a masked or windowed run, included) is returned as is; a
-/// stored LOD of the wrong length is [`AwError::Store`].
-pub fn lod_mosaic(store: &dyn CheckpointStore, grid: TileGrid) -> Result<LodMosaic> {
+/// `InvalidInput` for `tile == 0` or a mask that does not fit `grid`; a
+/// store error for a tile that should be there (never stored, unreadable)
+/// is returned as is; a stored LOD of the wrong length is
+/// [`AwError::Store`].
+pub fn lod_mosaic(
+    store: &dyn CheckpointStore,
+    grid: TileGrid,
+    mask: Option<&TileMask>,
+) -> Result<LodMosaic> {
     if grid.tile == 0 {
         return Err(AwError::InvalidInput("LOD mosaic: tile size 0".into()));
     }
@@ -139,6 +153,14 @@ pub fn lod_mosaic(store: &dyn CheckpointStore, grid: TileGrid) -> Result<LodMosa
     } else {
         (grid.tiles_r(), grid.tiles_c())
     };
+    if let Some(mk) = mask {
+        if (tr, tc) != (0, 0) && !mk.fits(grid) {
+            return Err(AwError::InvalidInput(format!(
+                "LOD mosaic: mask is {:?} tiles, grid is {tr} x {tc}",
+                mk.shape()
+            )));
+        }
+    }
     let side = |count: usize, len: usize| {
         let mut starts = Vec::new();
         let mut offs = Vec::with_capacity(count);
@@ -156,6 +178,9 @@ pub fn lod_mosaic(store: &dyn CheckpointStore, grid: TileGrid) -> Result<LodMosa
     let mut values = vec![f32::NAN; rows * cols];
     for ti in 0..tr {
         for tj in 0..tc {
+            if mask.is_some_and(|mk| !mk.computed(ti, tj)) {
+                continue; // skipped: its bins stay NaN
+            }
             let t = grid.coords(ti, tj);
             let (gh, gw) = (t.height().min(LOD_MAX), t.width().min(LOD_MAX));
             let lod = store.lod(ti, tj)?;
@@ -188,10 +213,13 @@ pub fn lod_mosaic(store: &dyn CheckpointStore, grid: TileGrid) -> Result<LodMosa
     })
 }
 
-/// Max-pool `mo` to at most `HEATMAP_MAX_BINS` per side: pooled row `p` of
-/// `R` takes the maximum over mosaic rows `p * rows / R .. (p + 1) * rows /
-/// R` (likewise columns), ignoring NaN (all NaN gives NaN).
-fn pool(mo: &LodMosaic) -> (usize, usize, Vec<f32>) {
+/// Max-pool `mo` to at most `HEATMAP_MAX_BINS` per side. Mosaic row `r`
+/// goes to pooled row `r * R / rows` (`R = min(rows, 512)`), so pooled row
+/// `p` takes the maximum over mosaic rows `ceil(p * rows / R) ..
+/// ceil((p + 1) * rows / R)` (likewise columns), ignoring NaN; a block
+/// that is all NaN stays NaN. A side of at most 512 bins passes through
+/// unchanged.
+pub(crate) fn pool(mo: &LodMosaic) -> (usize, usize, Vec<f32>) {
     let pr = mo.rows.min(HEATMAP_MAX_BINS);
     let pc = mo.cols.min(HEATMAP_MAX_BINS);
     if (pr, pc) == (mo.rows, mo.cols) {
@@ -264,27 +292,11 @@ fn lattice(path: &Path, m: usize, n: usize) -> Result<Vec<(usize, usize)>> {
     Ok(out)
 }
 
-fn png_of(rows: usize, cols: usize, vals: &[f32], lo: f32, hi: f32) -> Result<Vec<u8>> {
-    let mut pm = resvg::tiny_skia::Pixmap::new(cols as u32, rows as u32)
-        .ok_or_else(|| AwError::Plot("DP heatmap: empty raster".into()))?;
-    let span = hi - lo;
-    for (px, &v) in pm.data_mut().chunks_exact_mut(4).zip(vals) {
-        let t = if v.is_nan() {
-            f64::NAN
-        } else if span > 0.0 {
-            ((v - lo) / span) as f64
-        } else {
-            0.5
-        };
-        let c = viridis(t);
-        px.copy_from_slice(&[c[0], c[1], c[2], 255]);
-    }
-    pm.encode_png()
-        .map_err(|e| AwError::Plot(format!("DP heatmap raster: {e}")))
-}
-
 /// Heatmap of the DP matrix (the LOD max H of each bin) with `path`
-/// overlaid. File `plots/dp_heatmap.<ext>`.
+/// overlaid. File `plots/dp_heatmap_<mode>.<ext>`, `<mode>` one of
+/// `global`, `local`, `semiglobal`, `lcs` ([`Mode::name`]): one heatmap per
+/// alignment mode. `mode` is the mode of the run `lod` and `path` come
+/// from; it names the file and nothing else.
 ///
 /// `lod` is the mosaic of the run ([`lod_mosaic`]); `path` its alignment
 /// path in DP lattice coordinates (`start` to `end`, `0..=m x 0..=n`).
@@ -306,14 +318,16 @@ fn png_of(rows: usize, cols: usize, vals: &[f32], lo: f32, hi: f32) -> Result<Ve
 pub fn dp_heatmap(
     lod: &LodMosaic,
     path: &Path,
+    mode: Mode,
     title: &str,
     fmts: &[PlotFormat],
 ) -> Result<PlotSet> {
-    const NAME: &str = "dp_heatmap";
+    let name = format!("dp_heatmap_{}", mode.name());
+    let name = name.as_str();
     formats(fmts)?;
     lod.validate()?;
     if lod.rows == 0 || lod.cols == 0 {
-        return finish_no_data(NAME, title, fmts);
+        return finish_no_data(name, title, fmts);
     }
     let pts = lattice(path, lod.m, lod.n)?;
     let (pr, pc, pooled) = pool(lod);
@@ -324,7 +338,7 @@ pub fn dp_heatmap(
             (a.min(v), b.max(v))
         });
     let finite = lo <= hi;
-    let png = png_of(pr, pc, &pooled, lo, hi)?;
+    let png = heat_png(pr, pc, &pooled, lo, hi)?;
 
     // Plot area: aspect of the mosaic inside a 520 x 520 box.
     let boxs = 520.0;
@@ -377,57 +391,97 @@ pub fn dp_heatmap(
         s.polyline(&line, style::OVERLAY, 1.5);
     }
 
-    // Colour bar.
-    let (bx, bw) = (left + pw + 24.0, 16.0);
-    let steps = 64;
-    for k in 0..steps {
-        let t = 1.0 - (k as f64 + 0.5) / steps as f64;
-        let c = if finite {
-            viridis(t)
-        } else {
-            rgb(style::MISSING)
-        };
-        let y = top + ph * k as f64 / steps as f64;
-        s.rect(bx, y, bw, ph / steps as f64 + 0.5, &style::hex(c), None);
-    }
-    s.rect(bx, top, bw, ph, "none", Some(style::INK));
-    if finite {
-        for (v, y) in [(hi, top), (lo, top + ph)] {
-            s.text(
-                bx + bw + 6.0,
-                y + 4.0,
-                &label(v as f64),
-                11.0,
-                Anchor::Start,
-                0.0,
-            );
-        }
-        let mid = (lo + hi) / 2.0;
-        s.text(
-            bx + bw + 6.0,
-            top + ph / 2.0 + 4.0,
-            &label(mid as f64),
-            11.0,
-            Anchor::Start,
-            0.0,
-        );
-    } else {
-        s.text(
-            bx + bw + 6.0,
-            top + 4.0,
-            "no data",
-            11.0,
-            Anchor::Start,
-            0.0,
-        );
-    }
-    s.text(
-        bx + bw / 2.0,
-        top + ph + 24.0,
+    colour_bar(
+        &mut s,
+        left + pw + 24.0,
+        top,
+        ph,
+        finite.then_some((lo as f64, hi as f64)),
         "max H",
-        11.0,
-        Anchor::Middle,
-        0.0,
     );
-    finish(NAME, s.finish(), fmts)
+    finish(name, s.finish(), fmts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Brute-force pooling with the documented ceil-based ranges.
+    fn pooled_by_ranges(mo: &LodMosaic) -> Vec<f32> {
+        let (pr, pc) = (mo.rows.min(512), mo.cols.min(512));
+        let range = |p: usize, len: usize, out: usize| {
+            ((p * len).div_ceil(out), ((p + 1) * len).div_ceil(out))
+        };
+        let mut out = Vec::new();
+        for p in 0..pr {
+            for q in 0..pc {
+                let (r0, r1) = range(p, mo.rows, pr);
+                let (c0, c1) = range(q, mo.cols, pc);
+                let mut best = f32::NAN;
+                for r in r0..r1 {
+                    for c in c0..c1 {
+                        let v = mo.values[r * mo.cols + c];
+                        if !v.is_nan() && (best.is_nan() || v > best) {
+                            best = v;
+                        }
+                    }
+                }
+                out.push(best);
+            }
+        }
+        out
+    }
+
+    fn same(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| (x.is_nan() && y.is_nan()) || x == y)
+    }
+
+    #[test]
+    fn pool_1030_rows_by_7_cols() {
+        let (rows, cols) = (1030, 7);
+        let values: Vec<f32> = (0..rows * cols)
+            .map(|k| {
+                let (r, c) = (k / cols, k % cols);
+                // Rows 202 and 203 are exactly pooled row 100: all NaN.
+                if (r + c) % 5 == 0 || r == 202 || r == 203 {
+                    f32::NAN
+                } else {
+                    (r * 10 + c) as f32
+                }
+            })
+            .collect();
+        let mo = LodMosaic::uniform(rows, cols, values).unwrap();
+        let (pr, pc, got) = pool(&mo);
+        assert_eq!((pr, pc), (512, 7));
+        assert!(same(&got, &pooled_by_ranges(&mo)));
+        // Pooled row 0 is mosaic rows 0..3: column 1 holds 1, 11, 21.
+        assert_eq!(got[1], 21.0);
+        // Column 0, rows 0..3: row 0 is NaN ((0 + 0) % 5), so max(10, 20).
+        assert_eq!(got[0], 20.0);
+        // Pooled row 100 = mosaic rows 202..204, all NaN: stays NaN.
+        assert!((0..7).all(|c| got[100 * 7 + c].is_nan()));
+        // The last pooled row is mosaic rows 1028..1030; in column 6 row
+        // 1029 is NaN ((1029 + 6) % 5 == 0), so the max is row 1028.
+        assert_eq!(got[511 * 7 + 6], 1028.0 * 10.0 + 6.0);
+    }
+
+    #[test]
+    fn pool_passes_small_sides_through() {
+        let values: Vec<f32> = (0..300 * 7)
+            .map(|k| if k % 11 == 0 { f32::NAN } else { k as f32 })
+            .collect();
+        let mo = LodMosaic::uniform(300, 7, values.clone()).unwrap();
+        let (pr, pc, got) = pool(&mo);
+        assert_eq!((pr, pc), (300, 7));
+        assert!(same(&got, &values));
+        // Wide: 3 x 1500 pools columns only.
+        let values: Vec<f32> = (0..3 * 1500).map(|k| k as f32).collect();
+        let mo = LodMosaic::uniform(3, 1500, values).unwrap();
+        let (pr, pc, got) = pool(&mo);
+        assert_eq!((pr, pc), (3, 512));
+        assert!(same(&got, &pooled_by_ranges(&mo)));
+    }
 }

@@ -622,11 +622,11 @@ pub(crate) fn try_anchored(
                 match (la, lb) {
                     (0, 0) => {}
                     (l, 0) => {
-                        ops.extend(std::iter::repeat(Op::Up).take(l));
+                        ops.extend(std::iter::repeat_n(Op::Up, l));
                         sum += gap_cost(gaps, l) as i64;
                     }
                     (0, l) => {
-                        ops.extend(std::iter::repeat(Op::Left).take(l));
+                        ops.extend(std::iter::repeat_n(Op::Left, l));
                         sum += gap_cost(gaps, l) as i64;
                     }
                     _ => {
@@ -641,7 +641,7 @@ pub(crate) fn try_anchored(
                     full.fill_row(anc.qpos + d, anc.tpos + d, &mut x);
                     sum += x[0] as i64;
                 }
-                ops.extend(std::iter::repeat(Op::Diag).take(anc.len));
+                ops.extend(std::iter::repeat_n(Op::Diag, anc.len));
                 ci = anc.qpos + anc.len;
                 cj = anc.tpos + anc.len;
             }

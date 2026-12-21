@@ -121,8 +121,8 @@ pub fn full_dp(
             match mode {
                 Mode::Global | Mode::Lcs => {
                     // Forced moves along row 0 / col 0 back to the corner.
-                    ops.extend(std::iter::repeat(Op::Up).take(i));
-                    ops.extend(std::iter::repeat(Op::Left).take(j));
+                    ops.extend(std::iter::repeat_n(Op::Up, i));
+                    ops.extend(std::iter::repeat_n(Op::Left, j));
                     i = 0;
                     j = 0;
                 }

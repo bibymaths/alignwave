@@ -9,12 +9,12 @@
 //!
 //! | function | `<name>` | data | drawn by |
 //! |---|---|---|---|
-//! | [`dp_heatmap`] | `dp_heatmap` | [`LodMosaic`] + DP [`Path`](crate::dp::Path) | direct SVG |
-//! | [`residue_support_panel`] | `residue_support` | `&[SupportRow]` | charton |
+//! | [`dp_heatmap`] | `dp_heatmap_<mode>` (`global`, `local`, `semiglobal`, `lcs`) | [`LodMosaic`] + DP [`Path`](crate::dp::Path) + [`Mode`](crate::Mode) | direct SVG |
+//! | [`residue_support_panel`] | `residue_support` | `&[SupportRow]` | charton (two panels) |
 //! | [`blocks_comparison`] | `blocks_comparison` | `&[(&str, &[Block])]` | charton |
 //! | [`method_comparison`] | `method_comparison` | [`crate::compare_methods`] rows | charton |
 //! | [`substitution_heatmap`] | `substitution_heatmap` | [`crate::substitution_counts`] | charton |
-//! | [`identity_heatmap`] | `identity_heatmap` | `&MsaResult` | charton |
+//! | [`identity_heatmap`] | `identity_heatmap` | `&MsaResult` | charton; direct SVG raster above 128 sequences |
 //! | [`dendrogram`] | `dendrogram` | `&MsaResult` | direct SVG |
 //! | [`conservation_track`] | `conservation` | `MsaResult::conservation` | charton |
 //! | [`gap_grid_surface`] | `gap_grid` | `&GapGrid` | charton |
@@ -22,6 +22,12 @@
 //! | [`refine_trace`] | `refine_trace` | `MsaResult::refine_trace` | charton |
 //!
 //! [`msa_plots`] renders all six MSA plots of one result.
+//!
+//! Labels: every user-derived label (sequence ids, block-set and method
+//! names, titles) goes through one cleaning step that turns control
+//! characters (NCBI's Ctrl-A, for one) into spaces, so that no input can
+//! make a file that is not well-formed XML; charton and the direct-SVG
+//! writer then XML-escape it.
 //!
 //! Formats: `fmts` is a set. It is deduplicated and the files come in the
 //! fixed order PDF, SVG, PNG; PNG is produced only when [`PlotFormat::Png`]
@@ -54,7 +60,14 @@
 //!   20 MB of SVG for the 512 x 512 bins below), so the heatmap is one
 //!   embedded PNG image (nearest-neighbour sampled) with the path, axes
 //!   and colour bar drawn as SVG.
+//! - [`identity_heatmap`] above [`IDENTITY_CELLS_MAX_SEQS`] (128) sequences,
+//!   or with a non-finite identity: the same raster machinery.
 //! - The "no data" plots.
+//!
+//! Category order: charton 0.10 ignores explicit discrete domains on its
+//! rect mark and orders categories by first appearance in the data (first
+//! y category at the bottom), so every plot emits its rows in the order it
+//! wants on the axes.
 //!
 //! [`gap_grid_surface`] draws the grid surface as a heatmap (open x extend,
 //! coloured by SP): charton has no 3D surface.
@@ -107,7 +120,7 @@ use resvg::usvg;
 pub use self::dp::{dp_heatmap, lod_mosaic, LodMosaic, HEATMAP_MAX_BINS};
 pub use self::msa::{
     builder_comparison, conservation_track, dendrogram, gap_grid_surface, identity_heatmap,
-    msa_plots, refine_trace,
+    identity_order, msa_plots, refine_trace, IDENTITY_CELLS_MAX_SEQS,
 };
 pub use self::pair::{
     blocks_comparison, method_comparison, residue_support_panel, substitution_heatmap,
@@ -280,7 +293,43 @@ pub(crate) fn finish_chart(
     let svg = chart
         .with_size(WIDTH, HEIGHT)
         .configure_theme(theme)
-        .with_title(title)
+        .with_title(clean_label(title))
+        .to_svg()
+        .map_err(charton_err)?;
+    finish(name, svg, fmts)
+}
+
+/// A user-derived label (sequence id, method or block-set name, title) made
+/// safe for every output: each control character (Unicode `Cc`: C0, DEL,
+/// C1, e.g. NCBI's Ctrl-A id separator) and each XML 1.0 non-character
+/// (U+FFFE, U+FFFF) becomes a space. XML special characters are kept;
+/// charton and the direct-SVG writer escape them. Every plot passes its
+/// labels and its title through this before drawing.
+pub(crate) fn clean_label(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() || c == '\u{FFFE}' || c == '\u{FFFF}' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Finish a charton page of several panels: shared theme, size, title,
+/// then the files. Each panel should carry [`theme`] too.
+pub(crate) fn finish_composition(
+    name: &str,
+    page: Composition,
+    title: &str,
+    fmts: &[PlotFormat],
+) -> Result<PlotSet> {
+    formats(fmts)?;
+    let svg = page
+        .with_size(WIDTH, HEIGHT + 160)
+        .configure_theme(theme)
+        .with_title(clean_label(title))
         .to_svg()
         .map_err(charton_err)?;
     finish(name, svg, fmts)

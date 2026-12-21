@@ -25,6 +25,18 @@ pub enum Mode {
     Lcs,
 }
 
+impl Mode {
+    /// Lower-case name: `"global"`, `"local"`, `"semiglobal"` or `"lcs"`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Global => "global",
+            Mode::Local => "local",
+            Mode::SemiGlobal => "semiglobal",
+            Mode::Lcs => "lcs",
+        }
+    }
+}
+
 /// One alignment column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Op {

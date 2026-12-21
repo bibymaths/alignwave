@@ -1,27 +1,32 @@
 //! Pairwise plots, drawn by charton.
 
 use charton::prelude::*;
-use charton::scale::ScaleDomain;
 
-use super::{finish_chart, finish_no_data, formats, style, ChartonResult, PlotFormat, PlotSet};
+use super::{
+    clean_label, finish_chart, finish_composition, finish_no_data, formats, style, ChartonResult,
+    PlotFormat, PlotSet,
+};
 use crate::align::AlignStats;
 use crate::analysis::{Block, SupportRow};
 use crate::Result;
 
-/// Distinct labels for `names`: a repeated name gets ` (2)`, ` (3)`, ...
-/// in order, so categorical axes never merge two inputs.
+/// Distinct, [`clean_label`]ed labels for `names`: a label already taken
+/// gets the first free suffix ` (2)`, ` (3)`, ... in order, so categorical
+/// axes never merge two inputs (even when a name already ends in ` (2)`).
 pub(crate) fn unique_labels(names: &[String]) -> Vec<String> {
-    let mut seen: std::collections::BTreeMap<&str, usize> = Default::default();
+    let mut used: std::collections::BTreeSet<String> = Default::default();
     names
         .iter()
         .map(|n| {
-            let k = seen.entry(n.as_str()).or_insert(0);
-            *k += 1;
-            if *k == 1 {
-                n.clone()
-            } else {
-                format!("{n} ({k})")
+            let n = clean_label(n);
+            let mut cand = n.clone();
+            let mut k = 1;
+            while used.contains(&cand) {
+                k += 1;
+                cand = format!("{n} ({k})");
             }
+            used.insert(cand.clone());
+            cand
         })
         .collect()
 }
@@ -36,16 +41,22 @@ fn residue_label(b: u8) -> String {
     }
 }
 
-/// Per-residue support profile of sequence `a`: `dp_score` and
-/// `local_support` against `a_pos` (two lines, Okabe–Ito colours), and a
-/// point at `dp_score` for every residue `in_strong_block`. File
-/// `plots/residue_support.<ext>`.
+/// Per-residue support profile of sequence `a`, in two panels sharing the
+/// x axis (`a_pos`, 0-based). File `plots/residue_support.<ext>`.
+///
+/// - Top panel: `dp_score` and `local_support` as two lines (Okabe–Ito
+///   colours, reported score units), and a point at `dp_score` for every
+///   residue `in_strong_block`.
+/// - Bottom panel: `gap_proximity` (the number of gap columns within
+///   `window` columns of the residue's column) as a line on its own y axis,
+///   unscaled: 0 to `2 * window` counts.
 ///
 /// `rows` is [`crate::SupportReport::rows`]. Non-finite scores (residues
-/// outside the aligned region or in gap columns) are left out, so a line
-/// joins the finite values on either side of a gap. No finite score at all
-/// (no rows, or an empty Local path whose rows are all NaN) gives the "no
-/// data" plot.
+/// outside the aligned region or in gap columns) are left out of the top
+/// panel, so a line joins the finite values on either side of a gap; the
+/// bottom panel has every row (0 outside the aligned region). No finite
+/// score at all (no rows, or an empty Local path whose rows are all NaN)
+/// gives the "no data" plot.
 pub fn residue_support_panel(
     rows: &[SupportRow],
     title: &str,
@@ -79,7 +90,7 @@ pub fn residue_support_panel(
         .plot()?
         .encode((alt::x("position"), alt::y("score"), alt::color("series")))
         .plot()?;
-    let mut chart: LayeredChart = lines.into();
+    let mut upper: LayeredChart = lines.into();
     let strong: Vec<&SupportRow> = rows
         .iter()
         .filter(|r| r.in_strong_block && r.dp_score.is_finite())
@@ -103,12 +114,41 @@ pub fn residue_support_panel(
             .configure_point(|p| p.with_color(style::OKABE_ITO[3]).with_size(2.5))
             .encode((alt::x("position"), alt::y("score")))
             .plot()?;
-        chart = chart.and(pts);
+        upper = upper.and(pts);
     }
-    let chart = chart
-        .with_x_label("position in a (0-based)")
+    let upper = upper
+        .configure_theme(super::theme)
+        .with_show_x_axis(false)
         .with_y_label("score (points = strong block)");
-    finish_chart(NAME, chart, title, fmts)
+    let ds = Dataset::new()
+        .with_column(
+            "position",
+            rows.iter().map(|r| r.a_pos as f64).collect::<Vec<_>>(),
+        )
+        .plot()?
+        .with_column(
+            "gap proximity",
+            rows.iter()
+                .map(|r| r.gap_proximity as f64)
+                .collect::<Vec<_>>(),
+        )
+        .plot()?;
+    let lower = Chart::build(ds)
+        .plot()?
+        .mark_line()
+        .plot()?
+        .configure_line(|l| l.with_color(style::OKABE_ITO[6]))
+        .encode((alt::x("position"), alt::y("gap proximity")))
+        .plot()?
+        .configure_theme(super::theme)
+        .with_x_label("position in a (0-based)")
+        .with_y_label("gap proximity");
+    let page = Composition::vconcat((upper, lower))
+        .with_row_height(0, TrackSize::fill(2.0))
+        .with_row_height(1, TrackSize::fill(1.0))
+        .with_align(Align::Each)
+        .with_row_spacing(8.0);
+    finish_composition(NAME, page, title, fmts)
 }
 
 /// Conserved blocks of several alignments of the same pair, one row per
@@ -118,8 +158,10 @@ pub fn residue_support_panel(
 ///
 /// `sets` is `(method name, blocks)` per alignment, e.g. the
 /// [`crate::conserved_blocks`] of a Global, a Local and an Lcs result; rows
-/// keep the order of `sets` (a repeated name gets a ` (2)` suffix). No
-/// blocks in any set (or no sets) gives the "no data" plot.
+/// keep the order of `sets`, the first at the bottom (a repeated name gets
+/// a ` (2)` suffix; names are cleaned of control characters). A set with
+/// no blocks has no row. No blocks in any set (or no sets) gives the "no
+/// data" plot.
 pub fn blocks_comparison(
     sets: &[(&str, &[Block])],
     title: &str,
@@ -152,7 +194,7 @@ pub fn blocks_comparison(
         .plot()?
         .configure_rule(|r| r.with_stroke_width(10.0))
         .encode((
-            alt::x("method").with_domain(ScaleDomain::Discrete(names)),
+            alt::x("method"),
             alt::y("start"),
             alt::y2("end"),
             alt::color("method"),
@@ -215,11 +257,7 @@ pub fn method_comparison(
         .plot()?
         .mark_bar()
         .plot()?
-        .encode((
-            alt::x("method").with_domain(ScaleDomain::Discrete(labels)),
-            alt::y("percent"),
-            alt::color("metric"),
-        ))
+        .encode((alt::x("method"), alt::y("percent"), alt::color("metric")))
         .plot()?
         .with_x_label("method: score")
         .with_y_label("percent of alignment columns");
@@ -258,7 +296,6 @@ pub fn substitution_heatmap(
             v.push(*table.get(&(a, b)).unwrap_or(&0) as f64);
         }
     }
-    let labels: Vec<String> = res.iter().map(|&r| residue_label(r)).collect();
     let ds = Dataset::new()
         .with_column("a", xa)
         .plot()?
@@ -270,11 +307,7 @@ pub fn substitution_heatmap(
         .plot()?
         .mark_rect()
         .plot()?
-        .encode((
-            alt::x("a").with_domain(ScaleDomain::Discrete(labels.clone())),
-            alt::y("b").with_domain(ScaleDomain::Discrete(labels)),
-            alt::color("count"),
-        ))
+        .encode((alt::x("a"), alt::y("b"), alt::color("count")))
         .plot()?
         .with_x_label("residue in a")
         .with_y_label("residue in b");

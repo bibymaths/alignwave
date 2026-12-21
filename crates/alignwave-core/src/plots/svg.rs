@@ -5,9 +5,11 @@
 
 use std::fmt::Write as _;
 
-use super::style::{FONT_STACK, INK};
+use super::style::{hex, viridis, FONT_STACK, INK, MISSING};
+use crate::{AwError, Result};
 
-/// Escape `s` for SVG text and attribute values.
+/// Escape `s` for SVG text and attribute values (XML escaping only; run
+/// user-derived text through [`super::clean_label`] first).
 pub(crate) fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -17,8 +19,6 @@ pub(crate) fn esc(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            // Control characters are not allowed in XML 1.0.
-            c if (c as u32) < 0x20 && c != '\t' && c != '\n' && c != '\r' => out.push(' '),
             c => out.push(c),
         }
     }
@@ -148,7 +148,7 @@ impl Svg {
             num(y),
             num(size),
             anchor.css(),
-            esc(s)
+            esc(&super::clean_label(s))
         );
     }
 
@@ -203,13 +203,19 @@ pub(crate) fn ticks(lo: f64, hi: f64, n: usize) -> Vec<f64> {
 }
 
 /// Tick label: an integer without decimals, otherwise up to three
-/// significant decimals with trailing zeros removed.
+/// decimals with trailing zeros removed; never `-0`.
 pub(crate) fn label(v: f64) -> String {
-    if v == v.round() && v.abs() < 1e15 {
+    let s = if v == v.round() && v.abs() < 1e15 {
         format!("{}", v as i64)
     } else {
         let s = format!("{v:.3}");
         s.trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    // Never "-0" (from -0.0004 and the like).
+    if s == "-0" {
+        "0".into()
+    } else {
+        s
     }
 }
 
@@ -227,4 +233,113 @@ pub(crate) fn no_data(title: &str) -> String {
     );
     s.text(320.0, 190.0, "no data", 14.0, Anchor::Middle, 0.0);
     s.finish()
+}
+
+/// RGBA PNG of a `rows x cols` row-major grid, one pixel per value,
+/// coloured by viridis over `lo..=hi`; NaN is [`super::style::MISSING`], and
+/// a constant range (`lo == hi`) is drawn at the middle of the ramp.
+pub(crate) fn heat_png(
+    rows: usize,
+    cols: usize,
+    vals: &[f32],
+    lo: f32,
+    hi: f32,
+) -> Result<Vec<u8>> {
+    let mut pm = resvg::tiny_skia::Pixmap::new(cols as u32, rows as u32)
+        .ok_or_else(|| AwError::Plot("heatmap: empty raster".into()))?;
+    let span = hi - lo;
+    for (px, &v) in pm.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(vals) {
+        let t = if v.is_nan() {
+            f64::NAN
+        } else if span > 0.0 {
+            ((v - lo) / span) as f64
+        } else {
+            0.5
+        };
+        let c = viridis(t);
+        px.copy_from_slice(&[c[0], c[1], c[2], 255]);
+    }
+    pm.encode_png()
+        .map_err(|e| AwError::Plot(format!("heatmap raster: {e}")))
+}
+
+/// Vertical viridis colour bar `16` wide at `(x, top)`, `h` high, with
+/// `caption` below it. `range` is the `(lo, hi)` of the colours; `None`
+/// (no finite value) draws a grey bar labelled "no data", and `lo == hi` a
+/// solid bar (the colour [`heat_png`] uses) with one label.
+pub(crate) fn colour_bar(
+    s: &mut Svg,
+    x: f64,
+    top: f64,
+    h: f64,
+    range: Option<(f64, f64)>,
+    caption: &str,
+) {
+    let w = 16.0;
+    let tx = x + w + 6.0;
+    match range {
+        Some((lo, hi)) if hi > lo => {
+            let steps = 64;
+            for k in 0..steps {
+                let t = 1.0 - (k as f64 + 0.5) / steps as f64;
+                let y = top + h * k as f64 / steps as f64;
+                s.rect(x, y, w, h / steps as f64 + 0.5, &hex(viridis(t)), None);
+            }
+            for (v, y) in [(hi, top), ((lo + hi) / 2.0, top + h / 2.0), (lo, top + h)] {
+                s.text(tx, y + 4.0, &label(v), 11.0, Anchor::Start, 0.0);
+            }
+        }
+        Some((v, _)) => {
+            s.rect(x, top, w, h, &hex(viridis(0.5)), None);
+            s.text(tx, top + h / 2.0 + 4.0, &label(v), 11.0, Anchor::Start, 0.0);
+        }
+        None => {
+            s.rect(x, top, w, h, MISSING, None);
+            s.text(tx, top + 4.0, "no data", 11.0, Anchor::Start, 0.0);
+        }
+    }
+    s.rect(x, top, w, h, "none", Some(INK));
+    s.text(
+        x + w / 2.0,
+        top + h + 24.0,
+        caption,
+        11.0,
+        Anchor::Middle,
+        0.0,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_never_negative_zero() {
+        assert_eq!(label(-0.0), "0");
+        assert_eq!(label(-0.0004), "0");
+        assert_eq!(label(-0.25), "-0.25");
+        assert_eq!(label(3.0), "3");
+        assert_eq!(num(-0.001), "0.00");
+    }
+
+    #[test]
+    fn clean_label_drops_controls_only() {
+        assert_eq!(
+            super::super::clean_label("a\u{1}b<&\"\u{7f}\u{85}"),
+            "a b<&\"  "
+        );
+        assert_eq!(esc("a<&\"'>"), "a&lt;&amp;&quot;&apos;&gt;");
+    }
+
+    #[test]
+    fn unique_labels_find_a_free_suffix() {
+        let names: Vec<String> = ["a", "a (2)", "a", "a", "b\u{1}"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            super::super::pair::unique_labels(&names),
+            ["a", "a (2)", "a (3)", "a (4)", "b "]
+        );
+    }
 }

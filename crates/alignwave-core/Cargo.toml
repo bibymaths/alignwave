@@ -54,6 +54,10 @@ insta = "1"
 # 1-thread pools in tests/msa_tree.rs (thread-count independence).
 rayon = "1"
 bio = "2"
+# Well-formedness checks of plot SVGs and decoding their embedded PNGs in
+# tests/plots.rs (both already in the tree through usvg / image).
+roxmltree = "0.20"
+base64 = "0.22"
 proptest = "1"
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 # Reference index in benches/fm.rs only (docs/fmindex-choice.md); not used by

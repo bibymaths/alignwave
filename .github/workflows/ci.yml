@@ -28,6 +28,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
+  # The workspace rust-version (Cargo.toml). `cargo +1.90` overrides
+  # rust-toolchain.toml (channel stable). 1.90 is the lowest that builds:
+  # charton 0.10 uses const f64::round (stable in 1.90) and the bio
+  # dev-dependency's ordered-float 5.5 declares rust-version 1.90.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +1.90 check --workspace --all-targets
+
   test:
     strategy:
       fail-fast: false

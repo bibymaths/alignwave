@@ -3,23 +3,66 @@
 //! refinement trace.
 
 use charton::prelude::*;
-use charton::scale::ScaleDomain;
 
 use super::pair::unique_labels;
-use super::svg::{label, ticks, Anchor, Svg};
+use super::svg::{colour_bar, heat_png, label, ticks, Anchor, Svg};
 use super::{
     finish, finish_chart, finish_no_data, formats, style, ChartonResult, PlotFormat, PlotSet,
 };
 use crate::msa::{Builder, GapGrid, MsaResult};
 use crate::{from_units, AwError, Result};
 
+/// Above this many sequences [`identity_heatmap`] draws a raster image
+/// instead of one charton cell per pair.
+pub const IDENTITY_CELLS_MAX_SEQS: usize = 128;
+
+/// The order of the sequences (taxon indices into `r.msa.ids`) on both axes
+/// of [`identity_heatmap`]: the guide tree's leaves top to bottom as
+/// [`dendrogram`] draws them (depth-first, left child first). Input order
+/// `0..n` when the tree is empty or malformed, or its leaves are not
+/// exactly the `n` ids once each.
+pub fn identity_order(r: &MsaResult) -> Vec<usize> {
+    let n = r.msa.ids.len();
+    let input: Vec<usize> = (0..n).collect();
+    if r.tree.nodes.is_empty() {
+        return input;
+    }
+    let Ok((_, leaves)) = layout(r) else {
+        return input;
+    };
+    let taxa: Vec<usize> = leaves
+        .iter()
+        .map(|&k| r.tree.nodes[k].leaf.expect("leaf"))
+        .collect();
+    let mut sorted = taxa.clone();
+    sorted.sort_unstable();
+    if sorted == input {
+        taxa
+    } else {
+        input
+    }
+}
+
 /// Percent identity of every pair of sequences of the final MSA
-/// (`r.identity`, as 0–100 %), ids on both axes in input order. File
-/// `plots/identity_heatmap.<ext>`.
+/// (`r.identity`, as 0–100 %, viridis over the range of the finite
+/// values). File `plots/identity_heatmap.<ext>`.
 ///
-/// Repeated ids get a ` (2)` suffix. No sequences gives the "no data"
-/// plot; a single sequence gives a one-cell heatmap. `InvalidInput` unless
-/// `r.identity` is `n x n` for the `n = r.msa.ids.len()` ids.
+/// Both axes list the sequences in guide-tree order ([`identity_order`]):
+/// the first leaf of the dendrogram is the top row and the left column.
+/// Ids are cleaned of control characters and repeated ids get a ` (2)`
+/// suffix.
+///
+/// Up to [`IDENTITY_CELLS_MAX_SEQS`] (128) sequences with finite identities
+/// it is a charton heatmap with every id as a tick label. Above 128
+/// sequences, or when any identity is not finite, it is drawn as one
+/// embedded raster image (one pixel per pair, nearest-neighbour sampled,
+/// non-finite values in [`style::MISSING`]) with a colour bar, and the tick
+/// labels are thinned to at most 40 per axis (every `ceil(n / 40)`-th
+/// sequence).
+///
+/// No sequences gives the "no data" plot; a single sequence gives a
+/// one-cell heatmap. `InvalidInput` unless `r.identity` is `n x n` for the
+/// `n = r.msa.ids.len()` ids.
 pub fn identity_heatmap(r: &MsaResult, title: &str, fmts: &[PlotFormat]) -> Result<PlotSet> {
     const NAME: &str = "identity_heatmap";
     formats(fmts)?;
@@ -32,13 +75,22 @@ pub fn identity_heatmap(r: &MsaResult, title: &str, fmts: &[PlotFormat]) -> Resu
     if n == 0 {
         return finish_no_data(NAME, title, fmts);
     }
-    let ids = unique_labels(&r.msa.ids);
+    let order = identity_order(r);
+    let all = unique_labels(&r.msa.ids);
+    let ids: Vec<String> = order.iter().map(|&t| all[t].clone()).collect();
+    let finite = r.identity.iter().flatten().all(|v| v.is_finite());
+    if n > IDENTITY_CELLS_MAX_SEQS || !finite {
+        return identity_raster(r, &order, &ids, title, fmts);
+    }
+    // charton orders the categories of a rect mark by first appearance
+    // (it ignores explicit domains) and draws the first y category at the
+    // bottom: rows go out last leaf first, columns first leaf first.
     let (mut x, mut y, mut v) = (Vec::new(), Vec::new(), Vec::new());
-    for (i, row) in r.identity.iter().enumerate() {
-        for (j, &val) in row.iter().enumerate() {
-            x.push(ids[j].clone());
-            y.push(ids[i].clone());
-            v.push(if val.is_finite() { val * 100.0 } else { 0.0 });
+    for (pi, &i) in order.iter().enumerate().rev() {
+        for (pj, &j) in order.iter().enumerate() {
+            x.push(ids[pj].clone());
+            y.push(ids[pi].clone());
+            v.push(r.identity[i][j] * 100.0);
         }
     }
     let ds = Dataset::new()
@@ -53,14 +105,82 @@ pub fn identity_heatmap(r: &MsaResult, title: &str, fmts: &[PlotFormat]) -> Resu
         .mark_rect()
         .plot()?
         .encode((
-            alt::x("sequence").with_domain(ScaleDomain::Discrete(ids.clone())),
-            alt::y("versus").with_domain(ScaleDomain::Discrete(ids)),
+            alt::x("sequence"),
+            alt::y("versus"),
             alt::color("identity %"),
         ))
         .plot()?
-        .with_x_label("sequence")
-        .with_y_label("sequence");
+        .with_x_label("sequence (guide-tree order)")
+        .with_y_label("sequence (guide-tree order)");
     finish_chart(NAME, chart, title, fmts)
+}
+
+/// The raster form of [`identity_heatmap`].
+fn identity_raster(
+    r: &MsaResult,
+    order: &[usize],
+    ids: &[String],
+    title: &str,
+    fmts: &[PlotFormat],
+) -> Result<PlotSet> {
+    let n = order.len();
+    let vals: Vec<f32> = order
+        .iter()
+        .flat_map(|&i| {
+            order
+                .iter()
+                .map(move |&j| (r.identity[i][j] * 100.0) as f32)
+        })
+        .collect();
+    let (lo, hi) = vals
+        .iter()
+        .filter(|v| v.is_finite())
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| {
+            (a.min(v), b.max(v))
+        });
+    let range = (lo <= hi).then_some((lo as f64, hi as f64));
+    let png = heat_png(n, n, &vals, lo, hi)?;
+    let step = n.div_ceil(40);
+    let chars = ids
+        .iter()
+        .step_by(step)
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(32) as f64;
+    let side = 560.0;
+    let (left, top) = (40.0 + 6.5 * chars, 56.0);
+    let width = left + side + 120.0;
+    let height = top + side + 40.0 + 6.5 * chars;
+    let short = |s: &String| -> String {
+        if s.chars().count() > 32 {
+            s.chars().take(31).chain(['…']).collect()
+        } else {
+            s.clone()
+        }
+    };
+    let mut s = Svg::new(width, height);
+    s.title(title);
+    s.png(left, top, side, side, &png);
+    s.rect(left, top, side, side, "none", Some(style::INK));
+    let cell = side / n as f64;
+    for k in (0..n).step_by(step) {
+        let c = (k as f64 + 0.5) * cell;
+        s.line(left - 4.0, top + c, left, top + c, style::INK, 1.0);
+        s.text(
+            left - 6.0,
+            top + c + 3.5,
+            &short(&ids[k]),
+            10.0,
+            Anchor::End,
+            0.0,
+        );
+        let (x, y) = (left + c, top + side);
+        s.line(x, y, x, y + 4.0, style::INK, 1.0);
+        s.text(x + 3.5, y + 8.0, &short(&ids[k]), 10.0, Anchor::End, -90.0);
+    }
+    colour_bar(&mut s, left + side + 24.0, top, side, range, "identity %");
+    finish("identity_heatmap", s.finish(), fmts)
 }
 
 /// One node of the laid-out tree.
@@ -282,7 +402,8 @@ pub fn conservation_track(
 /// SP score (reported units) over gap extend (across) and gap open (down),
 /// both ascending. File `plots/gap_grid.<ext>`.
 ///
-/// Points the search skipped (`i64::MIN`) are left blank. charton has no 3D
+/// Points the search skipped (`i64::MIN`) are drawn in charton's
+/// missing-value grey (`#808080`). charton has no 3D
 /// surface, hence the heatmap. An empty grid, or one whose points were all
 /// skipped, gives the "no data" plot; `MsaResult::grid == None` has no
 /// grid to pass ([`msa_plots`] then leaves this plot out). `InvalidInput`
@@ -299,17 +420,18 @@ pub fn gap_grid_surface(grid: &GapGrid, title: &str, fmts: &[PlotFormat]) -> Res
     }
     let ol = unique_labels(&grid.open.iter().map(|&v| label(v)).collect::<Vec<_>>());
     let el = unique_labels(&grid.extend.iter().map(|&v| label(v)).collect::<Vec<_>>());
+    // Every grid point is a cell, so charton's first-appearance category
+    // order is ascending on both axes; a skipped point has no value and is
+    // drawn in charton's missing-value grey.
     let (mut x, mut y, mut v) = (Vec::new(), Vec::new(), Vec::new());
     for (o, row) in grid.sp.iter().enumerate() {
         for (e, &sp) in row.iter().enumerate() {
-            if sp != i64::MIN {
-                x.push(el[e].clone());
-                y.push(ol[o].clone());
-                v.push(from_units(sp));
-            }
+            x.push(el[e].clone());
+            y.push(ol[o].clone());
+            v.push((sp != i64::MIN).then(|| from_units(sp)));
         }
     }
-    if v.is_empty() {
+    if v.iter().all(Option::is_none) {
         return finish_no_data(NAME, title, fmts);
     }
     let ds = Dataset::new()
@@ -323,11 +445,7 @@ pub fn gap_grid_surface(grid: &GapGrid, title: &str, fmts: &[PlotFormat]) -> Res
         .plot()?
         .mark_rect()
         .plot()?
-        .encode((
-            alt::x("extend").with_domain(ScaleDomain::Discrete(el)),
-            alt::y("open").with_domain(ScaleDomain::Discrete(ol)),
-            alt::color("SP score"),
-        ))
+        .encode((alt::x("extend"), alt::y("open"), alt::color("SP score")))
         .plot()?
         .with_x_label("gap extend")
         .with_y_label("gap open");
@@ -372,11 +490,7 @@ pub fn builder_comparison(
         .plot()?
         .mark_bar()
         .plot()?
-        .encode((
-            alt::x("builder").with_domain(ScaleDomain::Discrete(names)),
-            alt::y("SP score"),
-            alt::color("builder"),
-        ))
+        .encode((alt::x("builder"), alt::y("SP score"), alt::color("builder")))
         .plot()?
         .with_x_label("builder")
         .with_y_label("SP score");

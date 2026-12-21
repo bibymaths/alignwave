@@ -175,7 +175,7 @@ impl<'a> ProfileScorer<'a> {
                 .map(|col| {
                     let mut best: Option<usize> = None;
                     for x in 0..size {
-                        if col[x] > 0.0 && best.map_or(true, |b| col[x] > col[b]) {
+                        if col[x] > 0.0 && best.is_none_or(|b| col[x] > col[b]) {
                             best = Some(x);
                         }
                     }

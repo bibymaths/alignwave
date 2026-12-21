@@ -13,4 +13,4 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/bibymaths/alignwave"
 authors = ["bibymaths"]
-rust-version = "1.75"
+rust-version = "1.90"

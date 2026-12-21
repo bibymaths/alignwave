@@ -118,7 +118,7 @@ pub(crate) fn linear_global(
             0
         };
         let mut ops = vec![Op::Up; m];
-        ops.extend(std::iter::repeat(Op::Left).take(n));
+        ops.extend(std::iter::repeat_n(Op::Left, n));
         if m > 0 {
             advance(progress, m);
         }
@@ -143,7 +143,7 @@ pub(crate) fn linear_global(
         ctx.solve(&initial_top(mode, gaps, 1, n + 1), 0, &mut cur, &mut ops);
         debug_assert_eq!(cur.i, 0);
         // Forced moves along row 0 back to the corner.
-        ops.extend(std::iter::repeat(Op::Left).take(cur.j));
+        ops.extend(std::iter::repeat_n(Op::Left, cur.j));
         ops.reverse();
         let score = ctx.score.get().expect("the first leaf records H(m, n)");
         (score, ops)
@@ -204,7 +204,7 @@ impl Ctx<'_> {
         let rows = r1 - r0;
         if c == 0 {
             // Col 0: forced Up moves (Global/Lcs).
-            ops.extend(std::iter::repeat(Op::Up).take(rows));
+            ops.extend(std::iter::repeat_n(Op::Up, rows));
             cur.i = r0;
             cur.layer = Layer::H;
             advance(self.progress, rows);
@@ -295,7 +295,7 @@ impl Ctx<'_> {
             let (i, j) = (cur.i, cur.j);
             if j == 0 {
                 // Forced moves along col 0.
-                ops.extend(std::iter::repeat(Op::Up).take(i - r0));
+                ops.extend(std::iter::repeat_n(Op::Up, i - r0));
                 cur.i = r0;
                 cur.layer = Layer::H;
                 break;

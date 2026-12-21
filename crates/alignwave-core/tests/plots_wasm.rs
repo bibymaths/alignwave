@@ -5,7 +5,7 @@
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
-use alignwave_core::dp::{Op, Path};
+use alignwave_core::dp::{Mode, Op, Path};
 use alignwave_core::plots::{dp_heatmap, refine_trace, LodMosaic, PlotFormat};
 
 const ALL: &[PlotFormat] = &[PlotFormat::Pdf, PlotFormat::Svg, PlotFormat::Png];
@@ -41,6 +41,6 @@ fn direct_svg_plot_renders_all_formats() {
         end: (3, 4),
         ops: vec![Op::Diag, Op::Left, Op::Diag, Op::Diag],
     };
-    let set = dp_heatmap(&mo, &path, "tiny", ALL).unwrap();
-    check(&set.files, "dp_heatmap");
+    let set = dp_heatmap(&mo, &path, Mode::Global, "tiny", ALL).unwrap();
+    check(&set.files, "dp_heatmap_global");
 }
