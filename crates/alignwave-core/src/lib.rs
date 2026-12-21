@@ -2,6 +2,7 @@
 
 pub mod align;
 pub mod alphabet;
+pub mod analysis;
 pub mod dp;
 pub mod error;
 pub mod io;
@@ -16,6 +17,9 @@ pub use align::{
     STAGE_HIRSCHBERG,
 };
 pub use alphabet::{detect_alphabet, Alphabet};
+pub use analysis::{
+    compare_methods, conserved_blocks, residue_support, substitution_counts, Block, SupportRow,
+};
 pub use dp::{
     fill_tile, fill_tile_scalar, initial_left, initial_top, left_for, recompute_tile, run_forward,
     top_for, traceback, Boundary, CellScorer, CheckpointStore, DirStore, DpProblem, ForwardSummary,
