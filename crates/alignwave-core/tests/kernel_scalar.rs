@@ -260,7 +260,9 @@ fn seq(alpha: &'static [u8], max: usize) -> impl Strategy<Value = Vec<u8>> {
 
 fn case() -> impl Strategy<Value = (Vec<u8>, Vec<u8>, usize, GapModel)> {
     let gaps = prop_oneof![
-        3 => (-12i32..=0, -4i32..=0).prop_map(|(open, extend)| GapModel { open, extend }),
+        3 => (-4i32..=0)
+            .prop_flat_map(|extend| (-12i32..=extend, Just(extend)))
+            .prop_map(|(open, extend)| GapModel { open, extend }),
         1 => (-8i32..=0).prop_map(|g| GapModel { open: g, extend: g }),
     ];
     // matrix: 0 = EDNAFULL (DNA), 1 = BLOSUM62 (AA), 2 = simple (DNA), 3 = simple (AA)
@@ -357,10 +359,8 @@ fn check_tile_vs_reference(mode: Mode, gaps: GapModel, s: &dyn CellScorer) {
             assert_eq!((sg.1, sg.2), end);
         }
     }
-    // the path re-scores to the score (affine, standard open <= extend)
-    if gaps.open <= gaps.extend {
-        assert_eq!(rescore(gaps, s, &ops, start), score, "{mode:?} {gaps:?}");
-    }
+    // the path re-scores to the score (affine; every model has open <= extend)
+    assert_eq!(rescore(gaps, s, &ops, start), score, "{mode:?} {gaps:?}");
     // path consumes exactly start..end
     let ups = ops.iter().filter(|o| **o != Op::Left).count();
     let lefts = ops.iter().filter(|o| **o != Op::Up).count();

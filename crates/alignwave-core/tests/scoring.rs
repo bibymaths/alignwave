@@ -133,3 +133,17 @@ fn blosum62_and_pam120_match_rust_bio() {
         }
     }
 }
+#[test]
+fn gap_open_must_not_exceed_extend() {
+    // open -1 (-4 units) > extend -4 (-16 units): rejected.
+    match GapModel::new(-1.0, -4.0) {
+        Err(AwError::InvalidInput(m)) => {
+            assert!(m.contains("gap open must be <= gap extend"), "{m}")
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert!(GapModel::new(-5.0, -1.0).is_ok());
+    assert!(GapModel::new(-1.0, -1.0).is_ok());
+    assert!(GapModel::new(0.0, 0.0).is_ok());
+    assert!(GapModel::linear(-3.0).is_ok());
+}

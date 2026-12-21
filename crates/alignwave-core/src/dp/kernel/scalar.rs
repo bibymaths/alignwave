@@ -20,6 +20,10 @@ pub fn fill_tile_scalar(
     left: &Boundary,
     keep: Option<&mut TileCells>,
 ) -> TileResult {
+    debug_assert!(
+        gaps.open <= gaps.extend,
+        "gap open must be <= gap extend: {gaps:?}"
+    );
     let (h, w) = (t.height(), t.width());
     assert!(h >= 1 && w >= 1, "fill_tile_scalar: empty tile {t:?}");
     assert!(

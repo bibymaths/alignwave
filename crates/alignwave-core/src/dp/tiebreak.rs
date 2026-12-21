@@ -77,6 +77,18 @@ pub fn local_stop(mode: Mode, h: i32) -> bool {
 /// End-cell order: `a` beats `b` if it has a larger score, or the same score
 /// at a lexicographically smaller `(i, j)` (smaller `i` first, then `j`).
 /// Entries are `(score, i, j)`.
+///
+/// End-cell candidate sets (the single source for the tiled engine):
+/// - Global/Lcs: only `(m, n)`.
+/// - Local: every cell `(i, j)` with `0 <= i <= m`, `0 <= j <= n`, row 0 and
+///   col 0 included (their H is 0). If no H is positive the end is `(0, 0)`
+///   with score 0 and an empty path. Tiles only cover `i, j >= 1`, so the
+///   engine must take `(0, (0, 0))` as the initial candidate.
+/// - SemiGlobal: the last row `(m, 0..=n)` and the last column `(0..=m, n)`,
+///   including the H = 0 edge cells `(m, 0)` and `(0, n)`, which tiles never
+///   cover and the engine must add itself.
+/// - Order: larger H wins; on equal H the lexicographically smaller `(i, j)`
+///   wins (smaller `i`, then smaller `j`).
 #[inline]
 pub fn better_end(a: (i32, usize, usize), b: (i32, usize, usize)) -> bool {
     a.0 > b.0 || (a.0 == b.0 && (a.1, a.2) < (b.1, b.2))

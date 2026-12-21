@@ -50,7 +50,8 @@ pub fn full_matrices(
     (h, e, f)
 }
 
-/// The end cell of the traceback (rulings R4):
+/// The end cell of the traceback (rulings R4). Same candidate sets and order
+/// as documented on [`super::tiebreak::better_end`]:
 /// - Global/Lcs: `(m, n)`.
 /// - Local: max H over all cells `0..=m x 0..=n`, ties to the smallest
 ///   `(i, j)`. If no cell is positive this is `(0, 0)`.
@@ -101,6 +102,10 @@ pub fn full_dp(
     gaps: GapModel,
     scorer: &dyn CellScorer,
 ) -> (i32, Vec<Op>, (usize, usize), (usize, usize)) {
+    debug_assert!(
+        gaps.open <= gaps.extend,
+        "gap open must be <= gap extend: {gaps:?}"
+    );
     let (m, n) = (scorer.rows(), scorer.cols());
     let w = n + 1;
     let (h, e, f) = full_matrices(mode, gaps, scorer);

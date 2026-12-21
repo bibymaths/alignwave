@@ -5,6 +5,11 @@ use crate::{AwError, Result};
 
 /// Gap penalties in quarter units, both `<= 0`. The first residue of a gap
 /// costs `open`, each further residue costs `extend`.
+///
+/// DP code assumes `open <= extend` (opening costs at least as much as
+/// extending), which [`GapModel::new`] enforces. The fields are public, so a
+/// struct literal can bypass that check; the DP entry points `debug_assert!`
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GapModel {
     pub open: i32,
@@ -18,6 +23,11 @@ impl GapModel {
         if o > 0 || e > 0 {
             return Err(AwError::InvalidInput(format!(
                 "gap penalties must be <= 0 (open {open}, extend {extend})"
+            )));
+        }
+        if o > e {
+            return Err(AwError::InvalidInput(format!(
+                "gap open must be <= gap extend (open {open}, extend {extend})"
             )));
         }
         Ok(GapModel { open: o, extend: e })
