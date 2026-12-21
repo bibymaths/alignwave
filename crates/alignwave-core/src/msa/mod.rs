@@ -34,7 +34,7 @@ pub use fft_banded::{fft_band, fft_diagonal, residue_signal, FFT_HALF_WIDTH};
 pub use gapsearch::{gap_search, GapGrid, STAGE_GAP_SEARCH};
 pub use library::STAGE_LIBRARY_PAIRS;
 pub use profile::{Profile, ProfileScorer, GAP_SLOT, PROFILE_SLOTS};
-pub use progressive::{build, build_all, merge_msas, MSA_TILE};
+pub use progressive::{build, build_all, merge_msas, MsaDp, MSA_TILE};
 pub use refine::{refine, REFINE_WORKERS, STAGE_REFINE};
 pub use sp::sp_score;
 pub use steps::{best_of, Builder, MergeStep};

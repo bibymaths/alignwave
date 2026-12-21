@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use alignwave_core::msa::{
     best_of, build, build_all, fft_band, fft_diagonal, merge_msas, residue_signal, sp_score,
-    Builder, MergeStep, FFT_HALF_WIDTH, MSA_TILE,
+    Builder, MergeStep, MsaDp, FFT_HALF_WIDTH, MSA_TILE,
 };
 use alignwave_core::*;
 
@@ -111,9 +111,31 @@ fn run(
 ) -> (Msa, Vec<MergeStep>) {
     let t = tree_for(seqs, m, g);
     if playback {
-        build(b, seqs, &t, m, g, &mem_factory(), true, &NoProgress).unwrap()
+        build(
+            b,
+            seqs,
+            &t,
+            m,
+            g,
+            MsaDp::default(),
+            &mem_factory(),
+            true,
+            &NoProgress,
+        )
+        .unwrap()
     } else {
-        build(b, seqs, &t, m, g, &panicking_factory, false, &NoProgress).unwrap()
+        build(
+            b,
+            seqs,
+            &t,
+            m,
+            g,
+            MsaDp::default(),
+            &panicking_factory,
+            false,
+            &NoProgress,
+        )
+        .unwrap()
     }
 }
 
@@ -282,7 +304,18 @@ fn merge_steps_count_index_children_and_run_ids() {
             calls.lock().unwrap().push(id.to_string());
             Ok(Box::new(MemStore::new()))
         };
-        let (out, steps) = build(b, &seqs, &t, &m, gaps(), &f, true, &NoProgress).unwrap();
+        let (out, steps) = build(
+            b,
+            &seqs,
+            &t,
+            &m,
+            gaps(),
+            MsaDp::default(),
+            &f,
+            true,
+            &NoProgress,
+        )
+        .unwrap();
         check_msa(&out, &seqs);
         assert_eq!(steps.len(), seqs.len() - 1);
         let ids: Vec<String> = (0..steps.len()).map(|k| format!("{prefix}-m{k}")).collect();
@@ -337,6 +370,7 @@ fn build_all_matches_individual_builds() {
         &t,
         &m,
         gaps(),
+        MsaDp::default(),
         &panicking_factory,
         false,
         &NoProgress,
@@ -350,6 +384,7 @@ fn build_all_matches_individual_builds() {
             &t,
             &m,
             gaps(),
+            MsaDp::default(),
             &panicking_factory,
             false,
             &NoProgress,
@@ -370,6 +405,7 @@ fn build_all_matches_individual_builds() {
                 &t,
                 &m,
                 gaps(),
+                MsaDp::default(),
                 &panicking_factory,
                 false,
                 &NoProgress,
@@ -395,6 +431,7 @@ fn bad_inputs_are_rejected() {
         &t,
         &m,
         gaps(),
+        MsaDp::default(),
         &f,
         true,
         &NoProgress,
@@ -407,6 +444,7 @@ fn bad_inputs_are_rejected() {
         &t,
         &m,
         gaps(),
+        MsaDp::default(),
         &f,
         true,
         &NoProgress,
@@ -414,7 +452,17 @@ fn bad_inputs_are_rejected() {
     assert!(matches!(e, Err(AwError::InvalidInput(_))));
     // Positive gap penalty.
     let bad = GapModel { open: 4, extend: 0 };
-    let e = build(Builder::Library, &seqs, &t, &m, bad, &f, true, &NoProgress);
+    let e = build(
+        Builder::Library,
+        &seqs,
+        &t,
+        &m,
+        bad,
+        MsaDp::default(),
+        &f,
+        true,
+        &NoProgress,
+    );
     assert!(matches!(e, Err(AwError::InvalidInput(_))));
 }
 
@@ -439,6 +487,7 @@ fn one_row_merge_equals_pairwise_global() {
             &msa(&[&b]),
             &m,
             gaps(),
+            MsaDp::default(),
             &MemStore::new(),
             &NoProgress,
         )

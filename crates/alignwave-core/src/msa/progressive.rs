@@ -12,13 +12,38 @@ use crate::dp::{
 use crate::progress::{NoProgress, ProgressEvent, ProgressSink};
 use crate::{from_units, AwError, GapModel, Result, SeqRecord, SubstMatrix};
 
-/// Tile side of every profile merge. Unbanded merges give the same result
-/// for any tile size; FFT-banded merges skip whole tiles outside the band,
-/// so their computed region (a superset of the band) depends on it.
+/// Default tile side of the profile merges ([`MsaDp::default`]). Unbanded
+/// merges give the same result for any tile size; FFT-banded merges skip
+/// whole tiles outside the band, so their computed region (a superset of the
+/// band), and therefore their output, depends on it.
 pub const MSA_TILE: usize = 64;
 
+/// Tiled-engine settings of the profile merges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsaDp {
+    /// Tile side (must be > 0). Unbanded merges ([`Builder::Progressive`],
+    /// [`Builder::Library`], [`merge_msas`]) give the same result for every
+    /// tile size; [`Builder::FftBanded`] output depends on it (see
+    /// [`MSA_TILE`]).
+    pub tile: usize,
+    /// Kernel of the merge DP. Every available kernel gives the same
+    /// result; one that cannot run here is [`AwError::Unsupported`].
+    pub kernel: KernelKind,
+}
+
+impl Default for MsaDp {
+    /// Tile [`MSA_TILE`], kernel [`KernelKind::Auto`].
+    fn default() -> MsaDp {
+        MsaDp {
+            tile: MSA_TILE,
+            kernel: KernelKind::Auto,
+        }
+    }
+}
+
 /// Align profile `a` (DP rows) with profile `b` (DP columns) in
-/// [`Mode::Global`] through the tiled engine and merge them: the rows of `a`
+/// [`Mode::Global`] through the tiled engine (tile and kernel from `dp`) and
+/// merge them: the rows of `a`
 /// then the rows of `b`, ids likewise.
 ///
 /// Cell scores are [`ProfileScorer`]'s (residue vs gap inside a column
@@ -32,18 +57,21 @@ pub const MSA_TILE: usize = 64;
 /// events.
 ///
 /// Errors: [`AwError::InvalidInput`] for an invalid MSA (see
-/// [`Profile::from_msa`]) or gaps outside `open <= extend <= 0`; store errors
+/// [`Profile::from_msa`]), gaps outside `open <= extend <= 0` or tile 0;
+/// [`AwError::Unsupported`] for a kernel that cannot run here; store errors
 /// unchanged.
 pub fn merge_msas(
     a: &Msa,
     b: &Msa,
     m: &SubstMatrix,
     g: GapModel,
+    dp: MsaDp,
     store: &dyn CheckpointStore,
     progress: &dyn ProgressSink,
 ) -> Result<(Msa, Path, f64)> {
     check_gaps(g)?;
-    let (msa, path, score) = merge_core(a, b, m, g, None, None, store, progress)?;
+    check_dp(dp)?;
+    let (msa, path, score) = merge_core(a, b, m, g, dp, None, None, store, progress)?;
     Ok((msa, path, from_units(score as i64)))
 }
 
@@ -55,6 +83,7 @@ pub(crate) fn merge_core(
     b: &Msa,
     m: &SubstMatrix,
     g: GapModel,
+    dp: MsaDp,
     band: Option<(i64, i64)>,
     bonus: Option<RowBonus>,
     store: &dyn CheckpointStore,
@@ -75,12 +104,12 @@ pub(crate) fn merge_core(
         mode: Mode::Global,
         gaps: g,
         scorer,
-        kernel: KernelKind::Auto,
+        kernel: dp.kernel,
     };
     let grid = TileGrid {
         m: pa.len(),
         n: pb.len(),
-        tile: MSA_TILE,
+        tile: dp.tile,
     };
     let mask = band.map(|(lo, hi)| TileMask::band(grid, lo, hi));
     let s = run_forward_masked(&p, grid, store, progress, mask.as_ref())?;
@@ -115,6 +144,15 @@ fn apply_path(a: &Msa, b: &Msa, path: &Path) -> Msa {
         ids: a.ids.iter().chain(&b.ids).cloned().collect(),
         rows,
     }
+}
+
+/// [`AwError::InvalidInput`] for tile 0, [`AwError::Unsupported`] for a
+/// kernel that cannot run here.
+pub(crate) fn check_dp(dp: MsaDp) -> Result<()> {
+    if dp.tile == 0 {
+        return Err(AwError::InvalidInput("msa tile must be > 0".into()));
+    }
+    dp.kernel.resolve().map(|_| ())
 }
 
 pub(crate) fn check_gaps(g: GapModel) -> Result<()> {
@@ -162,7 +200,7 @@ fn check_tree(tree: &Tree, n: usize) -> Result<()> {
 ///
 /// Every internal node of `tree`, in [`Tree::merge_order`], merges its two
 /// children's MSAs with a profile-profile [`Mode::Global`] DP through the
-/// tiled engine ([`ProfileScorer`], tile [`MSA_TILE`], `Auto` kernel), as in
+/// tiled engine ([`ProfileScorer`], tile and kernel from `dp`), as in
 /// [`merge_msas`]: the left child's rows become DP rows, the right child's
 /// DP columns.
 ///
@@ -198,7 +236,8 @@ fn check_tree(tree: &Tree, n: usize) -> Result<()> {
 /// Errors ([`AwError::InvalidInput`]): fewer than 2 sequences
 /// (`"msa needs at least 2 sequences"`), a tree that is not over
 /// `seqs.len()` taxa (see [`super::build_tree`]), gaps outside
-/// `open <= extend <= 0`, a matrix with more than 31 slots. `store_for`
+/// `open <= extend <= 0`, a matrix with more than 31 slots, tile 0;
+/// [`AwError::Unsupported`] for a kernel that cannot run here. `store_for`
 /// and store errors propagate.
 #[allow(clippy::too_many_arguments)]
 pub fn build(
@@ -207,6 +246,7 @@ pub fn build(
     tree: &Tree,
     m: &SubstMatrix,
     g: GapModel,
+    dp: MsaDp,
     store_for: &dyn Fn(&str) -> Result<Box<dyn CheckpointStore>>,
     playback: bool,
     progress: &dyn ProgressSink,
@@ -217,6 +257,7 @@ pub fn build(
     }
     check_tree(tree, n)?;
     check_gaps(g)?;
+    check_dp(dp)?;
     let library = match builder {
         Builder::Library => Some(PairLibrary::build(seqs, m, g, progress)?),
         _ => None,
@@ -269,7 +310,7 @@ pub fn build(
             private = MemStore::new();
             &private
         };
-        let (merged, _, score) = merge_core(&a, &b, m, g, band, bonus, store, &NoProgress)?;
+        let (merged, _, score) = merge_core(&a, &b, m, g, dp, band, bonus, store, &NoProgress)?;
         steps.push(MergeStep {
             index,
             left: l,
@@ -312,18 +353,19 @@ pub fn build(
 /// the three builders interleave under `native`; their stage ids differ.
 ///
 /// Errors: the first failing builder's error, in the order above.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn build_all(
     seqs: &[SeqRecord],
     tree: &Tree,
     m: &SubstMatrix,
     g: GapModel,
+    dp: MsaDp,
     store_for: &(dyn Fn(&str) -> Result<Box<dyn CheckpointStore>> + Sync),
     playback: bool,
     progress: &dyn ProgressSink,
 ) -> Result<Vec<(Builder, Msa, Vec<MergeStep>)>> {
     let run = |b: Builder| {
-        build(b, seqs, tree, m, g, store_for, playback, progress).map(|(msa, s)| (b, msa, s))
+        build(b, seqs, tree, m, g, dp, store_for, playback, progress).map(|(msa, s)| (b, msa, s))
     };
     #[cfg(feature = "native")]
     let (p, (f, l)) = rayon::join(

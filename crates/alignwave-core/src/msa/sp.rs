@@ -6,8 +6,9 @@ use crate::{GapModel, SubstMatrix};
 /// Sum-of-pairs score of `msa` in internal quarter units
 /// ([`crate::SCALE`]; divide by 4 for the reported score).
 ///
-/// Follows upstream SequenceMSAligner's `calculate_sp_score`
-/// (`src/main.cpp` at c56be4d, lines 1309–1369). For every pair of rows
+/// Follows the structure of upstream SequenceMSAligner's `calculate_sp_score`
+/// (`src/main.cpp` at c56be4d, lines 1309–1369), except for the gap
+/// rounding noted below. For every pair of rows
 /// `i < k`, columns left to right, with a gap state per pair that starts
 /// outside a gap:
 ///
@@ -22,6 +23,11 @@ use crate::{GapModel, SubstMatrix};
 /// - gap vs gap: scores 0 (the column is skipped for this pair) and puts
 ///   the pair in a gap state, exactly as upstream (lines 1359–1364), so a
 ///   residue-vs-gap column right after it is charged `extend`.
+///
+/// Deviation: upstream rounds both penalties to integers before scoring
+/// (`iGapOpen = round(gap_open)`, `iGapExtend = round(gap_extend)`, lines
+/// 1315–1316), so e.g. extend −0.25 scores 0 there. alignwave charges the
+/// exact quarter-unit penalties of `g` (internal scores are quarter units).
 ///
 /// End gaps are counted like any other gap. An MSA with fewer than two rows
 /// or no columns scores 0. Rows are read as they are; call

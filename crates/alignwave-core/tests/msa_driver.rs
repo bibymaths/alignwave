@@ -10,7 +10,7 @@
 use std::sync::Mutex;
 
 use alignwave_core::msa::{
-    build, consensus, conservation, gap_search, refine, run_msa, sp_score, Builder, GapGrid,
+    build, consensus, conservation, gap_search, refine, run_msa, sp_score, Builder, GapGrid, MsaDp,
     MsaOptions, MsaResult, REFINE_WORKERS, STAGE_CONSENSUS, STAGE_GAP_SEARCH, STAGE_REFINE,
     STAGE_TREE,
 };
@@ -103,6 +103,11 @@ fn assert_rows_are_inputs(m: &Msa, seqs: &[SeqRecord]) {
     }
 }
 
+/// SP of the chosen builder's MSA (before refinement).
+fn chosen_sp(r: &MsaResult) -> i64 {
+    r.builder_scores.iter().find(|b| b.0 == r.chosen).unwrap().1
+}
+
 fn is_quarter(x: f64) -> bool {
     (x * 4.0).fract() == 0.0
 }
@@ -159,13 +164,24 @@ fn refinement_never_lowers_sp_and_trace_matches_result() {
         &tree,
         &m,
         g,
+        MsaDp::default(),
         &mem_store,
         false,
         &NoProgress,
     )
     .unwrap();
     let sp0 = sp_score(&start, &m, g);
-    let (out, trace) = refine(start.clone(), 3, 10, 42, &m, g, &NoProgress).unwrap();
+    let (out, trace) = refine(
+        start.clone(),
+        3,
+        10,
+        42,
+        &m,
+        g,
+        MsaDp::default(),
+        &NoProgress,
+    )
+    .unwrap();
     assert_eq!(trace.len(), 3);
     assert!(trace[0] >= sp0);
     assert!(trace.windows(2).all(|w| w[0] <= w[1]), "{trace:?}");
@@ -173,7 +189,7 @@ fn refinement_never_lowers_sp_and_trace_matches_result() {
     assert_rows_are_inputs(&out, &seqs);
 
     // Same seed, same result.
-    let again = refine(start, 3, 10, 42, &m, g, &NoProgress).unwrap();
+    let again = refine(start, 3, 10, 42, &m, g, MsaDp::default(), &NoProgress).unwrap();
     assert_eq!(again, (out, trace));
 }
 
@@ -183,7 +199,7 @@ fn refinement_fixes_a_misplaced_row() {
     let g = GapModel::new(-5.0, -1.0).unwrap();
     let bad = msa(&[b"WWCCWW------", b"------WWCCWW", b"WWCCWW------"]);
     let sp0 = sp_score(&bad, &m, g);
-    let (out, trace) = refine(bad.clone(), 2, 10, 1, &m, g, &NoProgress).unwrap();
+    let (out, trace) = refine(bad.clone(), 2, 10, 1, &m, g, MsaDp::default(), &NoProgress).unwrap();
     assert!(*trace.last().unwrap() > sp0, "{sp0} -> {trace:?}");
     assert_eq!(out.ids, bad.ids);
     for k in 0..3 {
@@ -199,7 +215,7 @@ fn refinement_reports_rounds_and_keeps_two_rows() {
     let two = msa(&[b"AC-W", b"A-CW"]);
     let sp = sp_score(&two, &m, g);
     let p = Rec::default();
-    let (out, trace) = refine(two.clone(), 3, 10, 42, &m, g, &p).unwrap();
+    let (out, trace) = refine(two.clone(), 3, 10, 42, &m, g, MsaDp::default(), &p).unwrap();
     assert_eq!(out, two);
     assert_eq!(trace, vec![sp; 3]);
     let ev = p.0.into_inner().unwrap();
@@ -218,7 +234,8 @@ fn refinement_reports_rounds_and_keeps_two_rows() {
     assert_eq!(adv, 3);
     assert_eq!(REFINE_WORKERS, 4);
     // Zero rounds: empty trace, input unchanged.
-    let (out, trace) = refine(two.clone(), 0, 10, 42, &m, g, &NoProgress).unwrap();
+    let (out, trace) =
+        refine(two.clone(), 0, 10, 42, &m, g, MsaDp::default(), &NoProgress).unwrap();
     assert_eq!((out, trace), (two, vec![]));
 }
 
@@ -275,7 +292,7 @@ fn gap_search_protein_grid() {
     let m = blosum();
     let seqs = family(PROT, 3, 30, 11);
     let p = Rec::default();
-    let (g, grid) = gap_search(&seqs, Alphabet::Protein, &m, &p).unwrap();
+    let (g, grid) = gap_search(&seqs, Alphabet::Protein, &m, MsaDp::default(), &p).unwrap();
     check_grid(&grid, 13, 20, -30.0, -5.0);
     assert_eq!(*grid.open.last().unwrap(), -6.0);
     check_argmax(&grid, g);
@@ -291,6 +308,7 @@ fn gap_search_protein_grid() {
         &tree,
         &m,
         gp,
+        MsaDp::default(),
         &mem_store,
         false,
         &NoProgress,
@@ -319,19 +337,26 @@ fn gap_search_protein_grid() {
 fn gap_search_dna_grid() {
     let m = ednafull();
     let seqs = family(DNA, 3, 40, 5);
-    let (g, grid) = gap_search(&seqs, Alphabet::Dna, &m, &NoProgress).unwrap();
+    let (g, grid) = gap_search(&seqs, Alphabet::Dna, &m, MsaDp::default(), &NoProgress).unwrap();
     check_grid(&grid, 11, 16, -25.0, -4.0);
     assert_eq!(*grid.open.last().unwrap(), -5.0);
     check_argmax(&grid, g);
     // RNA uses the DNA grid.
-    let (_, rna) = gap_search(&seqs, Alphabet::Rna, &m, &NoProgress).unwrap();
+    let (_, rna) = gap_search(&seqs, Alphabet::Rna, &m, MsaDp::default(), &NoProgress).unwrap();
     assert_eq!(rna, grid);
 }
 
 #[test]
 fn gap_search_needs_two_sequences() {
     let seqs = family(PROT, 1, 20, 3);
-    let e = gap_search(&seqs, Alphabet::Protein, &blosum(), &NoProgress).unwrap_err();
+    let e = gap_search(
+        &seqs,
+        Alphabet::Protein,
+        &blosum(),
+        MsaDp::default(),
+        &NoProgress,
+    )
+    .unwrap_err();
     assert!(matches!(e, AwError::InvalidInput(ref s) if s == "msa needs at least 2 sequences"));
 }
 
@@ -401,9 +426,11 @@ fn run_msa_result_is_consistent() {
 
 #[test]
 fn run_msa_same_seed_is_identical() {
-    let seqs = family(PROT, 5, 40, 33);
+    // A fixture where refinement accepts a realignment.
+    let seqs = family(PROT, 5, 40, 100);
     let o = opts_fixed();
     let a = run(&seqs, &o);
+    assert!(*a.refine_trace.last().unwrap() > chosen_sp(&a), "{a:?}");
     let b = run(&seqs, &o);
     assert_eq!(a, b);
     assert_eq!(a.msa.rows, b.msa.rows);
@@ -554,7 +581,7 @@ fn run_msa_playback_uses_builder_run_ids_only() {
 #[cfg(feature = "native")]
 #[test]
 fn run_msa_is_thread_count_independent() {
-    let seqs = family(PROT, 5, 40, 77);
+    let seqs = family(PROT, 5, 40, 100);
     let o = opts_fixed();
     let in_pool = |t: usize| {
         rayon::ThreadPoolBuilder::new()
@@ -565,6 +592,181 @@ fn run_msa_is_thread_count_independent() {
     };
     let one = in_pool(1);
     let four = in_pool(4);
+    assert!(*one.refine_trace.last().unwrap() > chosen_sp(&one));
     assert_eq!(one, four);
     assert_eq!(one.msa.rows, four.msa.rows);
+}
+
+#[test]
+fn refinement_depends_on_the_seed() {
+    // One round of one iteration per worker: different seeds draw different
+    // bipartitions, so an ignored seed would give eight equal traces.
+    let m = blosum();
+    let g = GapModel::new(-5.0, -1.0).unwrap();
+    let seqs = family(PROT, 7, 50, 100);
+    let d = distance_matrix(&seqs, &m, g, &NoProgress).unwrap();
+    let tree = build_tree(&d, TreeMethod::Upgma).unwrap();
+    let dp = MsaDp::default();
+    let (start, _) = build(
+        Builder::FftBanded,
+        &seqs,
+        &tree,
+        &m,
+        g,
+        dp,
+        &mem_store,
+        false,
+        &NoProgress,
+    )
+    .unwrap();
+    let outs: Vec<(Msa, Vec<i64>)> = (0..8)
+        .map(|seed| refine(start.clone(), 1, 1, seed, &m, g, dp, &NoProgress).unwrap())
+        .collect();
+    assert!(outs.iter().any(|o| *o != outs[0]), "{outs:?}");
+}
+
+// ---------- exact SP gap scoring (deviation 7) ----------
+
+#[test]
+fn sp_scores_exact_quarter_gap_penalties() {
+    // Upstream rounds extend -0.25 to 0; alignwave charges it exactly.
+    let m = blosum();
+    let a = msa(&[b"ACCC", b"A---"]);
+    let quarter = GapModel::new(-2.0, -0.25).unwrap();
+    let zero = GapModel::new(-2.0, 0.0).unwrap();
+    // A/A + open + 2 extends: the two extends differ by 2 × 1 quarter unit.
+    assert_eq!(sp_score(&a, &m, zero) - sp_score(&a, &m, quarter), 2);
+    assert_eq!(
+        sp_score(&a, &m, quarter),
+        m.score(b'A', b'A') as i64 - 8 - 2
+    );
+    // -0.75 is not rounded to -1 either.
+    let three_q = GapModel::new(-2.0, -0.75).unwrap();
+    assert_eq!(sp_score(&a, &m, zero) - sp_score(&a, &m, three_q), 6);
+}
+
+// ---------- tile and kernel ----------
+
+#[test]
+fn tile_does_not_change_unbanded_results() {
+    let m = blosum();
+    let g = GapModel::new(-5.0, -1.0).unwrap();
+    let seqs = family(PROT, 5, 40, 100);
+    let d = distance_matrix(&seqs, &m, g, &NoProgress).unwrap();
+    let tree = build_tree(&d, TreeMethod::Upgma).unwrap();
+    let with = |tile: usize| {
+        let dp = MsaDp {
+            tile,
+            kernel: KernelKind::Auto,
+        };
+        build(
+            Builder::Progressive,
+            &seqs,
+            &tree,
+            &m,
+            g,
+            dp,
+            &mem_store,
+            false,
+            &NoProgress,
+        )
+        .unwrap()
+    };
+    assert_eq!(with(16), with(64));
+
+    // run_msa with only unbanded builders: the whole result is tile-free.
+    let mut o16 = opts_fixed();
+    o16.tile = 16;
+    o16.builders = vec![Builder::Progressive, Builder::Library];
+    let mut o64 = o16.clone();
+    o64.tile = 64;
+    assert_eq!(run(&seqs, &o16), run(&seqs, &o64));
+    // Tile 0 is rejected.
+    o16.tile = 0;
+    let e = run_msa(seqs.clone(), &o16, &mem_store, &NoProgress).unwrap_err();
+    assert!(matches!(e, AwError::InvalidInput(_)), "{e:?}");
+}
+
+#[test]
+fn scalar_kernel_equals_auto() {
+    let seqs = family(PROT, 5, 40, 100);
+    let mut o = opts_fixed();
+    o.kernel = KernelKind::Scalar;
+    assert_eq!(run(&seqs, &o), run(&seqs, &opts_fixed()));
+}
+
+#[test]
+fn unavailable_kernel_is_unsupported() {
+    let Some(k) = [KernelKind::Avx2, KernelKind::Neon, KernelKind::Simd128]
+        .into_iter()
+        .find(|k| !k.is_available())
+    else {
+        return; // every kernel runs here (not possible on one target)
+    };
+    let seqs = family(PROT, 3, 20, 1);
+    let mut o = opts_fixed();
+    o.kernel = k;
+    let e = run_msa(seqs.clone(), &o, &mem_store, &NoProgress).unwrap_err();
+    assert!(matches!(e, AwError::Unsupported(_)), "{e:?}");
+    let dp = MsaDp {
+        tile: 64,
+        kernel: k,
+    };
+    let e = gap_search(&seqs, Alphabet::Protein, &blosum(), dp, &NoProgress).unwrap_err();
+    assert!(matches!(e, AwError::Unsupported(_)), "{e:?}");
+}
+
+#[test]
+fn run_msa_rejects_duplicate_ids() {
+    let seqs = vec![rec("a", b"MKV"), rec("b", b"MKV"), rec("a", b"MKW")];
+    let e = run_msa(seqs, &opts_fixed(), &mem_store, &NoProgress).unwrap_err();
+    assert!(
+        matches!(e, AwError::InvalidInput(ref s) if s == "duplicate sequence id 'a'"),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn gap_search_pins_chosen_model() {
+    let (g, _) = gap_search(
+        &family(PROT, 3, 30, 11),
+        Alphabet::Protein,
+        &blosum(),
+        MsaDp::default(),
+        &NoProgress,
+    )
+    .unwrap();
+    assert_eq!(g, GapModel::new(-6.0, -0.25).unwrap());
+    let (g, _) = gap_search(
+        &family(DNA, 3, 40, 5),
+        Alphabet::Dna,
+        &ednafull(),
+        MsaDp::default(),
+        &NoProgress,
+    )
+    .unwrap();
+    assert_eq!(g, GapModel::new(-5.0, -0.25).unwrap());
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn gap_search_is_thread_count_independent() {
+    let seqs = family(PROT, 3, 30, 11);
+    let in_pool = |t: usize| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(t)
+            .build()
+            .unwrap()
+            .install(|| {
+                gap_search(
+                    &seqs,
+                    Alphabet::Protein,
+                    &blosum(),
+                    MsaDp::default(),
+                    &NoProgress,
+                )
+                .unwrap()
+            })
+    };
+    assert_eq!(in_pool(1), in_pool(4));
 }

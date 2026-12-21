@@ -1,8 +1,9 @@
 //! The MSA driver: gaps, distances, tree, builders, refinement, consensus.
 
+use super::progressive::check_dp;
 use super::{
     best_of, build, build_tree, consensus, conservation, distance_matrix, gap_search, refine,
-    sp_score, Builder, GapGrid, MergeStep, Msa, Tree, TreeMethod, GAP, MSA_TILE, NEED_TWO,
+    sp_score, Builder, GapGrid, MergeStep, Msa, MsaDp, Tree, TreeMethod, GAP, MSA_TILE, NEED_TWO,
 };
 use crate::progress::{ProgressEvent, ProgressSink};
 use crate::{
@@ -30,11 +31,16 @@ pub struct MsaOptions {
     pub refine_rounds: usize,
     pub refine_iters: usize,
     pub seed: u64,
-    /// Recorded for the manifest. The profile merges use [`MSA_TILE`] and the
-    /// distances their own tile; unbanded results do not depend on it.
+    /// Tile side of every profile merge (builders, gap search, refinement);
+    /// must be > 0. Progressive and Library output, and refinement, do not
+    /// depend on it; FFT-banded output does (whole tiles outside the band
+    /// are skipped, see [`MSA_TILE`]). The pairwise distances and library
+    /// pairs run linear-space Hirschberg, which has no tiles.
     pub tile: usize,
-    /// Recorded for the manifest. The MSA DP runs use [`KernelKind::Auto`];
-    /// every kernel gives the same result.
+    /// Kernel of every profile merge. Every available kernel gives the same
+    /// result; one that cannot run here is `Unsupported` (checked before
+    /// any work). The distances and library pairs (Hirschberg) pick the best
+    /// available kernel themselves, with the same result for any kernel.
     pub kernel: KernelKind,
     /// Passed through to [`build`]: per-merge checkpoint stores from
     /// `store_for`.
@@ -127,8 +133,12 @@ fn identity_matrix(msa: &Msa) -> Vec<Vec<f64>> {
 /// lines 3552–3674):
 ///
 /// 1. Validate: fewer than 2 sequences is
-///    `InvalidInput("msa needs at least 2 sequences")`, empty
-///    `opts.builders` is `InvalidInput`.
+///    `InvalidInput("msa needs at least 2 sequences")`; empty
+///    `opts.builders`, a duplicate sequence id (named in the message; FASTA
+///    reading does not rename duplicates, call [`crate::make_ids_unique`]
+///    first) and `opts.tile == 0` are `InvalidInput`; a kernel that cannot
+///    run here is `Unsupported`. `opts.tile` and `opts.kernel` go to every
+///    profile merge ([`MsaDp`]).
 /// 2. Gaps: `opts.gaps`, or [`gap_search`] when `None` (upstream lines
 ///    3552–3565); a grid search adds warning `gap_search` naming the chosen
 ///    open and extend.
@@ -169,13 +179,25 @@ pub fn run_msa(
             "msa needs at least one builder".into(),
         ));
     }
+    let mut seen = std::collections::HashSet::new();
+    if let Some(dup) = seqs.iter().find(|s| !seen.insert(s.id.as_str())) {
+        return Err(AwError::InvalidInput(format!(
+            "duplicate sequence id '{}'",
+            dup.id
+        )));
+    }
+    let dp = MsaDp {
+        tile: opts.tile,
+        kernel: opts.kernel,
+    };
+    check_dp(dp)?;
     let m = &opts.matrix;
     let mut warnings = Vec::new();
 
     let (gaps, grid) = match opts.gaps {
         Some(g) => (g, None),
         None => {
-            let (g, grid) = gap_search(&seqs, opts.alphabet, m, progress)?;
+            let (g, grid) = gap_search(&seqs, opts.alphabet, m, dp, progress)?;
             warnings.push(Warning {
                 code: "gap_search",
                 message: format!(
@@ -204,7 +226,18 @@ pub fn run_msa(
     });
 
     let run = |&b: &Builder| {
-        build(b, &seqs, &tree, m, gaps, store_for, opts.playback, progress).map(|(a, s)| (b, a, s))
+        build(
+            b,
+            &seqs,
+            &tree,
+            m,
+            gaps,
+            dp,
+            store_for,
+            opts.playback,
+            progress,
+        )
+        .map(|(a, s)| (b, a, s))
     };
     #[cfg(feature = "native")]
     let results: Vec<Result<(Builder, Msa, Vec<MergeStep>)>> = {
@@ -224,6 +257,7 @@ pub fn run_msa(
         opts.seed,
         m,
         gaps,
+        dp,
         progress,
     )?;
     if opts.refine_rounds > 0 && refine_trace.last().is_some_and(|&s| s <= start_sp) {

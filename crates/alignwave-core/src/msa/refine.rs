@@ -1,7 +1,7 @@
 //! Iterative refinement by random bipartition and profile realignment.
 
-use super::progressive::check_gaps;
-use super::{merge_msas, sp_score, Msa, GAP};
+use super::progressive::{check_dp, check_gaps};
+use super::{merge_msas, sp_score, Msa, MsaDp, GAP};
 use crate::progress::{NoProgress, ProgressEvent, ProgressSink};
 use crate::{GapModel, MemStore, Result, SubstMatrix};
 
@@ -72,6 +72,7 @@ fn worker(
     rng: &mut SplitMix64,
     m: &SubstMatrix,
     g: GapModel,
+    dp: MsaDp,
 ) -> Result<(Msa, i64)> {
     let mut best = start.clone();
     let mut best_sp = start_sp;
@@ -86,7 +87,7 @@ fn worker(
         if a.is_empty() || b.is_empty() {
             continue;
         }
-        let (merged, _, _) = merge_msas(&a, &b, m, g, &MemStore::new(), &NoProgress)?;
+        let (merged, _, _) = merge_msas(&a, &b, m, g, dp, &MemStore::new(), &NoProgress)?;
         let mut rows = vec![Vec::new(); n];
         for (row, &r) in merged.rows.into_iter().zip(ia.iter().chain(ib)) {
             rows[r] = row;
@@ -123,7 +124,8 @@ fn worker(
 /// - Realignment (deviation, controller ruling R40): upstream aligns the
 ///   two sides' consensus sequences and projects the gaps back; alignwave
 ///   drops each side's all-gap columns and merges the two sub-MSAs with the
-///   progressive profile DP of [`merge_msas`], each merge with a private
+///   progressive profile DP of [`merge_msas`] (tile and kernel from `dp`;
+///   unbanded, so the tile does not change the result), each merge with a private
 ///   [`MemStore`] (no checkpoint store is ever requested, no
 ///   [`super::MergeStep`] is recorded). A side with no columns left skips
 ///   the iteration. Ids and row order stay as in the input.
@@ -146,8 +148,10 @@ fn worker(
 /// Progress: stage [`STAGE_REFINE`] with total = `rounds` and one
 /// `Advance { n: 1 }` per round.
 ///
-/// Errors: [`crate::AwError::InvalidInput`] for an invalid MSA or gaps
-/// outside `open <= extend <= 0`; merge errors propagate.
+/// Errors: [`crate::AwError::InvalidInput`] for an invalid MSA, gaps
+/// outside `open <= extend <= 0` or tile 0; [`crate::AwError::Unsupported`]
+/// for a kernel that cannot run here; merge errors propagate.
+#[allow(clippy::too_many_arguments)]
 pub fn refine(
     msa: Msa,
     rounds: usize,
@@ -155,10 +159,12 @@ pub fn refine(
     seed: u64,
     m: &SubstMatrix,
     g: GapModel,
+    dp: MsaDp,
     progress: &dyn ProgressSink,
 ) -> Result<(Msa, Vec<i64>)> {
     msa.validate()?;
     check_gaps(g)?;
+    check_dp(dp)?;
     let mut best_sp = sp_score(&msa, m, g);
     let mut best = msa;
     let mut rngs: Vec<SplitMix64> = (0..REFINE_WORKERS)
@@ -173,7 +179,7 @@ pub fn refine(
     for _ in 0..rounds {
         if best.nseq() > 2 {
             let start = &best;
-            let run = |rng: &mut SplitMix64| worker(start, best_sp, iters, rng, m, g);
+            let run = |rng: &mut SplitMix64| worker(start, best_sp, iters, rng, m, g, dp);
             #[cfg(feature = "native")]
             let results: Vec<Result<(Msa, i64)>> = {
                 use rayon::prelude::*;

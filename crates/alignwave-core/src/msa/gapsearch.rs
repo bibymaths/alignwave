@@ -1,6 +1,7 @@
 //! Gap-penalty grid search.
 
-use super::{build, build_tree, distance_matrix, sp_score, Builder, TreeMethod, NEED_TWO};
+use super::progressive::check_dp;
+use super::{build, build_tree, distance_matrix, sp_score, Builder, MsaDp, TreeMethod, NEED_TWO};
 use crate::progress::{NoProgress, ProgressEvent, ProgressSink};
 use crate::{
     from_units, Alphabet, AwError, CheckpointStore, GapModel, MemStore, Result, SeqRecord,
@@ -40,7 +41,7 @@ fn axes(alpha: Alphabet) -> (Vec<i32>, Vec<i32>) {
 
 /// SP of one grid point (upstream lines 3264–3333): distances under `g`,
 /// a UPGMA tree, the progressive MSA along it, SP under `g`.
-fn score_point(seqs: &[SeqRecord], m: &SubstMatrix, g: GapModel) -> Result<i64> {
+fn score_point(seqs: &[SeqRecord], m: &SubstMatrix, g: GapModel, dp: MsaDp) -> Result<i64> {
     let d = distance_matrix(seqs, m, g, &NoProgress)?;
     let tree = build_tree(&d, TreeMethod::Upgma)?;
     let store_for = |_: &str| -> Result<Box<dyn CheckpointStore>> { Ok(Box::new(MemStore::new())) };
@@ -50,6 +51,7 @@ fn score_point(seqs: &[SeqRecord], m: &SubstMatrix, g: GapModel) -> Result<i64> 
         &tree,
         m,
         g,
+        dp,
         &store_for,
         false,
         &NoProgress,
@@ -57,9 +59,10 @@ fn score_point(seqs: &[SeqRecord], m: &SubstMatrix, g: GapModel) -> Result<i64> 
     Ok(sp_score(&msa, m, g))
 }
 
-/// Choose gap penalties for `seqs` by grid search, as upstream
-/// SequenceMSAligner's `find_optimal_gap_penalties` (`src/main.cpp` at
-/// c56be4d, lines 3171–3359).
+/// Choose gap penalties for `seqs` by grid search, following the procedure
+/// of upstream SequenceMSAligner's `find_optimal_gap_penalties`
+/// (`src/main.cpp` at c56be4d, lines 3171–3359). The scores are not
+/// upstream's: see deviation 7 below.
 ///
 /// Grid ([`GapGrid`]): protein open −30..=−6 step 2 × extend −5..=−0.25
 /// step 0.25 (13 × 20); DNA and RNA open −25..=−5 step 2 × extend
@@ -70,17 +73,24 @@ fn score_point(seqs: &[SeqRecord], m: &SubstMatrix, g: GapModel) -> Result<i64> 
 /// Each point `(open, extend)` is one [`GapModel`] with exactly those
 /// values. Upstream's sanity check skips points with
 /// `|open| < 3 · |extend|` (lines 3259–3262); they score `i64::MIN`. Every
-/// other point, as upstream (lines 3264–3333): [`distance_matrix`] under
+/// other point runs upstream's steps (lines 3264–3333): [`distance_matrix`] under
 /// the point's gaps, a [`TreeMethod::Upgma`] tree (upstream always uses
-/// UPGMA here), the [`Builder::Progressive`] MSA ([`build`], private stores,
-/// no playback) and its [`sp_score`] under the point's gaps. Scores are
-/// compared raw, without normalisation, as upstream.
+/// UPGMA here), the [`Builder::Progressive`] MSA ([`build`] with `dp`,
+/// private stores, no playback; unbanded, so the tile does not change the
+/// result) and its [`sp_score`] under the point's gaps (exact, deviation 7).
+/// Scores are compared raw, without normalisation, as upstream does.
+///
+/// SP gap scoring (deviation 7): upstream's `calculate_sp_score` rounds the
+/// gap penalties to integers (`std::round`, `src/main.cpp` lines
+/// 1315–1316), so it scores extend −0.25 as 0 and −0.5 … −1.25 as −1.
+/// alignwave's [`sp_score`] charges the exact quarter-unit penalties, so
+/// grid scores, and possibly the chosen point, can differ from upstream's.
 ///
 /// Choice: the highest SP; ties go to the first point in grid order (open is
 /// the outer loop, extend the inner), as upstream's strict `>` scan over the
 /// row-major results (lines 3337–3345).
 ///
-/// Gap semantics (deviation): upstream charges `gap_open + gap_extend` for
+/// Gap semantics (deviation 2): upstream charges `gap_open + gap_extend` for
 /// a gap's first residue, alignwave's [`GapModel`] charges `open`. The grid
 /// values are used as alignwave's `open` and `extend` directly, so the
 /// chosen model is valid input for every alignwave entry point.
@@ -93,17 +103,20 @@ fn score_point(seqs: &[SeqRecord], m: &SubstMatrix, g: GapModel) -> Result<i64> 
 /// `Advance { n: 1 }` per point (skipped points included).
 ///
 /// Errors: fewer than 2 sequences is
-/// `InvalidInput("msa needs at least 2 sequences")`; errors of the first
-/// failing point in grid order propagate.
+/// `InvalidInput("msa needs at least 2 sequences")`; tile 0 is
+/// `InvalidInput`, a kernel that cannot run here `Unsupported`; errors of
+/// the first failing point in grid order propagate.
 pub fn gap_search(
     seqs: &[SeqRecord],
     alpha: Alphabet,
     m: &SubstMatrix,
+    dp: MsaDp,
     progress: &dyn ProgressSink,
 ) -> Result<(GapModel, GapGrid)> {
     if seqs.len() < 2 {
         return Err(AwError::InvalidInput(NEED_TWO.into()));
     }
+    check_dp(dp)?;
     let (opens, extends) = axes(alpha);
     let points: Vec<(i32, i32)> = opens
         .iter()
@@ -118,7 +131,7 @@ pub fn gap_search(
         let r = if o.abs() < 3 * e.abs() {
             Ok(i64::MIN)
         } else {
-            score_point(seqs, m, GapModel { open: o, extend: e })
+            score_point(seqs, m, GapModel { open: o, extend: e }, dp)
         };
         progress.event(ProgressEvent::Advance {
             id: STAGE_GAP_SEARCH.into(),
