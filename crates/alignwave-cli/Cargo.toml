@@ -1,0 +1,16 @@
+[package]
+name = "alignwave-cli"
+description = "alignwave command-line interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "alignwave"
+path = "src/main.rs"
+
+[dependencies]
+alignwave-core = { path = "../alignwave-core" }

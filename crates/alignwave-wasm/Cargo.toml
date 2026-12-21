@@ -1,0 +1,16 @@
+[package]
+name = "alignwave-wasm"
+description = "WebAssembly bindings for alignwave"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+alignwave-core = { path = "../alignwave-core", default-features = false, features = ["std", "wasm"] }
+wasm-bindgen = "0.2"

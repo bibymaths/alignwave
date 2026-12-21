@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "alignwave"
+type: software
+authors:
+  - name: "bibymaths"
+repository-code: "https://github.com/bibymaths/alignwave"
+license: MIT
+version: 0.1.0
+abstract: >-
+  Fast pairwise and multiple sequence alignment in Rust with SIMD kernels, a
+  tiled checkpoint-and-recompute DP engine, a CLI, Python bindings and a
+  browser viewer.
+references:
+  - type: software
+    title: "SequenceAligner"
+    authors:
+      - name: "bibymaths"
+    repository-code: "https://github.com/bibymaths/SequenceAligner"
+    doi: "10.5281/zenodo.15414690"

@@ -1,0 +1,22 @@
+[package]
+name = "alignwave-py"
+description = "Python bindings for alignwave"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "alignwave"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# maturin enables pyo3/extension-module via pyproject.toml; kept off so
+# `cargo test --workspace` can link.
+default = []
+
+[dependencies]
+alignwave-core = { path = "../alignwave-core" }
+pyo3 = { version = "0.23", features = ["abi3-py39"] }
