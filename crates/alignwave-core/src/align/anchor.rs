@@ -29,8 +29,8 @@ use super::seed_index::{FmIndexSeed, SeedIndex};
 use super::stats::AlignStats;
 use crate::dp::types::gap_cost;
 use crate::dp::{
-    run_forward, traceback, CellScorer, CheckpointStore, DpProblem, KernelKind, LcsScorer, Mode,
-    Op, Path, ResidueScorer, TileGrid,
+    run_forward, traceback, CellScorer, CheckpointStore, DpProblem, KernelKind, LcsScorer,
+    MemStore, Mode, Op, Path, ResidueScorer, TileGrid,
 };
 use crate::progress::ProgressSink;
 use crate::{
@@ -46,10 +46,12 @@ pub struct Seed {
 }
 
 /// A window DP that ran through the tiled engine during an anchored
-/// alignment, with the store it filled (requested as `run_id`).
+/// alignment with playback, with the store it filled (requested as
+/// `run_id`). Runs without playback record none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowRun {
-    /// `"<run_id>-w<k>"`, `k` counting these windows from 0 in path order.
+    /// `"<run_id>-w<k>"`, `k` counting from 0, in path order, only the
+    /// windows that ran the tiled engine (not empty or pure-gap windows).
     pub run_id: String,
     /// Half-open residue range of `a` the window covers.
     pub a_range: (usize, usize),
@@ -259,12 +261,14 @@ fn pct(x: usize, of: usize) -> f64 {
 ///   [`AwError::InvalidInput`] (multi-hit search needs the full matrix).
 /// - `Ok(None)`: the chain covers less than [`MIN_CHAIN_COVERAGE_PCT`] % of
 ///   the shorter sequence; nothing was run and `store_for` was not called.
-/// - Every window DP that runs through the tiled engine requests its store
-///   as `store_for("<run_id>-w<k>")` (k from 0, in path order) and is listed
-///   in [`PairwiseResult::windows`]. Global windows with
-///   `playback == false` run in linear space instead, with no store and no
-///   [`WindowRun`]. Local and Lcs windows always use the tiled engine
-///   (as in the full DP, `playback` only switches Global).
+/// - With `playback == true`, every window DP runs through the tiled engine,
+///   requests its store as `store_for("<run_id>-w<k>")` and is listed in
+///   [`PairwiseResult::windows`]. `k` counts, from 0 in path order, only the
+///   windows that run the tiled engine: empty windows and pure gap runs need
+///   no DP and get no number, so the ids have no holes.
+/// - With `playback == false`, `store_for` is never called and `windows`
+///   stays empty: Global windows run in linear space, Local and Lcs windows
+///   on a private in-memory store dropped after the traceback.
 pub fn anchored_align(
     a: &SeqRecord,
     b: &SeqRecord,
@@ -399,8 +403,6 @@ impl Ctx<'_> {
                 self.progress,
             ));
         }
-        let id = format!("{}-w{}", self.run_id, self.windows.len());
-        let store = (self.store_for)(&id)?;
         let p = DpProblem {
             mode,
             gaps,
@@ -412,6 +414,16 @@ impl Ctx<'_> {
             n: wb.len(),
             tile: self.opts.tile,
         };
+        if !self.opts.playback {
+            // No playback: a private store, dropped after the traceback; no
+            // store_for call and no WindowRun.
+            let store = MemStore::new();
+            let s = run_forward(&p, grid, &store, self.progress)?;
+            let path = traceback(&p, &s, &store)?;
+            return Ok((s.score, path));
+        }
+        let id = format!("{}-w{}", self.run_id, self.windows.len());
+        let store = (self.store_for)(&id)?;
         let s = run_forward(&p, grid, store.as_ref(), self.progress)?;
         let path = traceback(&p, &s, store.as_ref())?;
         self.windows.push(WindowRun {

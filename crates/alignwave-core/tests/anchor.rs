@@ -507,7 +507,6 @@ fn lcs_anchored() {
         c
     };
     assert_eq!(r.score, matches as f64);
-    // Lcs windows always use the tiled engine, playback or not.
     assert!(!r.windows.is_empty());
     check_windows(&r, &rc);
 }
@@ -664,4 +663,57 @@ fn store_errors_propagate() {
     };
     let e = align(&a, &b, &o, &failing, &NoProgress).unwrap_err();
     assert!(matches!(&e, AwError::Store(m) if m.contains("-w0")), "{e}");
+}
+
+/// Anchored Lcs and Local runs: with playback every tiled window requests
+/// `<run_id>-w<k>` and has a matching WindowRun; without playback
+/// `store_for` is never called, `windows` is empty and the result is the
+/// same.
+#[test]
+fn window_stores_follow_playback() {
+    let (a, b) = core_with_insertions(16, Some(60));
+    let mut g = Lcg(22);
+    let core = g.seq(DNA, 800);
+    let mut la = g.seq(DNA, 400);
+    la.extend_from_slice(&core);
+    la.extend(g.seq(DNA, 300));
+    let mut lb = g.seq(DNA, 200);
+    lb.extend_from_slice(&core);
+    lb.extend(g.seq(DNA, 500));
+    let (la, lb) = (rec("pa", &la), rec("pb", &lb));
+    for (mode, x, y) in [(Mode::Lcs, &a, &b), (Mode::Local, &la, &lb)] {
+        let mut o = opts(Alphabet::Dna, mode, AnchorPolicy::Force);
+        o.playback = true;
+        let rc = Recording::default();
+        let with = align(x, y, &o, &rc.store_for(), &NoProgress).unwrap();
+        assert!(has_warning(&with, "anchored_alignment"), "{mode:?}");
+        assert!(!with.windows.is_empty(), "{mode:?}");
+        let ids = rc.ids();
+        let names: Vec<String> = with.windows.iter().map(|w| w.run_id.clone()).collect();
+        assert_eq!(ids, names, "{mode:?}: one store_for call per WindowRun");
+        for (k, id) in ids.iter().enumerate() {
+            assert_eq!(*id, format!("{}-w{k}", with.run_id));
+        }
+        check_windows(&with, &rc);
+
+        o.playback = false;
+        let rc = Recording::default();
+        let without = align(x, y, &o, &rc.store_for(), &NoProgress).unwrap();
+        assert_eq!(
+            rc.ids().len(),
+            0,
+            "{mode:?}: store_for called without playback"
+        );
+        assert!(without.windows.is_empty(), "{mode:?}");
+        assert!(has_warning(&without, "anchored_alignment"));
+        assert_eq!(
+            (without.score, &without.path),
+            (with.score, &with.path),
+            "{mode:?}"
+        );
+        let d = anchored_align(x, y, &o, &no_store, &NoProgress)
+            .unwrap()
+            .unwrap();
+        assert!(d.windows.is_empty());
+    }
 }

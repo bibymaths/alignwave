@@ -187,8 +187,9 @@ pub(crate) fn prepare(a: &SeqRecord, b: &SeqRecord, opts: &PairwiseOptions) -> R
 ///   exception is Mode::Global with `playback == false`: it runs
 ///   [`super::hirschberg`] in linear space (progress stage
 ///   [`super::STAGE_HIRSCHBERG`]) and never calls `store_for`.
-/// - An anchored run calls it once per tiled window, with
-///   `id = "<run_id>-w<k>"` (see [`super::WindowRun`]).
+/// - An anchored run with playback calls it once per tiled window, with
+///   `id = "<run_id>-w<k>"` (see [`super::WindowRun`]); without playback it
+///   never calls it.
 pub fn align(
     a: &SeqRecord,
     b: &SeqRecord,
