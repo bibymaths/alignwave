@@ -7,8 +7,9 @@
 //! the full-matrix reference does, so the path is identical to it.
 
 use super::engine::{
-    check_scorer, check_summary_kernel, recompute_view, DpProblem, ForwardSummary,
+    check_mask, check_scorer, check_summary_kernel, recompute_view, DpProblem, ForwardSummary,
 };
+use super::mask::TileMask;
 use super::store::CheckpointStore;
 use super::tiebreak::{e_from_open, f_from_open, h_move, local_stop, sat_add};
 use super::types::{Boundary, Mode, Op, TileCells, TileCoords};
@@ -80,11 +81,16 @@ impl TileView {
         p: &DpProblem,
         s: &ForwardSummary,
         store: &dyn CheckpointStore,
+        mask: Option<&TileMask>,
         i: usize,
         j: usize,
     ) -> Result<TileView> {
         let (ti, tj) = ((i - 1) / s.grid.tile, (j - 1) / s.grid.tile);
-        let (cells, top, left) = recompute_view(p, s, store, ti, tj)?;
+        assert!(
+            mask.map_or(true, |mk| mk.computed(ti, tj)),
+            "traceback entered skipped tile ({ti},{tj}) at cell ({i},{j})"
+        );
+        let (cells, top, left) = recompute_view(p, s, store, mask, ti, tj)?;
         Ok(TileView {
             t: cells.coords,
             cells,
@@ -140,12 +146,34 @@ impl TileView {
 /// [`AwError::Unsupported`] if `s.kernel` cannot run here, and store errors
 /// unchanged.
 pub fn traceback(p: &DpProblem, s: &ForwardSummary, store: &dyn CheckpointStore) -> Result<Path> {
+    traceback_masked(p, s, store, None)
+}
+
+/// [`traceback`] of a [`super::run_forward_masked`] run, with the same
+/// `mask` (`None`: exactly [`traceback`]).
+///
+/// Skipped tiles are never recomputed or read from `store`; their cells are
+/// [`super::NEG_INF`] to the walk (see [`super::mask`]). The walk asserts
+/// that it never enters a skipped tile: from an end cell with a finite score
+/// every move goes to a cell with a finite score, and skipped cells have
+/// none, so entering one is a bug (or a mask that cuts every path to the
+/// end cell, whose score is then [`super::NEG_INF`]).
+///
+/// Errors: as [`traceback`], plus [`AwError::InvalidInput`] when the mask
+/// was made for a different grid shape.
+pub fn traceback_masked(
+    p: &DpProblem,
+    s: &ForwardSummary,
+    store: &dyn CheckpointStore,
+    mask: Option<&TileMask>,
+) -> Result<Path> {
     check_summary_kernel(s.kernel)?;
     let grid = s.grid;
     check_scorer(p, grid)?;
     if grid.tile == 0 {
         return Err(AwError::InvalidInput("tile size must be >= 1".into()));
     }
+    check_mask(mask, grid)?;
     let end = s.end;
     if end.0 > grid.m || end.1 > grid.n {
         return Err(AwError::InvalidInput(format!(
@@ -176,7 +204,7 @@ pub fn traceback(p: &DpProblem, s: &ForwardSummary, store: &dyn CheckpointStore)
             break;
         }
         if !view.as_ref().is_some_and(|v| v.contains(i, j)) {
-            view = Some(TileView::load(p, s, store, i, j)?);
+            view = Some(TileView::load(p, s, store, mask, i, j)?);
         }
         let v = view.as_ref().expect("view loaded above");
         let (hv, ev, fv) = v.at(i, j);

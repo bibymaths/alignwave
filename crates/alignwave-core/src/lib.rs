@@ -24,15 +24,15 @@ pub use analysis::{
 };
 pub use dp::{
     fill_tile, fill_tile_scalar, initial_left, initial_top, left_for, recompute_tile, run_forward,
-    top_for, traceback, Boundary, CellScorer, CheckpointStore, DirStore, DpProblem, ForwardSummary,
-    KernelKind, LcsScorer, MemStore, Mode, Op, Path, ResidueScorer, TileCells, TileCoords,
-    TileGrid, TileResult, NEG_INF,
+    run_forward_masked, top_for, traceback, traceback_masked, Boundary, CellScorer,
+    CheckpointStore, DirStore, DpProblem, ForwardSummary, KernelKind, LcsScorer, MemStore, Mode,
+    Op, Path, ResidueScorer, TileCells, TileCoords, TileGrid, TileMask, TileResult, NEG_INF,
 };
 pub use error::{AwError, Result, Warning};
 pub use io::{make_ids_unique, parse_fasta, read_fasta, SeqRecord};
 pub use msa::{
-    build_tree, distance_matrix, Msa, Profile, ProfileScorer, Tree, TreeMethod, TreeNode, GAP_SLOT,
-    PROFILE_SLOTS, STAGE_DISTANCES,
+    best_of, build_tree, distance_matrix, sp_score, Builder, MergeStep, Msa, Profile,
+    ProfileScorer, Tree, TreeMethod, TreeNode, GAP_SLOT, PROFILE_SLOTS, STAGE_DISTANCES,
 };
 pub use progress::{NoProgress, ProgressEvent, ProgressSink};
 pub use scoring::{default_matrix, from_units, to_units, GapModel, SubstMatrix, SCALE};

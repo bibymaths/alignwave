@@ -197,7 +197,7 @@ impl<'a> ProfileScorer<'a> {
 
 /// `num / den` (`den > 0`) rounded half away from zero.
 #[inline]
-fn div_round(num: i64, den: i64) -> i32 {
+pub(super) fn div_round(num: i64, den: i64) -> i32 {
     let q = (2 * num.abs() + den) / (2 * den);
     (if num < 0 { -q } else { q }) as i32
 }

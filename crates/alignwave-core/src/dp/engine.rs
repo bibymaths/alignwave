@@ -7,10 +7,13 @@
 
 use super::grid::TileGrid;
 use super::kernel::{fill_tile, KernelKind};
+use super::mask::TileMask;
 use super::scorer::CellScorer;
 use super::store::CheckpointStore;
 use super::tiebreak::better_end;
-use super::types::{initial_left, initial_top, Boundary, Mode, TileCells, TileCoords, TileResult};
+use super::types::{
+    initial_left, initial_top, Boundary, Mode, TileCells, TileCoords, TileResult, NEG_INF,
+};
 use crate::progress::{ProgressEvent, ProgressSink};
 use crate::{AwError, GapModel, Result};
 
@@ -63,7 +66,30 @@ pub fn run_forward(
     store: &dyn CheckpointStore,
     progress: &dyn ProgressSink,
 ) -> Result<ForwardSummary> {
-    forward(p, grid, store, progress, true)
+    forward(p, grid, store, progress, None, true)
+}
+
+/// [`run_forward`] over the computed tiles of `mask` only (`None`: every
+/// tile, exactly [`run_forward`]).
+///
+/// A skipped tile is not filled and never `put` to `store`; to its
+/// neighbours its cells are [`NEG_INF`] in every layer (see
+/// [`super::mask`]). End-cell candidates come from computed tiles only, so
+/// a Global/Lcs run whose bottom-right tile is skipped ends at `(m, n)` with
+/// score [`NEG_INF`]. The caller chooses a mask that holds a path between
+/// the end cells it needs; [`TileMask::band`] around a band that contains
+/// both corner diagonals does.
+///
+/// Errors: as [`run_forward`], plus [`AwError::InvalidInput`] when the mask
+/// was made for a different grid shape.
+pub fn run_forward_masked(
+    p: &DpProblem,
+    grid: TileGrid,
+    store: &dyn CheckpointStore,
+    progress: &dyn ProgressSink,
+    mask: Option<&TileMask>,
+) -> Result<ForwardSummary> {
+    forward(p, grid, store, progress, mask, true)
 }
 
 /// [`run_forward`] without rayon, for tests that compare both paths.
@@ -75,7 +101,7 @@ pub fn run_forward_sequential(
     store: &dyn CheckpointStore,
     progress: &dyn ProgressSink,
 ) -> Result<ForwardSummary> {
-    forward(p, grid, store, progress, false)
+    forward(p, grid, store, progress, None, false)
 }
 
 /// Top boundary of tile `(ti, tj)` (length `w + 1`): the initial row at the
@@ -88,9 +114,32 @@ pub fn top_for(
     ti: usize,
     tj: usize,
 ) -> Result<Boundary> {
+    top_for_masked(p, grid, store, None, ti, tj)
+}
+
+/// [`top_for`] under a tile mask: below a skipped tile the top boundary is
+/// [`NEG_INF`] except its corner (index 0), which is the last cell of the
+/// skipped tile's left boundary.
+pub(crate) fn top_for_masked(
+    p: &DpProblem,
+    grid: TileGrid,
+    store: &dyn CheckpointStore,
+    mask: Option<&TileMask>,
+    ti: usize,
+    tj: usize,
+) -> Result<Boundary> {
     let t = checked_coords(grid, ti, tj)?;
     if ti == 0 {
         return Ok(initial_top(p.mode, p.gaps, t.c0, t.c1));
+    }
+    if mask.is_some_and(|mk| !mk.computed(ti - 1, tj)) {
+        let corner = left_for_masked(p, grid, store, mask, ti - 1, tj)?;
+        let last = corner.len() - 1;
+        let mut top = Boundary::filled(t.width() + 1, NEG_INF, NEG_INF, NEG_INF);
+        top.h[0] = corner.h[last];
+        top.e[0] = corner.e[last];
+        top.f[0] = corner.f[last];
+        return Ok(top);
     }
     let top = store.bottom(ti - 1, tj)?;
     check_len(&top, t.width() + 1, "bottom", ti - 1, tj)?;
@@ -118,9 +167,25 @@ pub fn left_for(
     ti: usize,
     tj: usize,
 ) -> Result<Boundary> {
+    left_for_masked(p, grid, store, None, ti, tj)
+}
+
+/// [`left_for`] under a tile mask: right of a skipped tile the left
+/// boundary is all [`NEG_INF`].
+pub(crate) fn left_for_masked(
+    p: &DpProblem,
+    grid: TileGrid,
+    store: &dyn CheckpointStore,
+    mask: Option<&TileMask>,
+    ti: usize,
+    tj: usize,
+) -> Result<Boundary> {
     let t = checked_coords(grid, ti, tj)?;
     if tj == 0 {
         return Ok(initial_left(p.mode, p.gaps, t.r0, t.r1));
+    }
+    if mask.is_some_and(|mk| !mk.computed(ti, tj - 1)) {
+        return Ok(Boundary::filled(t.height(), NEG_INF, NEG_INF, NEG_INF));
     }
     let left = store.right(ti, tj - 1)?;
     check_len(&left, t.height(), "right", ti, tj - 1)?;
@@ -144,7 +209,7 @@ pub fn recompute_tile(
     tj: usize,
 ) -> Result<TileCells> {
     check_summary_kernel(s.kernel)?;
-    Ok(recompute_view(p, s, store, ti, tj)?.0)
+    Ok(recompute_view(p, s, store, None, ti, tj)?.0)
 }
 
 /// [`recompute_tile`] plus the top and left boundaries it was filled from.
@@ -153,14 +218,15 @@ pub(crate) fn recompute_view(
     p: &DpProblem,
     s: &ForwardSummary,
     store: &dyn CheckpointStore,
+    mask: Option<&TileMask>,
     ti: usize,
     tj: usize,
 ) -> Result<(TileCells, Boundary, Boundary)> {
     let grid = s.grid;
     check_scorer(p, grid)?;
     let t = checked_coords(grid, ti, tj)?;
-    let top = top_for(p, grid, store, ti, tj)?;
-    let left = left_for(p, grid, store, ti, tj)?;
+    let top = top_for_masked(p, grid, store, mask, ti, tj)?;
+    let left = left_for_masked(p, grid, store, mask, ti, tj)?;
     let mut cells = TileCells::default();
     fill_tile(
         s.kernel,
@@ -199,6 +265,20 @@ pub(crate) fn check_scorer(p: &DpProblem, grid: TileGrid) -> Result<()> {
     Ok(())
 }
 
+/// A mask must have been made for `grid`'s shape.
+pub(crate) fn check_mask(mask: Option<&TileMask>, grid: TileGrid) -> Result<()> {
+    match mask {
+        Some(mk) if grid.tile >= 1 && !mk.fits(grid) => Err(AwError::InvalidInput(format!(
+            "tile mask is {}x{} but the grid has {}x{} tiles",
+            mk.shape().0,
+            mk.shape().1,
+            grid.tiles_r(),
+            grid.tiles_c()
+        ))),
+        _ => Ok(()),
+    }
+}
+
 fn checked_coords(grid: TileGrid, ti: usize, tj: usize) -> Result<TileCoords> {
     if grid.tile == 0 {
         return Err(AwError::InvalidInput("tile size must be >= 1".into()));
@@ -228,6 +308,7 @@ fn forward(
     grid: TileGrid,
     store: &dyn CheckpointStore,
     progress: &dyn ProgressSink,
+    mask: Option<&TileMask>,
     parallel: bool,
 ) -> Result<ForwardSummary> {
     let kernel = p.kernel.resolve()?;
@@ -240,6 +321,7 @@ fn forward(
         return Err(AwError::InvalidInput("tile size must be >= 1".into()));
     }
     check_scorer(p, grid)?;
+    check_mask(mask, grid)?;
 
     progress.event(ProgressEvent::StageStart {
         id: STAGE_FORWARD.into(),
@@ -249,16 +331,21 @@ fn forward(
 
     let mut end = EndCell::new(p, grid);
     for wf in grid.wavefronts() {
-        let fill = |t: &TileCoords| -> Result<TileResult> {
-            let top = top_for(p, grid, store, t.ti, t.tj)?;
-            let left = left_for(p, grid, store, t.ti, t.tj)?;
+        let fill = |t: &TileCoords| -> Result<Option<TileResult>> {
+            if mask.is_some_and(|mk| !mk.computed(t.ti, t.tj)) {
+                return Ok(None);
+            }
+            let top = top_for_masked(p, grid, store, mask, t.ti, t.tj)?;
+            let left = left_for_masked(p, grid, store, mask, t.ti, t.tj)?;
             let r = fill_tile(kernel, p.mode, p.gaps, p.scorer, *t, &top, &left, None);
             store.put(*t, &r)?;
-            Ok(r)
+            Ok(Some(r))
         };
         let results = map_tiles(&wf, parallel, fill);
         for (t, r) in wf.iter().zip(results) {
-            end.add(t, &r?);
+            if let Some(r) = r? {
+                end.add(t, &r);
+            }
         }
         progress.event(ProgressEvent::Advance {
             id: STAGE_FORWARD.into(),
@@ -279,9 +366,10 @@ fn forward(
 }
 
 /// Run `f` over the tiles of one wavefront, results in tile order.
-fn map_tiles<F>(wf: &[TileCoords], parallel: bool, f: F) -> Vec<Result<TileResult>>
+fn map_tiles<T, F>(wf: &[TileCoords], parallel: bool, f: F) -> Vec<Result<T>>
 where
-    F: Fn(&TileCoords) -> Result<TileResult> + Sync + Send,
+    T: Send,
+    F: Fn(&TileCoords) -> Result<T> + Sync + Send,
 {
     #[cfg(feature = "native")]
     if parallel && wf.len() > 1 {
@@ -313,7 +401,9 @@ impl EndCell {
                 } else if n == 0 {
                     initial_left(p.mode, p.gaps, 1, m + 1).h[m - 1]
                 } else {
-                    i32::MIN // replaced by the bottom-right tile
+                    // Replaced by the bottom-right tile; stays NEG_INF only
+                    // when a mask skips that tile.
+                    NEG_INF
                 };
                 (h, m, n)
             }

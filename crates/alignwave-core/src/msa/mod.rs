@@ -5,13 +5,27 @@
 //!   [`crate::CellScorer`] for profile-profile DP through the tiled engine.
 //! - [`distance_matrix`]: `1 − identity` of every pairwise global alignment.
 //! - [`build_tree`]: UPGMA or neighbour-joining guide trees ([`Tree`]).
+//! - [`build`] / [`build_all`]: progressive, FFT-banded and library MSA
+//!   builders merging profiles along the tree ([`Builder`], [`MergeStep`]).
+//! - [`sp_score`] and [`best_of`]: sum-of-pairs score and the choice
+//!   between builder results.
 
 mod distance;
+mod fft_banded;
+mod library;
 mod profile;
+mod progressive;
+mod sp;
+mod steps;
 mod tree;
 
 pub use distance::{distance_matrix, STAGE_DISTANCES};
+pub use fft_banded::{fft_band, fft_diagonal, residue_signal, FFT_HALF_WIDTH};
+pub use library::STAGE_LIBRARY_PAIRS;
 pub use profile::{Profile, ProfileScorer, GAP_SLOT, PROFILE_SLOTS};
+pub use progressive::{build, build_all, merge_msas, MSA_TILE};
+pub use sp::sp_score;
+pub use steps::{best_of, Builder, MergeStep};
 pub use tree::{build_tree, Tree, TreeMethod, TreeNode};
 
 use crate::{AwError, Result};
