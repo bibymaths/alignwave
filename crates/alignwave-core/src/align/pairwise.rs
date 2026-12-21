@@ -1,6 +1,8 @@
 //! [`align`]: one pair, any mode.
 
-use super::anchor::{check_anchorable, try_anchored, Anchored, WindowRun, AUTO_ANCHOR_CELLS};
+use super::anchor::{
+    auto_anchors, auto_exceeds, check_anchorable, try_anchored, Anchored, WindowRun,
+};
 use super::hirschberg::{linear_global, LEAF_CELLS};
 use super::multi_local::{extra_hits, MAX_MULTI_HIT_CELLS};
 use super::stats::AlignStats;
@@ -171,11 +173,13 @@ pub(crate) fn prepare(a: &SeqRecord, b: &SeqRecord, opts: &PairwiseOptions) -> R
 ///
 /// Anchoring ([`PairwiseOptions::anchoring`], see [`super::anchored_align`]):
 /// - `Off` never anchors.
-/// - `Auto` anchors when `m * n > 25_000_000`
-///   ([`super::AUTO_ANCHOR_CELLS`]). In SemiGlobal mode it runs the full DP
-///   instead, with warning `"anchoring_unsupported_mode"`.
-/// - `Force` always tries to anchor; SemiGlobal is
-///   [`AwError::Unsupported`].
+/// - `Auto` anchors only in Global and Lcs mode, and only when
+///   `m * n > 50_000_000_000` ([`super::AUTO_ANCHOR_CELLS`]). Local never
+///   anchors under `Auto`: it always runs the full DP. In SemiGlobal mode
+///   above the threshold it runs the full DP with warning
+///   `"anchoring_unsupported_mode"`.
+/// - `Force` always tries to anchor (the only way to anchor Local);
+///   SemiGlobal is [`AwError::Unsupported`].
 /// - When anchoring applies, `local_hits > 1` is [`AwError::InvalidInput`].
 /// - When the anchor chain is too sparse the full DP runs, with warning
 ///   `"anchoring_fallback"` (also under `Force`).
@@ -203,8 +207,7 @@ pub fn align(
     let attempt = match opts.anchoring {
         AnchorPolicy::Off => false,
         AnchorPolicy::Auto => {
-            let big = (m as u128) * (n as u128) > AUTO_ANCHOR_CELLS;
-            if big && opts.mode == Mode::SemiGlobal {
+            if opts.mode == Mode::SemiGlobal && auto_exceeds(m, n) {
                 warnings.push(Warning {
                     code: "anchoring_unsupported_mode",
                     message: format!(
@@ -214,7 +217,7 @@ pub fn align(
                 });
                 false
             } else {
-                big
+                auto_anchors(opts.mode, m, n)
             }
         }
         AnchorPolicy::Force => true,

@@ -70,8 +70,22 @@ pub struct WindowRun {
 /// low-complexity runs cost neither seeds nor locate work.
 pub const MAX_HITS_PER_KMER: usize = 64;
 
-/// [`crate::AnchorPolicy::Auto`] anchors when `m * n` exceeds this.
-pub const AUTO_ANCHOR_CELLS: u128 = 25_000_000;
+/// [`crate::AnchorPolicy::Auto`] anchors Global and Lcs inputs when
+/// `m * n` exceeds this (see [`auto_anchors`]).
+pub const AUTO_ANCHOR_CELLS: u128 = 50_000_000_000;
+
+/// Whether `m * n > AUTO_ANCHOR_CELLS`, computed in `u128` so it cannot
+/// overflow for any `usize` inputs.
+pub(crate) fn auto_exceeds(m: usize, n: usize) -> bool {
+    (m as u128) * (n as u128) > AUTO_ANCHOR_CELLS
+}
+
+/// The [`crate::AnchorPolicy::Auto`] decision: anchor only when `mode` is
+/// Global or Lcs and [`auto_exceeds`]`(m, n)`. Local never anchors under
+/// `Auto` (only under `Force`); SemiGlobal cannot be anchored at all.
+pub(crate) fn auto_anchors(mode: Mode, m: usize, n: usize) -> bool {
+    matches!(mode, Mode::Global | Mode::Lcs) && auto_exceeds(m, n)
+}
 
 /// Anchoring is abandoned when the chain covers less than this percentage
 /// of the shorter sequence.
@@ -595,4 +609,44 @@ pub(crate) fn try_anchored(
         warnings,
         windows,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// At and just above the threshold, via an exact factorisation:
+    /// 50_000_000_000 = 200_000 * 250_000.
+    #[test]
+    fn auto_anchors_threshold() {
+        assert_eq!(AUTO_ANCHOR_CELLS, 50_000_000_000);
+        for mode in [Mode::Global, Mode::Lcs] {
+            assert!(!auto_anchors(mode, 200_000, 250_000), "{mode:?} at");
+            assert!(auto_anchors(mode, 200_000, 250_001), "{mode:?} above");
+            assert!(auto_anchors(mode, 250_001, 200_000), "{mode:?} above");
+            assert!(!auto_anchors(mode, 5_000, 6_000), "{mode:?} 30M");
+            assert!(!auto_anchors(mode, 0, usize::MAX), "{mode:?} empty");
+        }
+    }
+
+    #[test]
+    fn auto_never_anchors_local_or_semiglobal() {
+        for mode in [Mode::Local, Mode::SemiGlobal] {
+            assert!(!auto_anchors(mode, 200_000, 250_001), "{mode:?}");
+            assert!(!auto_anchors(mode, usize::MAX, usize::MAX), "{mode:?}");
+        }
+        // SemiGlobal above the threshold is the unsupported-mode case;
+        // Local is not.
+        assert!(auto_exceeds(200_000, 250_001));
+        assert!(!auto_exceeds(200_000, 250_000));
+    }
+
+    #[test]
+    fn auto_anchors_no_overflow() {
+        // usize::MAX^2 overflows u64 (and usize) but not u128.
+        assert!(auto_anchors(Mode::Global, usize::MAX, usize::MAX));
+        assert!(auto_anchors(Mode::Lcs, usize::MAX, 2));
+        assert!(auto_exceeds(usize::MAX, usize::MAX));
+        assert!(!auto_anchors(Mode::Global, usize::MAX, 0));
+    }
 }

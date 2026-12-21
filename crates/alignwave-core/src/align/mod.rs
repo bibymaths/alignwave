@@ -35,18 +35,19 @@ pub use stats::AlignStats;
 /// Whether [`align`] may anchor the DP on exact seed matches (see
 /// [`anchored_align`]).
 ///
-/// - `Auto` anchors when `m * n > 25_000_000` ([`AUTO_ANCHOR_CELLS`]); in
-///   SemiGlobal mode it runs the full DP with warning
-///   `"anchoring_unsupported_mode"`.
+/// - `Auto` anchors Global and Lcs inputs when `m * n > 50_000_000_000`
+///   ([`AUTO_ANCHOR_CELLS`]). It never anchors Local, which always runs the
+///   full DP under `Auto`. In SemiGlobal mode above the threshold it runs
+///   the full DP with warning `"anchoring_unsupported_mode"`.
 /// - `Off` never anchors.
-/// - `Force` always tries to anchor (SemiGlobal is
-///   [`crate::AwError::Unsupported`]).
+/// - `Force` always tries to anchor; it is the only policy that anchors
+///   Local (SemiGlobal is [`crate::AwError::Unsupported`]).
 ///
 /// When the anchor chain is too sparse, `Auto` and `Force` both fall back to
 /// the full DP with warning `"anchoring_fallback"`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum AnchorPolicy {
-    /// Anchor large inputs.
+    /// Anchor very large Global and Lcs inputs (above 5e10 cells).
     #[default]
     Auto,
     /// Never anchor.

@@ -649,8 +649,13 @@ fn local_anchored_finds_planted_core() {
 
 #[test]
 fn large_inputs_auto_policy() {
-    // 6000 x 5000 = 30M cells > 25M: Auto anchors Global, and SemiGlobal
-    // runs the full DP with a warning.
+    // 6000 x 5000 = 30M cells, far below AUTO_ANCHOR_CELLS (5e10): Auto runs
+    // the full DP in every mode, with no warning (SemiGlobal included: the
+    // unsupported-mode warning is only for inputs Auto would anchor). Force
+    // anchors Global on the same input. The Auto decision at and above the
+    // 5e10 threshold, Local's exclusion and overflow safety are unit-tested
+    // on `auto_anchors` in src/align/anchor.rs.
+    assert_eq!(alignwave_core::align::AUTO_ANCHOR_CELLS, 50_000_000_000);
     let mut g = Lcg(5);
     let core = g.seq(DNA, 4800);
     let mut a = g.seq(DNA, 600);
@@ -665,21 +670,47 @@ fn large_inputs_auto_policy() {
     let r = run(
         &a,
         &b,
-        &opts(Alphabet::Dna, Mode::Global, AnchorPolicy::Auto),
+        &opts(Alphabet::Dna, Mode::Global, AnchorPolicy::Force),
     );
     assert!(has_warning(&r, "anchored_alignment"));
     assert_consumes_both(&r, 6000, 5000);
 
-    let rc = Recording::default();
-    let o = opts(Alphabet::Dna, Mode::SemiGlobal, AnchorPolicy::Auto);
-    let r = align(&a, &b, &o, &rc.store_for(), &NoProgress).unwrap();
-    assert!(
-        has_warning(&r, "anchoring_unsupported_mode"),
-        "{:?}",
-        r.warnings
+    for mode in [Mode::Global, Mode::SemiGlobal] {
+        let rc = Recording::default();
+        let o = opts(Alphabet::Dna, mode, AnchorPolicy::Auto);
+        let r = align(&a, &b, &o, &rc.store_for(), &NoProgress).unwrap();
+        assert!(r.warnings.is_empty(), "{mode:?}: {:?}", r.warnings);
+        assert!(r.windows.is_empty(), "{mode:?}");
+        assert_eq!(rc.ids(), vec![r.run_id.clone()], "{mode:?}: one full DP");
+    }
+}
+
+/// Local with Auto never anchors, whatever the size; Force does.
+#[test]
+fn local_anchors_only_with_force() {
+    let mut g = Lcg(23);
+    let core = g.seq(DNA, 900);
+    let mut a = g.seq(DNA, 300);
+    a.extend_from_slice(&core);
+    a.extend(g.seq(DNA, 200));
+    let mut b = g.seq(DNA, 100);
+    b.extend_from_slice(&core);
+    b.extend(g.seq(DNA, 400));
+    let (a, b) = (rec("loa", &a), rec("lob", &b));
+    let auto = run(
+        &a,
+        &b,
+        &opts(Alphabet::Dna, Mode::Local, AnchorPolicy::Auto),
     );
-    assert!(r.windows.is_empty());
-    assert_eq!(rc.ids(), vec![r.run_id.clone()]);
+    let off = run(&a, &b, &opts(Alphabet::Dna, Mode::Local, AnchorPolicy::Off));
+    assert_eq!((auto.score, &auto.path), (off.score, &off.path));
+    assert!(auto.warnings.is_empty() && auto.windows.is_empty());
+    let force = run(
+        &a,
+        &b,
+        &opts(Alphabet::Dna, Mode::Local, AnchorPolicy::Force),
+    );
+    assert!(has_warning(&force, "anchored_alignment"));
 }
 
 #[test]
