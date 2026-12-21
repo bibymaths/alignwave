@@ -99,6 +99,9 @@ pub struct MsaResult {
     pub consensus: Vec<u8>,
     pub conservation: Vec<(f64, f64)>,
     pub warnings: Vec<Warning>,
+    /// The kernel every profile merge ran: `opts.kernel` resolved once
+    /// (never `Auto`).
+    pub kernel: KernelKind,
 }
 
 /// Percent identity matrix of the final MSA (controller ruling R41).
@@ -191,6 +194,11 @@ pub fn run_msa(
         kernel: opts.kernel,
     };
     check_dp(dp)?;
+    let kernel = opts.kernel.resolve()?;
+    let dp = MsaDp {
+        tile: dp.tile,
+        kernel,
+    };
     let m = &opts.matrix;
     let mut warnings = Vec::new();
 
@@ -303,5 +311,6 @@ pub fn run_msa(
         consensus: cons,
         conservation: cser,
         warnings,
+        kernel,
     })
 }

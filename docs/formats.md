@@ -81,6 +81,23 @@ shortest round-trip `f64` Display (`-2.5`, `3`). Only when
 space, and reported units instead of integer scores. Assembled by
 `assemble_h`, which recomputes every tile from the checkpoint store.
 
+## Traceback matrix text (`write_traceback_tsv`)
+
+One character per DP cell `(0..=m) x (0..=n)`, one line per row, cells tab
+separated, no header; only when `(m+1)(n+1) <= 4 000 000`. Built by
+`traceback_chars`, which recomputes H, E and F of every tile. The character
+is the move the traceback makes out of the H layer at that cell, by the
+tie-break of `dp/tiebreak.rs` (`h_move`: Diag, then Up, then Left; Lcs takes
+Diag only on a match): `D`, `U` or `L`; `S` where Local stops (`H == 0`).
+Edges: `(0, 0)` is `S`; row 0 is `L` and column 0 `U` in Global and Lcs
+mode, `S` (path start) in Local and SemiGlobal. Inside a gap run (E or F
+layer) the traceback can continue differently from the H-layer letter; one
+byte per cell does not encode the gap-layer open/extend choice. Layout of
+upstream SequenceAligner's `writeRawCharMatrix`, the text twin of
+`writeCharMatrix` (`src/main.cpp`), whose LCS pointer matrix uses the same
+`D`/`U`/`L`; deviation: tab instead of one space between cells. The binary
+`writeCharMatrix` format is not ported.
+
 ## dpbin tile files (`.awdp`)
 
 One tile per file, written by `DirStore` as `t_<ti>_<tj>.awdp` (atomically:
@@ -132,13 +149,25 @@ Archive rules:
 
 - Paths are relative and `/`-separated. Writers and readers reject (as
   `InvalidInput`) empty paths or components, `.` and `..` components, a
-  leading `/`, backslashes, `:` and control characters; a reader rejects a
-  bundle with such an entry name (zip-slip) or a duplicate name.
-- `dp/` entries are Stored (uncompressed, for random access); all others
-  Deflated (pure-Rust deflate). Entry times are the zip epoch (1980-01-01),
+  leading `/`, backslashes, `:` and control characters (NUL included); a
+  reader rejects a bundle with such an entry name, directory entries
+  included (zip-slip), and one whose central directory names an entry
+  twice (zip's `has_duplicate_names`; its name index keeps only one).
+- `dp/` entries are Stored (uncompressed, for random access), and a reader
+  rejects a bundle with a compressed `dp/` entry; all others are Deflated
+  (pure-Rust deflate).
+- Size limits on reading (against zip bombs): a `dp/` entry may decompress
+  to at most `MAX_DP_ENTRY_BYTES` = the largest possible dpbin tile
+  (`MAX_TILE_BYTES`: 12 + 65 536 + 4 (3 (2^24 + 1) + 3 * 2^24 + 3 + 256)
+  bytes), any other entry to `MAX_ENTRY_BYTES` = 256 MiB. An entry whose
+  declared size is over its limit is refused before decompressing, and
+  every read stops one byte past the limit, so a forged declared size does
+  not help; both are `InvalidInput`. Entry times are the zip epoch (1980-01-01),
   modes 0644: the same contents give the same bytes.
 - A file bundle is written to `<name>.awb.part`, synced and renamed to
-  `<name>.awb`; on any error the `.part` is deleted.
+  `<name>.awb`, then (Unix) the directory is fsynced; on any error before
+  the rename the `.part` is deleted. `--outdir` (`write_outdir`) is not
+  atomic and does not remove files of an earlier run.
 - Run ids map to `dp/<dir>`: characters outside `[A-Za-z0-9._-]` become `_`
   (a name of only dots becomes underscores). Two run ids of one bundle that
   map to the same `<dir>` are an error naming both.
@@ -173,8 +202,11 @@ within a format version. Readers ignore unknown keys and reject another
 `{open, extend}`, `tree` (`upgma`/`nj`), `builders`, `refine_rounds`,
 `refine_iters`, `seed`, `tile`, `kernel`, `playback`, `png`, `no_inputs`.
 
-Bundle warnings: `full_matrix_skipped` (anchored, no store, or more than
-4 000 000 cells), `dp_heatmap_skipped_anchored`, `dp_heatmap_skipped_no_store`;
+Bundle warnings, each with the `run_id` it is about:
+`dp_tiles_skipped_no_store` (a pairwise run, window or MSA merge without a
+checkpoint store: no `dp/<id>/` tiles), `full_matrix_skipped` (anchored, or
+more than 4 000 000 cells), `dp_heatmap_skipped_anchored`,
+`dp_heatmap_skipped_no_store` (no store and too large to recompute);
 `local_support_approx` comes from the support analysis.
 
 ### Paths
@@ -193,11 +225,12 @@ Display, `NaN` for undefined scores and `NA` for missing values.
 | `alignment/stats.tsv` | one row per result: `run_id mode score length identities similarities gaps gap_opens identity_pct similarity_pct` | |
 | `alignment/msa.fasta`, `msa.aln`, `msa.sto` | | aligned FASTA (60 columns), Clustal (60-column blocks), Stockholm with consensus |
 | `tree/guide_tree.nwk` | | Newick |
-| `matrices/<id>.dp.tsv` | full H matrix (`write_full_matrix_tsv`), recomputed from the run's tiles, only for a non-anchored run with a store and `(m+1)(n+1) <= 4e6` | |
 | `matrices/percent_identity.tsv`, `distances.tsv` | | `write_tsv_matrix` (identity x 100; distances `1 - identity` of the pairwise alignments) |
 | `dp/<id>/t_<ti>_<tj>.awdp` | the run's dpbin tiles (and `dp/<window id>/` per window) when a store was kept | per merge step with a store (FFT-banded merges: only band tiles) |
-| `plots/dp_heatmap_<mode>.*` | per non-anchored result with a store | none (one name per mode; merge paths are not kept) |
-| `plots/residue_support.*`, `substitution_heatmap.*` | first result | |
+| `dp/<id>/h.tsv` | full H matrix (`write_full_matrix_tsv`) of a non-anchored run with `(m+1)(n+1) <= 4e6`, recomputed from its tiles, or for a run without a store from a forward pass into a `MemStore` | |
+| `dp/<id>/traceback.tsv` | traceback pointer matrix (`write_traceback_tsv`, below), same runs | |
+| `plots/dp_heatmap_<mode>_<id>.*` | per non-anchored result (its store, or the recomputed one when small) | none (merge paths are not kept) |
+| `plots/residue_support_<id>.*`, `substitution_heatmap_<id>.*` | per result | |
 | `plots/blocks_comparison.*`, `method_comparison.*` | all results | |
 | `plots/identity_heatmap.*`, `dendrogram.*`, `conservation.*`, `gap_grid.*` (grid search only), `builder_comparison.*`, `refine_trace.*` | | `msa_plots` |
 | `report/<id>.support.tsv` | `a_pos dp_score local_support in_strong_block gap_distance gap_proximity` (window 5) | |
@@ -222,5 +255,6 @@ panic. `Bundle::store(run_id)` returns a read-only `CheckpointStore` over
 `dp/<id>/`: tiles are read with dpbin on demand, `put` is
 `Store("read-only bundle store")`, and meta checks follow `DirStore` (no
 `set_meta`: any header accepted; after it, a mismatching header is an
-error). An unknown run id is `InvalidInput`; a known run without tiles is a
-`Store` error.
+error); tiles are read within `MAX_DP_ENTRY_BYTES`. The run is looked up by
+its exact id in the manifest's `runs` (not by directory name): an id not
+listed there is `InvalidInput`, a listed run without tiles a `Store` error.

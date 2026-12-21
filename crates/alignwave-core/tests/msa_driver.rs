@@ -692,7 +692,12 @@ fn scalar_kernel_equals_auto() {
     let seqs = family(PROT, 5, 40, 100);
     let mut o = opts_fixed();
     o.kernel = KernelKind::Scalar;
-    assert_eq!(run(&seqs, &o), run(&seqs, &opts_fixed()));
+    let (mut scalar, auto) = (run(&seqs, &o), run(&seqs, &opts_fixed()));
+    // MsaResult records the resolved kernel; everything else is equal.
+    assert_eq!(scalar.kernel, KernelKind::Scalar);
+    assert_ne!(auto.kernel, KernelKind::Auto);
+    scalar.kernel = auto.kernel;
+    assert_eq!(scalar, auto);
 }
 
 #[test]

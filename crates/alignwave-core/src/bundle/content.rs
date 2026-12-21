@@ -10,28 +10,29 @@ use serde_json::json;
 use super::manifest::{InputEntry, Manifest, ManifestWarning, RunEntry};
 use super::writer::{store_tiles, tile_files, RunDirs};
 use super::{
-    check_rel, run_dir, safe_name, BundleContents, BundleOptions, RunStore, RunStores, Source,
-    MANIFEST, VIEWER,
+    check_rel, run_dir, run_path, safe_name, BundleContents, BundleOptions, RunStore, RunStores,
+    Source, MANIFEST, VIEWER,
 };
 use crate::align::{PairwiseOptions, PairwiseResult};
 use crate::analysis::{
     compare_methods, conserved_blocks, residue_support, substitution_counts, Block, SupportRow,
 };
 use crate::dp::{
-    assemble_h, CellScorer, CheckpointStore, DirStore, DpProblem, ForwardSummary, LcsScorer, Mode,
-    ResidueScorer, TileGrid, FULL_MATRIX_MAX_CELLS,
+    assemble_h, run_forward, traceback_chars, CellScorer, CheckpointStore, DirStore, DpProblem,
+    ForwardSummary, LcsScorer, MemStore, Mode, ResidueScorer, TileGrid, FULL_MATRIX_MAX_CELLS,
 };
 use crate::io::dpbin::TileMeta;
 use crate::io::{
     write_clustal, write_fasta_aln, write_full_matrix_tsv, write_newick, write_pair_plain,
-    write_pair_stats_json, write_stockholm, write_submission_xml, write_tsv_matrix, SubmissionInfo,
+    write_pair_stats_json, write_stockholm, write_submission_xml, write_traceback_tsv,
+    write_tsv_matrix, SubmissionInfo,
 };
 use crate::msa::{MsaOptions, MsaResult, TreeMethod};
 use crate::plots::{
     blocks_comparison, dp_heatmap, lod_mosaic, method_comparison, msa_plots, residue_support_panel,
     substitution_heatmap, PlotFormat, PlotSet,
 };
-use crate::{from_units, Alphabet, AnchorPolicy, AwError, Result, SeqRecord, SCALE};
+use crate::{from_units, Alphabet, AnchorPolicy, AwError, NoProgress, Result, SeqRecord, SCALE};
 
 /// `residue_support` window of the bundle's support profiles (the plan's
 /// default).
@@ -152,6 +153,21 @@ fn formats(png: bool) -> Vec<PlotFormat> {
     f
 }
 
+/// `plots/<name>.<ext>` -> `plots/<name>_<suffix>.<ext>`: one file per
+/// result for the per-result plots.
+fn suffixed(set: PlotSet, suffix: &str) -> PlotSet {
+    PlotSet {
+        files: set
+            .files
+            .into_iter()
+            .map(|(p, b)| match p.rsplit_once('.') {
+                Some((stem, ext)) => (format!("{stem}_{suffix}.{ext}"), b),
+                None => (format!("{p}_{suffix}"), b),
+            })
+            .collect(),
+    }
+}
+
 fn json_bytes(v: &serde_json::Value) -> Result<Vec<u8>> {
     let mut out = serde_json::to_vec_pretty(v)
         .map_err(|e| AwError::Io(std::io::Error::other(e.to_string())))?;
@@ -264,28 +280,34 @@ fn support_tsv(rows: &[SupportRow]) -> Vec<u8> {
 /// - `alignment/<id>.fasta`: [`write_pair_plain`] with width 0 (upstream's
 ///   one line per row); `alignment/<id>.stats.json`:
 ///   [`write_pair_stats_json`]; `alignment/stats.tsv`: one row per result.
-/// - `matrices/<id>.dp.tsv`: [`write_full_matrix_tsv`], recomputed from the
-///   run's store ([`assemble_h`]), when it has a store, is not anchored and
-///   `(m + 1)(n + 1) <= 4e6`; otherwise warning `full_matrix_skipped`.
 /// - `dp/<id>/t_<ti>_<tj>.awdp`: the run's tiles (and `dp/<window id>/`
-///   for each window of an anchored run), when `stores` has them.
-/// - `plots/dp_heatmap_<mode>.*` per result with a single grid and a
-///   store ([`lod_mosaic`] + [`dp_heatmap`]); anchored results get warning
-///   `dp_heatmap_skipped_anchored`, results without a store
-///   `dp_heatmap_skipped_no_store`. `plots/residue_support.*` and
-///   `plots/substitution_heatmap.*` of the first result;
-///   `plots/blocks_comparison.*` and `plots/method_comparison.*` over all.
-///   PDF and SVG, plus PNG with `bo.png`.
+///   for each window of an anchored run), when `stores` has them; a run or
+///   window without one gets warning `dp_tiles_skipped_no_store`.
+/// - `dp/<id>/h.tsv` ([`write_full_matrix_tsv`], via [`assemble_h`]) and
+///   `dp/<id>/traceback.tsv` ([`write_traceback_tsv`], via
+///   [`traceback_chars`]) for a non-anchored result with
+///   `(m + 1)(n + 1) <= 4e6`. They are recomputed from the run's store, or,
+///   without one (playback off), from a forward pass into a [`MemStore`]
+///   with the result's mode, gaps and kernel. Otherwise warning
+///   `full_matrix_skipped`.
+/// - Per result, `<id>` as suffix: `plots/dp_heatmap_<mode>_<id>.*`
+///   ([`lod_mosaic`] + [`dp_heatmap`], from the same store; anchored
+///   results get warning `dp_heatmap_skipped_anchored`, results with no
+///   store that are too large to recompute `dp_heatmap_skipped_no_store`),
+///   `plots/residue_support_<id>.*` and `plots/substitution_heatmap_<id>.*`.
+///   Over all results: `plots/blocks_comparison.*` and
+///   `plots/method_comparison.*`. PDF and SVG, plus PNG with `bo.png`.
 /// - `report/<id>.support.tsv` ([`residue_support`], window
-///   [`SUPPORT_WINDOW`]), `report/<id>.substitution.tsv`,
+///   [`SUPPORT_WINDOW`], with the same store), `report/<id>.substitution.tsv`,
 ///   `report/conserved_blocks.tsv` ([`conserved_blocks`] with
 ///   [`BLOCK_MIN_LEN`], [`BLOCK_MIN_IDENTITY`]), `report/summary.json`.
 /// - `manifest.json`, `viewer.html` (`bo.viewer_html`).
 ///
 /// Errors: `InvalidInput` for no results, a result whose path does not fit
-/// `a` x `b`, run ids that collide after sanitising, two results with the
-/// same plot path (two results of one mode) and input-name collisions;
-/// store, analysis and plot errors unchanged.
+/// `a` x `b`, duplicate run ids or run ids that collide after sanitising
+/// (every per-result path carries the run directory, so nothing else can
+/// collide) and input-name collisions; store, analysis and plot errors
+/// unchanged.
 pub fn write_pairwise_bundle(
     results: &[PairwiseResult],
     a: &SeqRecord,
@@ -351,7 +373,7 @@ pub fn write_pairwise_bundle(
     let mut block_sets: Vec<(&str, Vec<Block>)> = Vec::new();
     let mut summary = Vec::new();
 
-    for (k, r) in results.iter().enumerate() {
+    for r in results {
         let id = r.run_id.as_str();
         let dir = run_dir(id);
         let mode = r.mode.name();
@@ -388,23 +410,84 @@ pub fn write_pairwise_bundle(
             st.similarity_pct
         ));
 
-        let opened = match stores.get(id) {
+        let small = (m + 1)
+            .checked_mul(n + 1)
+            .is_some_and(|c| c <= FULL_MATRIX_MAX_CELLS);
+        let (ls, rs);
+        let scorer: &dyn CellScorer = if r.mode == Mode::Lcs {
+            ls = LcsScorer::new(&a.seq, &b.seq);
+            &ls
+        } else {
+            rs = ResidueScorer::new(&a.seq, &b.seq, &opts.matrix);
+            &rs
+        };
+        let p = DpProblem {
+            mode: r.mode,
+            gaps: r.gaps,
+            scorer,
+            kernel: r.kernel,
+        };
+        // The store the matrices, the heatmap and the support profile read:
+        // the run's own, or (small runs without one) a forward pass into a
+        // MemStore. Anchored results have no single grid: none.
+        let given = match stores.get(id) {
             Some(s) if !anchored => Some(open_store(s)?),
             _ => None,
         };
-        let cells = (m + 1).checked_mul(n + 1);
-        match &opened {
+        let mem = MemStore::new();
+        let (store, summary_fw): (Option<&dyn CheckpointStore>, Option<ForwardSummary>) =
+            if anchored {
+                (None, None)
+            } else if let Some(o) = &given {
+                let s = ForwardSummary {
+                    score: (r.score * SCALE as f64).round() as i32,
+                    end: r.path.end,
+                    grid,
+                    kernel: r.kernel,
+                };
+                (Some(o.get()), Some(s))
+            } else if small {
+                let s = run_forward(&p, grid, &mem, &NoProgress)?;
+                (Some(&mem), Some(s))
+            } else {
+                (None, None)
+            };
+        if !anchored && given.is_none() {
+            f.warn(
+                "dp_tiles_skipped_no_store",
+                format!("{id}: no checkpoint store (playback off); no dp/{dir}/ tiles"),
+                Some(id),
+            );
+        }
+        for w in &r.windows {
+            if stores.get(&w.run_id).is_none() {
+                f.warn(
+                    "dp_tiles_skipped_no_store",
+                    format!(
+                        "{}: no checkpoint store; no {}/ tiles",
+                        w.run_id,
+                        run_path(&w.run_id)
+                    ),
+                    Some(&w.run_id),
+                );
+            }
+        }
+
+        match (store, &summary_fw) {
             _ if anchored => f.warn(
                 "full_matrix_skipped",
-                format!("{id}: anchored alignment has no single DP matrix; no matrices/{dir}.dp.tsv"),
+                format!("{id}: anchored alignment has no single DP matrix; no dp/{dir}/h.tsv"),
                 Some(id),
             ),
-            None => f.warn(
-                "full_matrix_skipped",
-                format!("{id}: no checkpoint store (playback off); no matrices/{dir}.dp.tsv"),
-                Some(id),
-            ),
-            Some(_) if cells.is_none_or(|c| c > FULL_MATRIX_MAX_CELLS) => f.warn(
+            (Some(st), Some(sum)) if small => {
+                let h = assemble_h(&p, sum, st)?;
+                f.text(format!("dp/{dir}/h.tsv"), |w| write_full_matrix_tsv(&h, w))?;
+                let tb = traceback_chars(&p, sum, st)?;
+                f.text(format!("dp/{dir}/traceback.tsv"), |w| {
+                    write_traceback_tsv(&tb, w)
+                })?;
+            }
+            _ => f.warn(
                 "full_matrix_skipped",
                 format!(
                     "{id}: the {} x {} matrix exceeds the {FULL_MATRIX_MAX_CELLS}-cell limit of the text export",
@@ -413,35 +496,9 @@ pub fn write_pairwise_bundle(
                 ),
                 Some(id),
             ),
-            Some(st) => {
-                let (ls, rs);
-                let scorer: &dyn CellScorer = if r.mode == Mode::Lcs {
-                    ls = LcsScorer::new(&a.seq, &b.seq);
-                    &ls
-                } else {
-                    rs = ResidueScorer::new(&a.seq, &b.seq, &opts.matrix);
-                    &rs
-                };
-                let p = DpProblem {
-                    mode: r.mode,
-                    gaps: r.gaps,
-                    scorer,
-                    kernel: r.kernel,
-                };
-                let s = ForwardSummary {
-                    score: (r.score * SCALE as f64).round() as i32,
-                    end: r.path.end,
-                    grid,
-                    kernel: r.kernel,
-                };
-                let h = assemble_h(&p, &s, st.get())?;
-                f.text(format!("matrices/{dir}.dp.tsv"), |w| {
-                    write_full_matrix_tsv(&h, w)
-                })?;
-            }
         }
 
-        match &opened {
+        match store {
             _ if anchored => f.warn(
                 "dp_heatmap_skipped_anchored",
                 format!("{id}: anchored alignment has one tile grid per window; no DP heatmap"),
@@ -449,29 +506,25 @@ pub fn write_pairwise_bundle(
             ),
             None => f.warn(
                 "dp_heatmap_skipped_no_store",
-                format!("{id}: no checkpoint store (playback off); no DP heatmap"),
+                format!("{id}: no checkpoint store and too large to recompute; no DP heatmap"),
                 Some(id),
             ),
             Some(st) => {
-                let mosaic = lod_mosaic(st.get(), grid, None)?;
-                f.plots(dp_heatmap(
-                    &mosaic,
-                    &r.path,
-                    r.mode,
-                    &format!("DP matrix ({mode})"),
-                    &fmts,
-                )?)?;
+                let mosaic = lod_mosaic(st, grid, None)?;
+                f.plots(suffixed(
+                    dp_heatmap(
+                        &mosaic,
+                        &r.path,
+                        r.mode,
+                        &format!("DP matrix ({id})"),
+                        &fmts,
+                    )?,
+                    &dir,
+                ))?;
             }
         }
 
-        let support = residue_support(
-            r,
-            &a.seq,
-            &b.seq,
-            opts,
-            opened.as_ref().map(|o| o.get()),
-            SUPPORT_WINDOW,
-        )?;
+        let support = residue_support(r, &a.seq, &b.seq, opts, store, SUPPORT_WINDOW)?;
         for w in &support.warnings {
             f.warnings.push(ManifestWarning::from_warning(w, Some(id)));
         }
@@ -485,18 +538,14 @@ pub fn write_pairwise_bundle(
             t.push_str(&format!("{}\t{}\t{c}\n", residue(*x), residue(*y)));
         }
         f.add(format!("report/{dir}.substitution.tsv"), t.into_bytes())?;
-        if k == 0 {
-            f.plots(residue_support_panel(
-                &support.rows,
-                &format!("Residue support ({mode})"),
-                &fmts,
-            )?)?;
-            f.plots(substitution_heatmap(
-                &subs,
-                &format!("Substitutions ({mode})"),
-                &fmts,
-            )?)?;
-        }
+        f.plots(suffixed(
+            residue_support_panel(&support.rows, &format!("Residue support ({id})"), &fmts)?,
+            &dir,
+        ))?;
+        f.plots(suffixed(
+            substitution_heatmap(&subs, &format!("Substitutions ({id})"), &fmts)?,
+            &dir,
+        ))?;
 
         let blocks = conserved_blocks(r, BLOCK_MIN_LEN, BLOCK_MIN_IDENTITY);
         for bl in &blocks {
@@ -606,12 +655,12 @@ pub fn write_pairwise_bundle(
 ///   ran), `report/summary.json` and `report/submission.xml` (filled from
 ///   this run: `bo.command`, `bo.bundle_name`, the input names, the
 ///   alphabet and `opts.refine_rounds` as `iterations`).
-/// - `manifest.json` (seeds `[opts.seed]`, kernel `opts.kernel` resolved
-///   here), `viewer.html`.
+/// - `manifest.json` (seeds `[opts.seed]`, kernel [`MsaResult::kernel`];
+///   warning `dp_tiles_skipped_no_store` per merge without a store),
+///   `viewer.html`.
 ///
 /// Errors: an invalid MSA, run-id and input-name collisions
-/// (`InvalidInput`), a kernel that cannot run here (`Unsupported`); store,
-/// writer and plot errors unchanged.
+/// (`InvalidInput`); store, writer and plot errors unchanged.
 pub fn write_msa_bundle(
     r: &MsaResult,
     opts: &MsaOptions,
@@ -646,6 +695,12 @@ pub fn write_msa_bundle(
                 tile: opts.tile,
             };
             f.tiles(&dir, st, grid, meta)?;
+        } else {
+            f.warn(
+                "dp_tiles_skipped_no_store",
+                format!("{}: no checkpoint store; no dp/{dir}/ tiles", s.run_id),
+                Some(&s.run_id),
+            );
         }
     }
 
@@ -770,7 +825,7 @@ pub fn write_msa_bundle(
     })?;
 
     man.seeds = vec![opts.seed];
-    man.kernel = opts.kernel.resolve()?.name().to_string();
+    man.kernel = r.kernel.name().to_string();
     man.options = json!({
         "kind": "msa",
         "alphabet": alphabet_name(opts.alphabet),

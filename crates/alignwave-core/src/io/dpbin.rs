@@ -154,10 +154,19 @@ pub fn write_tile(
     Ok(())
 }
 
+/// Largest tile side a dpbin file may hold.
+const MAX_SIDE: usize = 1 << 24;
+
+/// Largest possible dpbin file: the fixed 12 bytes, the largest header and
+/// every array at its largest (`3 (w + 1) + 3 h + 3 + LOD_MAX^2` `i32`s
+/// with `h = w = 2^24`). Readers of untrusted containers (the bundle) use
+/// it as the size limit of a tile entry.
+pub const MAX_TILE_BYTES: u64 =
+    (12 + MAX_HEADER + 4 * (3 * (MAX_SIDE + 1) + 3 * MAX_SIDE + 3 + LOD_MAX * LOD_MAX)) as u64;
+
 /// A tile has at least one cell and each side is at most `MAX_SIDE`, which
 /// keeps every length computation far from overflow on 32-bit targets.
 fn check_coords(t: &TileCoords) -> Result<()> {
-    const MAX_SIDE: usize = 1 << 24;
     if t.r1 <= t.r0 || t.c1 <= t.c0 || t.r1 - t.r0 > MAX_SIDE || t.c1 - t.c0 > MAX_SIDE {
         return Err(bad(format!("bad tile coordinates {t:?}")));
     }

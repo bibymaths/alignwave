@@ -7,7 +7,7 @@ use std::io::Write;
 
 use crate::align::PairwiseResult;
 use crate::alphabet::{detect_alphabet, Alphabet};
-use crate::dp::{FullMatrix, FULL_MATRIX_MAX_CELLS};
+use crate::dp::{CharMatrix, FullMatrix, FULL_MATRIX_MAX_CELLS};
 use crate::msa::{Msa, GAP};
 use crate::scoring::{from_units, SCALE};
 use crate::{AwError, Result};
@@ -405,6 +405,51 @@ pub fn write_full_matrix_tsv(h: &FullMatrix, w: &mut dyn Write) -> Result<()> {
         }
         line.push('\n');
         w.write_all(line.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// A traceback pointer matrix ([`crate::dp::traceback_chars`]) as text, for
+/// problems with at most [`FULL_MATRIX_MAX_CELLS`] cells (larger ones, and
+/// a `cells` length other than `rows * cols`, are [`AwError::InvalidInput`]).
+///
+/// Follows upstream SequenceAligner `writeRawCharMatrix`, the text twin of
+/// `writeCharMatrix` (`src/main.cpp`; the pointer matrices of its LCS path
+/// use the same `D`/`U`/`L` letters): one line per matrix row
+/// (`0..=m`), one character per cell (`0..=n`), no header. Deviation: cells
+/// are separated by a tab (upstream: one space), as in
+/// [`write_full_matrix_tsv`]. Upstream's binary `writeCharMatrix` (`i32`
+/// rows, `i32` cols, then the bytes) is not ported.
+pub fn write_traceback_tsv(c: &CharMatrix, w: &mut dyn Write) -> Result<()> {
+    let cells = c.rows.checked_mul(c.cols);
+    match cells {
+        Some(n) if n <= FULL_MATRIX_MAX_CELLS => {}
+        _ => {
+            return Err(AwError::InvalidInput(format!(
+                "traceback matrix of {}x{} cells exceeds the {FULL_MATRIX_MAX_CELLS}-cell limit",
+                c.rows, c.cols
+            )))
+        }
+    }
+    if cells != Some(c.cells.len()) {
+        return Err(AwError::InvalidInput(format!(
+            "traceback matrix is {}x{} but holds {} cells",
+            c.rows,
+            c.cols,
+            c.cells.len()
+        )));
+    }
+    let mut line = Vec::with_capacity(2 * c.cols + 1);
+    for row in c.cells.chunks(c.cols.max(1)).take(c.rows) {
+        line.clear();
+        for (k, &ch) in row.iter().enumerate() {
+            if k > 0 {
+                line.push(b'\t');
+            }
+            line.push(ch);
+        }
+        line.push(b'\n');
+        w.write_all(&line)?;
     }
     Ok(())
 }

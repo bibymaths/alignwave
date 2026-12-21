@@ -240,6 +240,28 @@ fn msa_bundle_has_every_spec_path_and_round_trips_manifest() {
     assert!(xml.contains("file:result.awb"), "{xml}");
     let aln = String::from_utf8(b.file("alignment/msa.fasta").unwrap()).unwrap();
     assert!(aln.starts_with(">s1\n"), "{aln}");
+    assert_eq!(m.kernel, r.kernel.name());
+    assert!(!m
+        .warnings
+        .iter()
+        .any(|w| w.code == "dp_tiles_skipped_no_store"));
+    // Without stores: no tiles, one warning per merge naming it.
+    let c2 = write_msa_bundle(&r, &opts, &RunStores::new(), &bo).unwrap();
+    assert!(!c2.paths().iter().any(|p| p.starts_with("dp/")));
+    let skipped: Vec<&str> = c2
+        .manifest
+        .warnings
+        .iter()
+        .filter(|w| w.code == "dp_tiles_skipped_no_store")
+        .map(|w| w.run_id.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        skipped,
+        r.steps
+            .iter()
+            .map(|s| s.run_id.as_str())
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -266,12 +288,8 @@ fn pairwise_all_bundle_has_every_spec_path() {
         "alignment/stats.tsv",
         "report/summary.json",
         "report/conserved_blocks.tsv",
-        "plots/residue_support.pdf",
-        "plots/residue_support.svg",
-        "plots/residue_support.png",
         "plots/blocks_comparison.pdf",
         "plots/method_comparison.svg",
-        "plots/substitution_heatmap.pdf",
     ] {
         assert_has(&n, p);
     }
@@ -280,13 +298,19 @@ fn pairwise_all_bundle_has_every_spec_path() {
         for p in [
             format!("alignment/{id}.fasta"),
             format!("alignment/{id}.stats.json"),
-            format!("matrices/{id}.dp.tsv"),
+            format!("dp/{id}/h.tsv"),
+            format!("dp/{id}/traceback.tsv"),
             format!("report/{id}.support.tsv"),
             format!("report/{id}.substitution.tsv"),
             format!("dp/{id}/t_0_0.awdp"),
-            format!("plots/dp_heatmap_{}.pdf", r.mode.name()),
-            format!("plots/dp_heatmap_{}.svg", r.mode.name()),
-            format!("plots/dp_heatmap_{}.png", r.mode.name()),
+            format!("plots/dp_heatmap_{}_{id}.pdf", r.mode.name()),
+            format!("plots/dp_heatmap_{}_{id}.svg", r.mode.name()),
+            format!("plots/dp_heatmap_{}_{id}.png", r.mode.name()),
+            format!("plots/residue_support_{id}.pdf"),
+            format!("plots/residue_support_{id}.svg"),
+            format!("plots/residue_support_{id}.png"),
+            format!("plots/substitution_heatmap_{id}.pdf"),
+            format!("plots/substitution_heatmap_{id}.svg"),
         ] {
             assert_has(&n, &p);
         }
@@ -299,8 +323,27 @@ fn pairwise_all_bundle_has_every_spec_path() {
         );
         assert_eq!(plain, want);
     }
-    // No MSA tree for a pairwise bundle.
+    // No MSA tree for a pairwise bundle, and no matrices/ (R65: dp/).
     assert!(!has_prefix(&n, "tree/"));
+    assert!(!has_prefix(&n, "matrices/"));
+    // Inputs are copied byte for byte.
+    assert_eq!(b.file("inputs/a.fa").unwrap(), fasta(&[("seqA", A)]));
+    assert_eq!(b.file("inputs/b.fa").unwrap(), fasta(&[("seqB", B)]));
+    // dp/<id>/h.tsv equals the reference H of every mode.
+    for r in &run.results {
+        let tsv = String::from_utf8(b.file(&format!("dp/{}/h.tsv", r.run_id)).unwrap()).unwrap();
+        let got: Vec<f64> = tsv
+            .lines()
+            .flat_map(|l| l.split('\t').map(|v| v.parse::<f64>().unwrap()))
+            .collect();
+        let m = SubstMatrix::builtin("EDNAFULL").unwrap();
+        let (rs, ls) = (ResidueScorer::new(A, B, &m), LcsScorer::new(A, B));
+        let sc: &dyn CellScorer = if r.mode == Mode::Lcs { &ls } else { &rs };
+        let (h, _, _) = alignwave_core::dp::reference::full_matrices(r.mode, r.gaps, sc);
+        let want: Vec<f64> = h.iter().map(|&v| v as f64 / 4.0).collect();
+        assert_eq!(got, want, "{:?}", r.mode);
+        assert_eq!(tsv.lines().count(), A.len() + 1);
+    }
     let m = b.manifest();
     assert_eq!(m.runs.len(), 4);
     assert!(m.runs.iter().all(|e| e.kind == "pair" && e.tile == 8));
@@ -362,17 +405,21 @@ fn anchored_and_storeless_runs_skip_heatmap_and_matrix_with_warnings() {
     .unwrap();
     let bd = Bundle::open(&c.to_zip().unwrap()).unwrap();
     let n = names(&bd);
-    assert!(!has_prefix(&n, "plots/dp_heatmap_"));
-    assert!(!has_prefix(&n, "matrices/"));
-    assert!(!has_prefix(&n, "dp/"));
-    let codes: Vec<&str> = bd
-        .manifest()
-        .warnings
-        .iter()
-        .map(|w| w.code.as_str())
-        .collect();
-    assert!(codes.contains(&"dp_heatmap_skipped_no_store"), "{codes:?}");
-    assert!(codes.contains(&"full_matrix_skipped"), "{codes:?}");
+    // R65: a small storeless run is recomputed into a MemStore: matrices
+    // and heatmap, but no tiles.
+    let id = &r.run_id;
+    assert_has(&n, &format!("dp/{id}/h.tsv"));
+    assert_has(&n, &format!("dp/{id}/traceback.tsv"));
+    assert_has(&n, &format!("plots/dp_heatmap_global_{id}.svg"));
+    assert!(!n.iter().any(|p| p.ends_with(".awdp")));
+    let w: Vec<&ManifestWarning> = bd.manifest().warnings.iter().collect();
+    assert!(
+        w.iter()
+            .any(|w| w.code == "dp_tiles_skipped_no_store" && w.run_id.as_deref() == Some(id)),
+        "{w:?}"
+    );
+    assert!(!w.iter().any(|w| w.code == "full_matrix_skipped"), "{w:?}");
+    assert!(bd.store(id).is_err(), "no tiles: store is an error");
 
     // An anchored result (forced, with playback): windows, no heatmap.
     let mut fo = opts.clone();
@@ -412,6 +459,15 @@ fn anchored_and_storeless_runs_skip_heatmap_and_matrix_with_warnings() {
         .warnings
         .iter()
         .any(|w| w.code == "dp_heatmap_skipped_anchored"));
+    // A result warning lands in the manifest with its run id.
+    assert!(
+        m.warnings
+            .iter()
+            .any(|w| w.code == "anchored_alignment"
+                && w.run_id.as_deref() == Some(r.run_id.as_str())),
+        "{:?}",
+        m.warnings
+    );
     assert!(m.runs.iter().any(|e| e.kind == "window"));
     let bd = Bundle::open(&c.to_zip().unwrap()).unwrap();
     assert!(!has_prefix(&names(&bd), "plots/dp_heatmap_"));
@@ -577,6 +633,11 @@ fn zip_slip_names_are_rejected_on_open_and_on_add() {
         "/etc/evil",
         "report\\evil.txt",
         "C:/evil.txt",
+        "C:\\evil.txt",
+        "a\0b",
+        "a/./b",
+        "a//b",
+        "./a",
     ] {
         match Bundle::open(&raw_zip(&[bad])) {
             Err(AwError::InvalidInput(_)) => {}
@@ -588,6 +649,18 @@ fn zip_slip_names_are_rejected_on_open_and_on_add() {
             "{bad}"
         );
     }
+    // A `../` directory entry.
+    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let o = zip::write::SimpleFileOptions::default();
+    z.start_file("manifest.json", o).unwrap();
+    z.write_all(&serde_json::to_vec(&Manifest::new("", "")).unwrap())
+        .unwrap();
+    z.add_directory("../", o).unwrap();
+    let bytes = z.finish().unwrap().into_inner();
+    assert!(matches!(
+        Bundle::open(&bytes),
+        Err(AwError::InvalidInput(_))
+    ));
     let mut bb = BundleBuilder::new();
     assert!(bb.add("manifest.json", b"{}").is_err(), "reserved name");
     bb.add("report/a.txt", b"a").unwrap();
@@ -923,6 +996,152 @@ fn mem_store_runs_are_bundled_as_dpbin_and_reopen() {
         }
     }
     let n = names(&bd);
-    assert_has(&n, &format!("matrices/{}.dp.tsv", r.run_id));
-    assert_has(&n, "plots/dp_heatmap_local.svg");
+    assert_has(&n, &format!("dp/{}/h.tsv", r.run_id));
+    assert_has(&n, &format!("plots/dp_heatmap_local_{}.svg", r.run_id));
+}
+
+// ---------- reader hardening (fix round 1) ----------
+
+/// Replace every occurrence of `from` by `to` (same length) in `bytes`.
+fn splice(bytes: &mut [u8], from: &[u8], to: &[u8]) -> usize {
+    assert_eq!(from.len(), to.len());
+    let mut n = 0;
+    let mut i = 0;
+    while i + from.len() <= bytes.len() {
+        if &bytes[i..i + from.len()] == from {
+            bytes[i..i + from.len()].copy_from_slice(to);
+            n += 1;
+            i += from.len();
+        } else {
+            i += 1;
+        }
+    }
+    n
+}
+
+#[test]
+fn duplicate_entry_names_are_rejected() {
+    let mut bytes = raw_zip(&["report/aaaa.txt", "report/bbbb.txt"]);
+    // Local header and central directory name of the second entry.
+    assert_eq!(
+        splice(&mut bytes, b"report/bbbb.txt", b"report/aaaa.txt"),
+        2
+    );
+    match Bundle::open(&bytes) {
+        Err(AwError::InvalidInput(m)) => assert!(m.contains("twice"), "{m}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+fn bomb_zip(len: usize) -> Vec<u8> {
+    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let o = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    z.start_file("manifest.json", o).unwrap();
+    z.write_all(&serde_json::to_vec(&Manifest::new("", "")).unwrap())
+        .unwrap();
+    z.start_file("report/zeros.bin", o).unwrap();
+    let chunk = vec![0u8; 1 << 20];
+    let mut left = len;
+    while left > 0 {
+        let k = left.min(chunk.len());
+        z.write_all(&chunk[..k]).unwrap();
+        left -= k;
+    }
+    z.finish().unwrap().into_inner()
+}
+
+#[test]
+fn deflate_bomb_is_refused_by_declared_and_by_actual_size() {
+    const LIMIT: u64 = 1 << 20;
+    let len = 8 << 20; // 8 MiB of zeros, a few KB compressed
+    let bytes = bomb_zip(len);
+    assert!(bytes.len() < 64 << 10, "{}", bytes.len());
+    // Within the default limit it reads.
+    let b = Bundle::open(&bytes).unwrap();
+    assert_eq!(b.read("report/zeros.bin").unwrap().len(), len);
+    // Declared size over the limit.
+    let b = Bundle::open_with_entry_limit(&bytes, LIMIT).unwrap();
+    match b.read("report/zeros.bin") {
+        Err(AwError::InvalidInput(m)) => assert!(m.contains("limit"), "{m}"),
+        other => panic!("{:?}", other.map(|v| v.len())),
+    }
+    assert!(b.file("report/zeros.bin").is_none());
+    // A forged (small) declared size: the bounded read stops it.
+    let mut forged = bytes.clone();
+    let size = (len as u32).to_le_bytes();
+    let small = 100u32.to_le_bytes();
+    assert!(splice(&mut forged, &size, &small) >= 1);
+    let b = Bundle::open_with_entry_limit(&forged, LIMIT).unwrap();
+    assert!(b.read("report/zeros.bin").is_err());
+    // The limits are what the docs say.
+    assert_eq!(alignwave_core::bundle::MAX_ENTRY_BYTES, 256 << 20);
+    assert_eq!(
+        alignwave_core::bundle::MAX_DP_ENTRY_BYTES,
+        alignwave_core::io::MAX_TILE_BYTES
+    );
+}
+
+#[test]
+fn compressed_dp_entries_are_rejected() {
+    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let o = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    z.start_file("manifest.json", o).unwrap();
+    z.write_all(&serde_json::to_vec(&Manifest::new("", "")).unwrap())
+        .unwrap();
+    z.start_file("dp/r/t_0_0.awdp", o).unwrap();
+    z.write_all(b"AWDP").unwrap();
+    let bytes = z.finish().unwrap().into_inner();
+    match Bundle::open(&bytes) {
+        Err(AwError::InvalidInput(m)) => assert!(m.contains("Stored"), "{m}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+fn chars(mode: Mode, a: &[u8], b: &[u8]) -> String {
+    let m = SubstMatrix::builtin("EDNAFULL").unwrap();
+    let (rs, ls) = (ResidueScorer::new(a, b, &m), LcsScorer::new(a, b));
+    let sc: &dyn CellScorer = if mode == Mode::Lcs { &ls } else { &rs };
+    let gaps = if mode == Mode::Lcs {
+        GapModel { open: 0, extend: 0 }
+    } else {
+        GapModel::new(-5.0, -1.0).unwrap()
+    };
+    let p = DpProblem {
+        mode,
+        gaps,
+        scorer: sc,
+        kernel: KernelKind::Auto,
+    };
+    let grid = TileGrid {
+        m: a.len(),
+        n: b.len(),
+        tile: 1,
+    };
+    let store = MemStore::new();
+    let sum = run_forward(&p, grid, &store, &NoProgress).unwrap();
+    let c = alignwave_core::dp::traceback_chars(&p, &sum, &store).unwrap();
+    let mut out = Vec::new();
+    alignwave_core::io::write_traceback_tsv(&c, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn traceback_matrix_hand_cases() {
+    // a = A, b = AA, EDNAFULL (match 5, mismatch -4), gaps -5 / -1.
+    // H row 0: 0 -5 -6; row 1: -5, 5 (diag 0+5), 0 (diag -5+5 = 0 ties
+    // E = 5-5 = 0: Diag wins the tie).
+    assert_eq!(chars(Mode::Global, b"A", b"AA"), "S\tL\tL\nU\tD\tD\n");
+    // Local: edges start; (1,2) diag 0+5 = 5.
+    assert_eq!(chars(Mode::Local, b"A", b"AA"), "S\tS\tS\nS\tD\tD\n");
+    // Local stop at H = 0: A vs C mismatches to max(.., 0) = 0.
+    assert_eq!(chars(Mode::Local, b"A", b"C"), "S\tS\nS\tS\n");
+    // SemiGlobal edges are free starts.
+    assert_eq!(chars(Mode::SemiGlobal, b"A", b"C"), "S\tS\nS\tD\n");
+    // Global, a = AC, b = A: (1,1) D; (2,1): diag H(1,0)=-5 + (C,A)=-4 =
+    // -9, F = H(1,1) - 5 = 0: Up.
+    assert_eq!(chars(Mode::Global, b"AC", b"A"), "S\tL\nU\tD\nU\tU\n");
+    // Lcs: Diag only on a match; A vs C has H = 0 = F (Up) = E: Up.
+    assert_eq!(chars(Mode::Lcs, b"A", b"C"), "S\tL\nU\tU\n");
 }

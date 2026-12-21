@@ -18,7 +18,7 @@ pub mod reference;
 pub use engine::{
     left_for, recompute_tile, run_forward, run_forward_masked, top_for, DpProblem, ForwardSummary,
 };
-pub use full::{assemble_h, FullMatrix, FULL_MATRIX_MAX_CELLS};
+pub use full::{assemble_h, traceback_chars, CharMatrix, FullMatrix, FULL_MATRIX_MAX_CELLS};
 pub use grid::TileGrid;
 pub use kernel::{fill_tile, fill_tile_scalar, KernelKind};
 pub use mask::TileMask;

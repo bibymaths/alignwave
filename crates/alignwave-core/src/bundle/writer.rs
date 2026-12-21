@@ -238,6 +238,21 @@ impl BundleWriter {
         })
     }
 
+    /// fsync the target's directory, so the rename survives a crash
+    /// (Unix; elsewhere a no-op). On failure the bundle file is in place
+    /// but its directory entry may not be durable; the error is returned.
+    fn sync_parent(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let parent = match self.target.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    }
+
     fn abort(&mut self) {
         // Close the file first (Windows cannot delete an open file).
         drop(self.inner.take());
@@ -282,8 +297,10 @@ impl BundleWriter {
         self.guard(|b| b.add_store(run_id, store, grid, meta))
     }
 
-    /// Write the manifest and viewer, sync, and rename the `.part` to the
-    /// target path.
+    /// Write the manifest and viewer, sync, rename the `.part` to the
+    /// target path and (Unix) fsync the target's directory. An error before
+    /// the rename deletes the `.part`; a failing directory fsync after it
+    /// is returned with the bundle file in place.
     pub fn finish(mut self, manifest: &Manifest, viewer_html: &[u8]) -> Result<()> {
         let Some(b) = self.inner.take() else {
             return Err(AwError::Store(
@@ -298,6 +315,7 @@ impl BundleWriter {
             std::fs::rename(&self.part, &self.target)?;
             Ok(())
         })();
+        let r = r.and_then(|()| self.sync_parent());
         if r.is_err() {
             self.abort();
         }

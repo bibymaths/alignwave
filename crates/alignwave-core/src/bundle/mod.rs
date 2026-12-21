@@ -53,7 +53,7 @@ pub use content::{
     write_msa_bundle, write_pairwise_bundle, BLOCK_MIN_IDENTITY, BLOCK_MIN_LEN, SUPPORT_WINDOW,
 };
 pub use manifest::{InputEntry, Manifest, ManifestWarning, RunEntry, FORMAT_VERSION};
-pub use reader::Bundle;
+pub use reader::{Bundle, MAX_DP_ENTRY_BYTES, MAX_ENTRY_BYTES};
 pub use writer::{BundleBuilder, BundleWriter};
 
 use crate::dp::CheckpointStore;
@@ -167,8 +167,10 @@ pub enum RunStore<'a> {
 }
 
 /// The checkpoint stores of a run's DP runs, by run id. A run without a
-/// store gets no `dp/` entry, heatmap or full matrix (with a manifest
-/// warning).
+/// store gets no `dp/` tiles, with manifest warning
+/// `dp_tiles_skipped_no_store` naming it. (A pairwise run without a store
+/// that is small enough still gets its matrices and heatmap: they are
+/// recomputed by a forward pass into a [`crate::MemStore`].)
 #[derive(Default)]
 pub struct RunStores<'a> {
     map: BTreeMap<String, RunStore<'a>>,
@@ -247,6 +249,11 @@ impl BundleContents {
 /// same paths and bytes as the zip, `manifest.json` and `viewer.html`
 /// included. Creates `dir` and the subdirectories; existing files are
 /// overwritten.
+///
+/// Not atomic and no cleanup: files are written one by one, so an error
+/// leaves the files written so far, and files of an earlier run in `dir`
+/// that this bundle does not have stay. Use [`BundleContents::write_bundle`]
+/// for an all-or-nothing result.
 pub fn write_outdir(contents: &BundleContents, dir: &Path) -> Result<()> {
     let put = |rel: &str, bytes: &[u8]| -> Result<()> {
         check_rel(rel)?;
