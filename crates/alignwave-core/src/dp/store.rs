@@ -30,6 +30,12 @@ pub trait CheckpointStore: Send + Sync {
     ///
     /// [`put`]: CheckpointStore::put
     fn set_meta(&self, _meta: TileMeta) {}
+    /// Whether tile `(ti, tj)` is stored (a masked forward pass skips
+    /// tiles). The default tries [`best`](CheckpointStore::best); the
+    /// built-in stores answer without reading the tile.
+    fn contains(&self, ti: usize, tj: usize) -> bool {
+        self.best(ti, tj).is_ok()
+    }
 }
 
 fn not_found(ti: usize, tj: usize) -> AwError {
@@ -70,6 +76,10 @@ impl CheckpointStore for MemStore {
     }
     fn best(&self, ti: usize, tj: usize) -> Result<(i32, usize, usize)> {
         self.with(ti, tj, |r| r.best)
+    }
+    fn contains(&self, ti: usize, tj: usize) -> bool {
+        let map = self.tiles.lock().unwrap_or_else(|e| e.into_inner());
+        map.contains_key(&(ti, tj))
     }
 }
 
@@ -191,5 +201,8 @@ impl CheckpointStore for DirStore {
     }
     fn best(&self, ti: usize, tj: usize) -> Result<(i32, usize, usize)> {
         self.load(ti, tj).map(|r| r.best)
+    }
+    fn contains(&self, ti: usize, tj: usize) -> bool {
+        self.path(ti, tj).is_file()
     }
 }

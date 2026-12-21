@@ -1,0 +1,928 @@
+//! The `.awb` result bundle: writer, reader, read-only bundle store, path
+//! safety, the outdir tree and the manifest schema.
+//!
+//! Fixtures are small (two DNA sequences of about 40 residues, an MSA of
+//! four 24-residue sequences with explicit gaps) so the debug run stays
+//! short; plots are the bulk of the time.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Cursor, Write};
+use std::path::{Path as FsPath, PathBuf};
+
+use alignwave_core::bundle::{
+    run_path, write_msa_bundle, write_outdir, write_pairwise_bundle, Bundle, BundleBuilder,
+    BundleContents, BundleOptions, BundleWriter, InputEntry, Manifest, ManifestWarning, RunEntry,
+    RunStore, RunStores, FORMAT_VERSION,
+};
+use alignwave_core::io::TileMeta;
+use alignwave_core::msa::{run_msa, Builder, MsaOptions};
+use alignwave_core::*;
+use sha2::{Digest, Sha256};
+
+// ---------- fixtures ----------
+
+const A: &[u8] = b"ACGTACGTTAGCCGATAGGCTTACGATCGATCGGATCCAT";
+const B: &[u8] = b"ACGTCCGTTAGCGATAGGCTAACGATCGTTCGGATCAT";
+
+fn rec(id: &str, seq: &[u8]) -> SeqRecord {
+    SeqRecord {
+        id: id.into(),
+        description: String::new(),
+        original_header: id.into(),
+        seq: seq.to_vec(),
+        source_file: "test".into(),
+    }
+}
+
+fn fasta(recs: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (id, s) in recs {
+        out.extend_from_slice(format!(">{id}\n").as_bytes());
+        out.extend_from_slice(s);
+        out.push(b'\n');
+    }
+    out
+}
+
+const VIEWER: &[u8] = b"<!DOCTYPE html><title>placeholder viewer</title>";
+
+fn bopts(inputs: Vec<(String, Vec<u8>)>) -> BundleOptions {
+    BundleOptions {
+        png: false,
+        no_inputs: false,
+        created_utc: "2026-12-21T00:00:00Z".into(),
+        command: "alignwave align a.fa b.fa --mode all".into(),
+        input_files: inputs,
+        input_warnings: vec![Warning {
+            code: "case_folded",
+            message: "lower-case residues upper-cased".into(),
+        }],
+        timings_ms: BTreeMap::from([("align".to_string(), 12u64)]),
+        viewer_html: VIEWER.to_vec(),
+        bundle_name: "result.awb".into(),
+    }
+}
+
+/// A pairwise `all` run (four modes) with a DirStore per run under `dp`.
+struct PairRun {
+    results: Vec<PairwiseResult>,
+    opts: PairwiseOptions,
+    a: SeqRecord,
+    b: SeqRecord,
+}
+
+fn pair_all(dp: &FsPath) -> PairRun {
+    let (a, b) = (rec("seqA", A), rec("seqB", B));
+    let mut opts = PairwiseOptions::defaults(Alphabet::Dna, Mode::Global);
+    opts.tile = 8;
+    let mut results = Vec::new();
+    for mode in [Mode::Global, Mode::Local, Mode::SemiGlobal, Mode::Lcs] {
+        let o = PairwiseOptions {
+            mode,
+            gaps: if mode == Mode::Lcs {
+                GapModel { open: 0, extend: 0 }
+            } else {
+                opts.gaps
+            },
+            ..opts.clone()
+        };
+        let root = dp.to_path_buf();
+        let store_for = move |id: &str| -> Result<Box<dyn CheckpointStore>> {
+            Ok(Box::new(DirStore::new(root.join(id))?))
+        };
+        results.push(align(&a, &b, &o, &store_for, &NoProgress).unwrap());
+    }
+    PairRun {
+        results,
+        opts,
+        a,
+        b,
+    }
+}
+
+fn pair_stores<'a>(dp: &FsPath, results: &[PairwiseResult]) -> RunStores<'a> {
+    let mut s = RunStores::new();
+    for r in results {
+        s.insert(&r.run_id, RunStore::Dir(dp.join(&r.run_id)));
+    }
+    s
+}
+
+fn pair_inputs() -> Vec<(String, Vec<u8>)> {
+    vec![
+        ("a.fa".into(), fasta(&[("seqA", A)])),
+        ("b.fa".into(), fasta(&[("seqB", B)])),
+    ]
+}
+
+const MSA_SEQS: [(&str, &[u8]); 4] = [
+    ("s1", b"MKTAYIAKQRQISFVKSHFSRQLE"),
+    ("s2", b"MKTAYIAKQRQISFVKSHFSRQ"),
+    ("s3", b"MKSAYIAKQRQLSFVKSHFSRQLE"),
+    ("s4", b"MKTAYLAKQRQISFVKAHFSRQLE"),
+];
+
+fn msa_opts() -> MsaOptions {
+    let mut o = MsaOptions::new(Alphabet::Protein).unwrap();
+    o.gaps = Some(GapModel::new(-10.0, -1.0).unwrap());
+    o.refine_rounds = 1;
+    o.refine_iters = 2;
+    o.tile = 8;
+    o.playback = true;
+    o.builders = vec![Builder::Progressive, Builder::Library];
+    o
+}
+
+fn msa_run(dp: &FsPath) -> (alignwave_core::msa::MsaResult, MsaOptions) {
+    let seqs: Vec<SeqRecord> = MSA_SEQS.iter().map(|(i, s)| rec(i, s)).collect();
+    let opts = msa_opts();
+    let root = dp.to_path_buf();
+    let store_for = move |id: &str| -> Result<Box<dyn CheckpointStore>> {
+        Ok(Box::new(DirStore::new(root.join(id))?))
+    };
+    let r = run_msa(seqs, &opts, &store_for, &NoProgress).unwrap();
+    (r, opts)
+}
+
+fn names(b: &Bundle) -> BTreeSet<String> {
+    b.files().map(str::to_string).collect()
+}
+
+fn has_prefix(set: &BTreeSet<String>, p: &str) -> bool {
+    set.iter().any(|n| n.starts_with(p))
+}
+
+fn assert_has(set: &BTreeSet<String>, path: &str) {
+    assert!(set.contains(path), "missing {path}; have {set:#?}");
+}
+
+// ---------- brief: manifest round trip and spec §7 paths ----------
+
+#[test]
+fn msa_bundle_has_every_spec_path_and_round_trips_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dp = tmp.path().join("dp");
+    let (r, opts) = msa_run(&dp);
+    let mut stores = RunStores::new();
+    for s in &r.steps {
+        stores.insert(&s.run_id, RunStore::Dir(dp.join(&s.run_id)));
+    }
+    let bo = BundleOptions {
+        command: "alignwave msa in.fa --bundle result.awb".into(),
+        input_files: vec![("in.fa".into(), fasta(&MSA_SEQS))],
+        ..bopts(vec![])
+    };
+    let contents = write_msa_bundle(&r, &opts, &stores, &bo).unwrap();
+    let zip = contents.to_zip().unwrap();
+    let b = Bundle::open(&zip).unwrap();
+    assert_eq!(b.manifest(), &contents.manifest);
+    let n = names(&b);
+    for p in [
+        "manifest.json",
+        "viewer.html",
+        "inputs/in.fa",
+        "alignment/msa.fasta",
+        "alignment/msa.aln",
+        "alignment/msa.sto",
+        "tree/guide_tree.nwk",
+        "matrices/percent_identity.tsv",
+        "matrices/distances.tsv",
+        "report/summary.json",
+        "report/consensus.fasta",
+        "report/conservation.tsv",
+        "report/builder_scores.tsv",
+        "report/refine_trace.tsv",
+        "report/merge_steps.tsv",
+        "report/submission.xml",
+        "plots/identity_heatmap.pdf",
+        "plots/identity_heatmap.svg",
+        "plots/dendrogram.pdf",
+        "plots/conservation.svg",
+        "plots/builder_comparison.pdf",
+        "plots/refine_trace.svg",
+    ] {
+        assert_has(&n, p);
+    }
+    assert!(!has_prefix(&n, "plots/") || !n.iter().any(|p| p.ends_with(".png")));
+    for s in &r.steps {
+        assert!(
+            has_prefix(&n, &format!("{}/", run_path(&s.run_id))),
+            "no tiles for {}",
+            s.run_id
+        );
+    }
+    assert_eq!(b.file("viewer.html").unwrap(), VIEWER);
+    let m = b.manifest();
+    assert_eq!(m.format_version, FORMAT_VERSION);
+    assert_eq!(m.score_scale, 4);
+    assert_eq!(m.seeds, vec![opts.seed]);
+    assert_eq!(m.created_utc, "2026-12-21T00:00:00Z");
+    assert_eq!(m.tool_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(m.runs.len(), r.steps.len());
+    for (e, s) in m.runs.iter().zip(&r.steps) {
+        assert_eq!(e.run_id, s.run_id);
+        assert_eq!(e.kind, "merge");
+        assert_eq!((e.m, e.n, e.tile), (s.left_len, s.right_len, 8));
+        assert_eq!(e.mode, "global");
+    }
+    assert_eq!(m.inputs[0].records, 4);
+    // The submission XML comes from this run, not upstream's fixed values.
+    let xml = String::from_utf8(b.file("report/submission.xml").unwrap()).unwrap();
+    assert!(
+        xml.contains("alignwave msa in.fa --bundle result.awb"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<int>1</int>"),
+        "iterations = refine_rounds: {xml}"
+    );
+    assert!(xml.contains("<string>protein</string>"), "{xml}");
+    assert!(xml.contains("file:result.awb"), "{xml}");
+    let aln = String::from_utf8(b.file("alignment/msa.fasta").unwrap()).unwrap();
+    assert!(aln.starts_with(">s1\n"), "{aln}");
+}
+
+#[test]
+fn pairwise_all_bundle_has_every_spec_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dp = tmp.path().join("dp");
+    let run = pair_all(&dp);
+    let stores = pair_stores(&dp, &run.results);
+    let bo = BundleOptions {
+        png: true,
+        ..bopts(pair_inputs())
+    };
+    let contents =
+        write_pairwise_bundle(&run.results, &run.a, &run.b, &run.opts, &stores, &bo).unwrap();
+    let zip = contents.to_zip().unwrap();
+    let b = Bundle::open(&zip).unwrap();
+    assert_eq!(b.manifest(), &contents.manifest);
+    let n = names(&b);
+    for p in [
+        "manifest.json",
+        "viewer.html",
+        "inputs/a.fa",
+        "inputs/b.fa",
+        "alignment/stats.tsv",
+        "report/summary.json",
+        "report/conserved_blocks.tsv",
+        "plots/residue_support.pdf",
+        "plots/residue_support.svg",
+        "plots/residue_support.png",
+        "plots/blocks_comparison.pdf",
+        "plots/method_comparison.svg",
+        "plots/substitution_heatmap.pdf",
+    ] {
+        assert_has(&n, p);
+    }
+    for r in &run.results {
+        let id = &r.run_id;
+        for p in [
+            format!("alignment/{id}.fasta"),
+            format!("alignment/{id}.stats.json"),
+            format!("matrices/{id}.dp.tsv"),
+            format!("report/{id}.support.tsv"),
+            format!("report/{id}.substitution.tsv"),
+            format!("dp/{id}/t_0_0.awdp"),
+            format!("plots/dp_heatmap_{}.pdf", r.mode.name()),
+            format!("plots/dp_heatmap_{}.svg", r.mode.name()),
+            format!("plots/dp_heatmap_{}.png", r.mode.name()),
+        ] {
+            assert_has(&n, &p);
+        }
+        // Plain alignment: upstream's layout, one line per row (width 0).
+        let plain = String::from_utf8(b.file(&format!("alignment/{id}.fasta")).unwrap()).unwrap();
+        let want = format!(
+            ">seqA\n{}\n>seqB\n{}\n",
+            String::from_utf8_lossy(&r.aligned_a),
+            String::from_utf8_lossy(&r.aligned_b)
+        );
+        assert_eq!(plain, want);
+    }
+    // No MSA tree for a pairwise bundle.
+    assert!(!has_prefix(&n, "tree/"));
+    let m = b.manifest();
+    assert_eq!(m.runs.len(), 4);
+    assert!(m.runs.iter().all(|e| e.kind == "pair" && e.tile == 8));
+    assert_eq!((m.runs[0].m, m.runs[0].n), (A.len(), B.len()));
+    assert_eq!(
+        m.runs.iter().map(|e| e.mode.as_str()).collect::<Vec<_>>(),
+        ["global", "local", "semiglobal", "lcs"]
+    );
+    assert!(m.seeds.is_empty());
+    assert_eq!(m.kernel, run.results[0].kernel.name());
+    assert_eq!(m.timings_ms["align"], 12);
+    assert!(m.warnings.iter().any(|w| w.code == "case_folded"));
+    let sha = format!("{:x}", Sha256::digest(fasta(&[("seqA", A)])));
+    assert_eq!(
+        m.inputs[0],
+        InputEntry {
+            file: "a.fa".into(),
+            sha256: sha,
+            records: 1
+        }
+    );
+    assert_eq!(m.options["kind"], "pairwise");
+    assert_eq!(m.options["tile"], 8);
+}
+
+#[test]
+fn no_inputs_omits_inputs_but_keeps_hashes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dp = tmp.path().join("dp");
+    let run = pair_all(&dp);
+    let stores = pair_stores(&dp, &run.results[..1]);
+    let bo = BundleOptions {
+        no_inputs: true,
+        ..bopts(pair_inputs())
+    };
+    let c =
+        write_pairwise_bundle(&run.results[..1], &run.a, &run.b, &run.opts, &stores, &bo).unwrap();
+    let b = Bundle::open(&c.to_zip().unwrap()).unwrap();
+    assert!(!has_prefix(&names(&b), "inputs/"));
+    assert_eq!(b.manifest().inputs.len(), 2);
+}
+
+#[test]
+fn anchored_and_storeless_runs_skip_heatmap_and_matrix_with_warnings() {
+    let (a, b) = (rec("seqA", A), rec("seqB", B));
+    let mut opts = PairwiseOptions::defaults(Alphabet::Dna, Mode::Global);
+    opts.tile = 8;
+    opts.playback = false; // Hirschberg: no store
+    let mem = |_: &str| -> Result<Box<dyn CheckpointStore>> { Ok(Box::new(MemStore::new())) };
+    let r = align(&a, &b, &opts, &mem, &NoProgress).unwrap();
+    let c = write_pairwise_bundle(
+        std::slice::from_ref(&r),
+        &a,
+        &b,
+        &opts,
+        &RunStores::new(),
+        &bopts(pair_inputs()),
+    )
+    .unwrap();
+    let bd = Bundle::open(&c.to_zip().unwrap()).unwrap();
+    let n = names(&bd);
+    assert!(!has_prefix(&n, "plots/dp_heatmap_"));
+    assert!(!has_prefix(&n, "matrices/"));
+    assert!(!has_prefix(&n, "dp/"));
+    let codes: Vec<&str> = bd
+        .manifest()
+        .warnings
+        .iter()
+        .map(|w| w.code.as_str())
+        .collect();
+    assert!(codes.contains(&"dp_heatmap_skipped_no_store"), "{codes:?}");
+    assert!(codes.contains(&"full_matrix_skipped"), "{codes:?}");
+
+    // An anchored result (forced, with playback): windows, no heatmap.
+    let mut fo = opts.clone();
+    fo.playback = true;
+    fo.anchoring = AnchorPolicy::Force;
+    let long_a: Vec<u8> = A.iter().cycle().take(400).copied().collect();
+    let mut long_b = long_a.clone();
+    long_b[100] = b'T';
+    long_b[300] = b'G';
+    let (la, lb) = (rec("la", &long_a), rec("lb", &long_b));
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let store_for = move |id: &str| -> Result<Box<dyn CheckpointStore>> {
+        Ok(Box::new(DirStore::new(root.join(id))?))
+    };
+    let r = align(&la, &lb, &fo, &store_for, &NoProgress).unwrap();
+    let mut stores = RunStores::new();
+    for w in &r.windows {
+        stores.insert(&w.run_id, RunStore::Dir(tmp.path().join(&w.run_id)));
+    }
+    let c = write_pairwise_bundle(
+        std::slice::from_ref(&r),
+        &la,
+        &lb,
+        &fo,
+        &stores,
+        &bopts(vec![]),
+    )
+    .unwrap();
+    let m = &c.manifest;
+    assert!(
+        !r.windows.is_empty(),
+        "fixture must anchor: {:?}",
+        r.warnings
+    );
+    assert!(m
+        .warnings
+        .iter()
+        .any(|w| w.code == "dp_heatmap_skipped_anchored"));
+    assert!(m.runs.iter().any(|e| e.kind == "window"));
+    let bd = Bundle::open(&c.to_zip().unwrap()).unwrap();
+    assert!(!has_prefix(&names(&bd), "plots/dp_heatmap_"));
+    for w in &r.windows {
+        assert!(has_prefix(
+            &names(&bd),
+            &format!("{}/", run_path(&w.run_id))
+        ));
+    }
+}
+
+// ---------- brief: the writer whose target directory disappears ----------
+
+#[cfg(unix)]
+#[test]
+fn writer_target_dir_disappears_leaves_nothing() {
+    // Deleted between add calls.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("out");
+    std::fs::create_dir(&dir).unwrap();
+    let target = dir.join("r.awb");
+    let mut w = BundleWriter::create(&target).unwrap();
+    w.add("report/a.txt", b"a").unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = w.add("report/b.txt", b"b");
+    assert!(w.finish(&Manifest::new("", ""), VIEWER).is_err());
+    assert!(!target.exists());
+    assert!(!dir.join("r.awb.part").exists());
+
+    // Deleted just before finish.
+    std::fs::create_dir(&dir).unwrap();
+    let mut w = BundleWriter::create(&target).unwrap();
+    w.add("report/a.txt", b"a").unwrap();
+    assert!(dir.join("r.awb.part").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(w.finish(&Manifest::new("", ""), VIEWER).is_err());
+    assert!(!target.exists());
+    assert!(!dir.join("r.awb.part").exists());
+}
+
+#[test]
+fn writer_renames_part_on_finish_and_deletes_it_on_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("r.awb");
+    let part = tmp.path().join("r.awb.part");
+    let mut w = BundleWriter::create(&target).unwrap();
+    w.add("report/a.txt", b"a").unwrap();
+    assert!(part.exists() && !target.exists());
+    w.finish(&Manifest::new("cmd", "t"), VIEWER).unwrap();
+    assert!(target.exists() && !part.exists());
+    let b = Bundle::open(&std::fs::read(&target).unwrap()).unwrap();
+    assert_eq!(b.file("report/a.txt").unwrap(), b"a");
+
+    // An invalid path is an error and removes the .part.
+    let mut w = BundleWriter::create(&target).unwrap();
+    assert!(w.add("../evil", b"x").is_err());
+    assert!(!part.exists());
+    assert!(w.finish(&Manifest::new("", ""), VIEWER).is_err());
+    assert!(!part.exists());
+    // Dropped without finish: no .part either.
+    let w = BundleWriter::create(&tmp.path().join("d.awb")).unwrap();
+    drop(w);
+    assert!(!tmp.path().join("d.awb.part").exists());
+}
+
+// ---------- R60: recompute and traceback through the bundle store ----------
+
+#[test]
+fn bundle_store_recompute_and_traceback_equal_dirstore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("run");
+    let (a, b) = (A, B);
+    let m = SubstMatrix::builtin("EDNAFULL").unwrap();
+    for (mode, tile) in [(Mode::Global, 7), (Mode::Local, 8), (Mode::SemiGlobal, 5)] {
+        let s = ResidueScorer::new(a, b, &m);
+        let p = DpProblem {
+            mode,
+            gaps: GapModel::new(-5.0, -1.0).unwrap(),
+            scorer: &s,
+            kernel: KernelKind::Auto,
+        };
+        let grid = TileGrid {
+            m: a.len(),
+            n: b.len(),
+            tile,
+        };
+        let _ = std::fs::remove_dir_all(&root);
+        let store = DirStore::new(root.clone()).unwrap();
+        let sum = run_forward(&p, grid, &store, &NoProgress).unwrap();
+        let path = traceback(&p, &sum, &store).unwrap();
+
+        let out = tmp.path().join("t.awb");
+        let mut w = BundleWriter::create(&out).unwrap();
+        w.add_dir_store("pair-x", &root).unwrap();
+        let mut man = Manifest::new("test", "t");
+        man.runs.push(RunEntry {
+            run_id: "pair-x".into(),
+            kind: "pair".into(),
+            m: a.len(),
+            n: b.len(),
+            tile,
+            mode: mode.name().into(),
+        });
+        w.finish(&man, VIEWER).unwrap();
+        let bundle = Bundle::open(&std::fs::read(&out).unwrap()).unwrap();
+        let bs = bundle.store("pair-x").unwrap();
+
+        for ti in 0..grid.tiles_r() {
+            for tj in 0..grid.tiles_c() {
+                let want = recompute_tile(&p, &sum, &store, ti, tj).unwrap();
+                let got = recompute_tile(&p, &sum, bs.as_ref(), ti, tj).unwrap();
+                assert_eq!(got, want, "{mode:?} tile ({ti},{tj})");
+                assert_eq!(bs.lod(ti, tj).unwrap(), store.lod(ti, tj).unwrap());
+                assert_eq!(bs.best(ti, tj).unwrap(), store.best(ti, tj).unwrap());
+            }
+        }
+        assert_eq!(traceback(&p, &sum, bs.as_ref()).unwrap(), path, "{mode:?}");
+
+        // Read-only, fail-closed meta, unknown runs.
+        let t = grid.coords(0, 0);
+        let r0 = TileResult {
+            bottom: store.bottom(0, 0).unwrap(),
+            right: store.right(0, 0).unwrap(),
+            best: store.best(0, 0).unwrap(),
+            lod: store.lod(0, 0).unwrap(),
+        };
+        match bs.put(t, &r0) {
+            Err(AwError::Store(msg)) => assert_eq!(msg, "read-only bundle store"),
+            other => panic!("put: {other:?}"),
+        }
+        bs.set_meta(TileMeta {
+            mode: Mode::Lcs,
+            gaps: GapModel { open: 0, extend: 0 },
+        });
+        assert!(matches!(bs.bottom(0, 0), Err(AwError::Store(_))));
+        assert!(bundle.store("no-such-run").is_err());
+    }
+}
+
+// ---------- R61: path safety ----------
+
+fn raw_zip(names: &[&str]) -> Vec<u8> {
+    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let o = zip::write::SimpleFileOptions::default();
+    let man = serde_json::to_vec(&Manifest::new("", "")).unwrap();
+    z.start_file("manifest.json", o).unwrap();
+    z.write_all(&man).unwrap();
+    for n in names {
+        z.start_file(*n, o).unwrap();
+        z.write_all(b"x").unwrap();
+    }
+    z.finish().unwrap().into_inner()
+}
+
+#[test]
+fn zip_slip_names_are_rejected_on_open_and_on_add() {
+    // A clean archive opens.
+    let ok = Bundle::open(&raw_zip(&["report/x.txt"])).unwrap();
+    assert_eq!(ok.file("report/x.txt").unwrap(), b"x");
+    for bad in [
+        "../evil.txt",
+        "report/../../evil.txt",
+        "/etc/evil",
+        "report\\evil.txt",
+        "C:/evil.txt",
+    ] {
+        match Bundle::open(&raw_zip(&[bad])) {
+            Err(AwError::InvalidInput(_)) => {}
+            other => panic!("{bad}: {:?}", other.map(|_| ())),
+        }
+        let mut bb = BundleBuilder::new();
+        assert!(
+            matches!(bb.add(bad, b"x"), Err(AwError::InvalidInput(_))),
+            "{bad}"
+        );
+    }
+    let mut bb = BundleBuilder::new();
+    assert!(bb.add("manifest.json", b"{}").is_err(), "reserved name");
+    bb.add("report/a.txt", b"a").unwrap();
+    assert!(bb.add("report/a.txt", b"a").is_err(), "duplicate path");
+}
+
+#[test]
+fn add_dir_store_copies_only_awdp_tiles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("run");
+    let m = SubstMatrix::builtin("EDNAFULL").unwrap();
+    let s = ResidueScorer::new(A, B, &m);
+    let p = DpProblem {
+        mode: Mode::Global,
+        gaps: GapModel::new(-5.0, -1.0).unwrap(),
+        scorer: &s,
+        kernel: KernelKind::Auto,
+    };
+    let grid = TileGrid {
+        m: A.len(),
+        n: B.len(),
+        tile: 16,
+    };
+    let store = DirStore::new(root.clone()).unwrap();
+    run_forward(&p, grid, &store, &NoProgress).unwrap();
+    std::fs::write(root.join("t_0_0.awdp.tmp"), b"partial").unwrap();
+    std::fs::write(root.join("notes.txt"), b"stray").unwrap();
+    std::fs::create_dir(root.join("sub.awdp")).unwrap();
+    let mut bb = BundleBuilder::new();
+    bb.add_dir_store("pair-x", &root).unwrap();
+    let zip = bb
+        .finish(&Manifest::new("", ""), VIEWER)
+        .unwrap()
+        .into_inner();
+    let b = Bundle::open(&zip).unwrap();
+    let tiles: Vec<String> = names(&b)
+        .into_iter()
+        .filter(|n| n.starts_with("dp/"))
+        .collect();
+    assert_eq!(tiles.len(), grid.tile_count(), "{tiles:?}");
+    assert!(tiles
+        .iter()
+        .all(|n| n.starts_with("dp/pair-x/t_") && n.ends_with(".awdp")));
+    for ti in 0..grid.tiles_r() {
+        for tj in 0..grid.tiles_c() {
+            let want = std::fs::read(root.join(format!("t_{ti}_{tj}.awdp"))).unwrap();
+            assert_eq!(
+                b.file(&format!("dp/pair-x/t_{ti}_{tj}.awdp")).unwrap(),
+                want
+            );
+        }
+    }
+}
+
+#[test]
+fn run_ids_colliding_after_sanitising_are_invalid_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("run");
+    std::fs::create_dir(&root).unwrap();
+    assert_eq!(run_path("pair-global-a-b"), "dp/pair-global-a-b");
+    assert_ne!(run_path(".."), "dp/..");
+    let mut bb = BundleBuilder::new();
+    bb.add_dir_store("x/y", &root).unwrap();
+    match bb.add_dir_store("x_y", &root) {
+        Err(AwError::InvalidInput(msg)) => {
+            assert!(msg.contains("'x/y'") && msg.contains("'x_y'"), "{msg}")
+        }
+        other => panic!("{other:?}"),
+    }
+    // The same run id twice is rejected too.
+    assert!(bb.add_dir_store("x/y", &root).is_err());
+
+    // Through the assembler: '_' against an unsafe character (' ').
+    let dp = tmp.path().join("dp");
+    let run = pair_all(&dp);
+    let stores = RunStores::new();
+    let mut r3 = run.results[0].clone();
+    r3.run_id = run.results[0].run_id.replace('-', "_");
+    let mut r4 = run.results[1].clone();
+    r4.run_id = run.results[0].run_id.replace('-', " ");
+    match write_pairwise_bundle(
+        &[r3, r4],
+        &run.a,
+        &run.b,
+        &run.opts,
+        &stores,
+        &bopts(vec![]),
+    ) {
+        Err(AwError::InvalidInput(msg)) => assert!(msg.contains("collide"), "{msg}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+// ---------- write_outdir: the same tree as the zip ----------
+
+fn walk(dir: &FsPath, base: &FsPath, out: &mut BTreeMap<String, Vec<u8>>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p: PathBuf = e.unwrap().path();
+        if p.is_dir() {
+            walk(&p, base, out);
+        } else {
+            let rel = p.strip_prefix(base).unwrap();
+            let rel = rel
+                .components()
+                .map(|c| c.as_os_str().to_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.insert(rel, std::fs::read(&p).unwrap());
+        }
+    }
+}
+
+fn zip_tree(c: &BundleContents) -> BTreeMap<String, Vec<u8>> {
+    let b = Bundle::open(&c.to_zip().unwrap()).unwrap();
+    names(&b)
+        .into_iter()
+        .map(|n| {
+            let v = b.file(&n).unwrap();
+            (n, v)
+        })
+        .collect()
+}
+
+#[test]
+fn outdir_and_zip_trees_are_equal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dp = tmp.path().join("dp");
+    let run = pair_all(&dp);
+    let stores = pair_stores(&dp, &run.results[..2]);
+    let c = write_pairwise_bundle(
+        &run.results[..2],
+        &run.a,
+        &run.b,
+        &run.opts,
+        &stores,
+        &bopts(pair_inputs()),
+    )
+    .unwrap();
+    let out = tmp.path().join("outdir");
+    write_outdir(&c, &out).unwrap();
+    let mut disk = BTreeMap::new();
+    walk(&out, &out, &mut disk);
+    let zipped = zip_tree(&c);
+    assert_eq!(
+        disk.keys().collect::<Vec<_>>(),
+        zipped.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(disk, zipped);
+    let mut paths = c.paths();
+    paths.sort();
+    assert_eq!(paths, zipped.keys().cloned().collect::<Vec<_>>());
+    // The bundle is deterministic: the same contents give the same bytes.
+    assert_eq!(c.to_zip().unwrap(), c.to_zip().unwrap());
+}
+
+// ---------- manifest schema ----------
+
+#[test]
+fn manifest_serde_round_trip_with_stable_snake_case_fields() {
+    let mut m = Manifest::new("alignwave msa in.fa", "2026-12-21T00:00:00Z");
+    m.options = serde_json::json!({"kind": "msa", "tile": 8});
+    m.seeds = vec![42];
+    m.inputs.push(InputEntry {
+        file: "in.fa".into(),
+        sha256: "00".repeat(32),
+        records: 3,
+    });
+    m.warnings.push(ManifestWarning {
+        code: "gap_search".into(),
+        message: "m".into(),
+        run_id: None,
+    });
+    m.warnings.push(ManifestWarning {
+        code: "anchoring_fallback".into(),
+        message: "m".into(),
+        run_id: Some("pair-global-a-b".into()),
+    });
+    m.timings_ms.insert("msa".into(), 5);
+    m.kernel = "scalar".into();
+    m.runs.push(RunEntry {
+        run_id: "progressive-m0".into(),
+        kind: "merge".into(),
+        m: 3,
+        n: 4,
+        tile: 8,
+        mode: "global".into(),
+    });
+    let json = serde_json::to_string(&m).unwrap();
+    let back: Manifest = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, m);
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "command",
+            "created_utc",
+            "format_version",
+            "git_hash",
+            "inputs",
+            "kernel",
+            "options",
+            "runs",
+            "score_scale",
+            "seeds",
+            "timings_ms",
+            "tool_version",
+            "warnings"
+        ]
+    );
+    let run: Vec<&str> = v["runs"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(run, ["kind", "m", "mode", "n", "run_id", "tile"]);
+    let inp: Vec<&str> = v["inputs"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(inp, ["file", "records", "sha256"]);
+    // run_id is omitted when absent.
+    assert!(v["warnings"][0].get("run_id").is_none());
+    assert_eq!(v["warnings"][1]["run_id"], "pair-global-a-b");
+    assert_eq!(v["format_version"], 1);
+    assert_eq!(v["score_scale"], 4);
+    // Unknown future fields are ignored; another format version is not.
+    let mut extra = v.clone();
+    extra["future_field"] = serde_json::json!(true);
+    let back: Manifest = serde_json::from_value(extra).unwrap();
+    assert_eq!(back, m);
+    let mut v2 = v.clone();
+    v2["format_version"] = serde_json::json!(2);
+    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    z.start_file("manifest.json", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    z.write_all(&serde_json::to_vec(&v2).unwrap()).unwrap();
+    let bytes = z.finish().unwrap().into_inner();
+    assert!(matches!(Bundle::open(&bytes), Err(AwError::Unsupported(_))));
+}
+
+// ---------- robustness ----------
+
+#[test]
+fn open_on_truncated_or_garbage_bytes_is_err_not_panic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dp = tmp.path().join("dp");
+    let run = pair_all(&dp);
+    let stores = pair_stores(&dp, &run.results[..1]);
+    let c = write_pairwise_bundle(
+        &run.results[..1],
+        &run.a,
+        &run.b,
+        &run.opts,
+        &stores,
+        &bopts(vec![]),
+    )
+    .unwrap();
+    let zip = c.to_zip().unwrap();
+    assert!(Bundle::open(&zip).is_ok());
+    let len = zip.len();
+    for cut in [0, 1, 4, 22, len / 4, len / 2, len - 23, len - 1] {
+        assert!(Bundle::open(&zip[..cut]).is_err(), "cut at {cut} of {len}");
+    }
+    assert!(Bundle::open(b"not a zip at all").is_err());
+    // A bundle without a manifest is not a bundle.
+    let mut bb = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    bb.start_file("report/x", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    let bytes = bb.finish().unwrap().into_inner();
+    assert!(Bundle::open(&bytes).is_err());
+}
+
+#[test]
+fn mem_store_runs_are_bundled_as_dpbin_and_reopen() {
+    // The browser path: tiles from a MemStore, bundle in memory.
+    let (a, b) = (rec("seqA", A), rec("seqB", B));
+    let mut opts = PairwiseOptions::defaults(Alphabet::Dna, Mode::Local);
+    opts.tile = 8;
+    let mem = std::sync::Arc::new(MemStore::new());
+    let m2 = mem.clone();
+    struct Shared(std::sync::Arc<MemStore>);
+    impl CheckpointStore for Shared {
+        fn put(&self, t: TileCoords, r: &TileResult) -> Result<()> {
+            self.0.put(t, r)
+        }
+        fn bottom(&self, ti: usize, tj: usize) -> Result<Boundary> {
+            self.0.bottom(ti, tj)
+        }
+        fn right(&self, ti: usize, tj: usize) -> Result<Boundary> {
+            self.0.right(ti, tj)
+        }
+        fn lod(&self, ti: usize, tj: usize) -> Result<Vec<i32>> {
+            self.0.lod(ti, tj)
+        }
+        fn best(&self, ti: usize, tj: usize) -> Result<(i32, usize, usize)> {
+            self.0.best(ti, tj)
+        }
+    }
+    let store_for =
+        move |_: &str| -> Result<Box<dyn CheckpointStore>> { Ok(Box::new(Shared(m2.clone()))) };
+    let r = align(&a, &b, &opts, &store_for, &NoProgress).unwrap();
+    let mut stores = RunStores::new();
+    stores.insert(&r.run_id, RunStore::Store(mem.as_ref()));
+    let c = write_pairwise_bundle(
+        std::slice::from_ref(&r),
+        &a,
+        &b,
+        &opts,
+        &stores,
+        &bopts(vec![]),
+    )
+    .unwrap();
+    let bd = Bundle::open(&c.to_zip().unwrap()).unwrap();
+    let grid = TileGrid {
+        m: A.len(),
+        n: B.len(),
+        tile: 8,
+    };
+    let bs = bd.store(&r.run_id).unwrap();
+    bs.set_meta(TileMeta {
+        mode: Mode::Local,
+        gaps: r.gaps,
+    });
+    for ti in 0..grid.tiles_r() {
+        for tj in 0..grid.tiles_c() {
+            assert!(bs.contains(ti, tj));
+            assert_eq!(bs.bottom(ti, tj).unwrap(), mem.bottom(ti, tj).unwrap());
+            assert_eq!(bs.right(ti, tj).unwrap(), mem.right(ti, tj).unwrap());
+        }
+    }
+    let n = names(&bd);
+    assert_has(&n, &format!("matrices/{}.dp.tsv", r.run_id));
+    assert_has(&n, "plots/dp_heatmap_local.svg");
+}

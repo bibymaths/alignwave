@@ -292,6 +292,9 @@ pub struct SubmissionInfo {
     pub zip: String,
     /// The `stype` entry (upstream `sequence_type`).
     pub sequence_type: String,
+    /// The `iterations` entry. Upstream hard-codes 3; the bundle passes the
+    /// run's refinement rounds.
+    pub iterations: usize,
 }
 
 fn xml_escape(s: &str) -> String {
@@ -315,7 +318,8 @@ fn xml_escape(s: &str) -> String {
 /// with the same XML escaping (`& < > " '`).
 ///
 /// Deviations: upstream's unused `names` argument and its `outpath` file
-/// handling are dropped (the caller supplies the writer).
+/// handling are dropped (the caller supplies the writer), and `iterations`
+/// is [`SubmissionInfo::iterations`] instead of upstream's fixed 3.
 pub fn write_submission_xml(info: &SubmissionInfo, w: &mut dyn Write) -> Result<()> {
     let x = xml_escape;
     let e = |k: &str, t: &str, v: &str| {
@@ -335,7 +339,7 @@ pub fn write_submission_xml(info: &SubmissionInfo, w: &mut dyn Write) -> Result<
     o.push_str(&e("dealign", "boolean", "false"));
     o.push_str(&e("mbed", "boolean", "true"));
     o.push_str(&e("mbediteration", "boolean", "true"));
-    o.push_str(&e("iterations", "int", "3"));
+    o.push_str(&e("iterations", "int", &info.iterations.to_string()));
     o.push_str(&e("outfmt", "string", "clustal_num"));
     o.push_str(&e("order", "string", "aligned"));
     o.push_str(&e("stype", "string", &x(&info.sequence_type)));

@@ -86,13 +86,13 @@ jobs:
             exit 1
           fi
           cargo install wasm-bindgen-cli --version "$v" --locked
-      # The simd128 kernel equivalence tests and the plot smoke test, under
-      # wasm-bindgen-test in Node. Core alone without `native`, so rayon is
+      # The simd128 kernel equivalence tests and the plot and bundle smoke
+      # tests, under wasm-bindgen-test in Node. Core alone without `native`, so rayon is
       # not pulled in.
-      - name: simd128 kernel and plot tests
+      - name: simd128 kernel, plot and bundle tests
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
         run: >
           cargo test -p alignwave-core --target wasm32-unknown-unknown
           --no-default-features --features std,wasm --test kernel_simd
-          --test plots_wasm
+          --test plots_wasm --test bundle_wasm

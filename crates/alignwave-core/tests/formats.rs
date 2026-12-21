@@ -154,6 +154,7 @@ fn snapshot_submission_xml_and_escaping() {
         sequence_file: "in.fa".into(),
         zip: "out/result.awb".into(),
         sequence_type: "protein".into(),
+        iterations: 3,
     };
     insta::assert_snapshot!("submission_xml", s(&|w| write_submission_xml(&info, w)));
     let evil = SubmissionInfo {

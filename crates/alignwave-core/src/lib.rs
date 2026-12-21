@@ -3,6 +3,7 @@
 pub mod align;
 pub mod alphabet;
 pub mod analysis;
+pub mod bundle;
 pub mod dp;
 pub mod error;
 pub mod io;

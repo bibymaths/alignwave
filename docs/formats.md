@@ -68,7 +68,8 @@ fixed entries (`program`, `version`, `guidetreeout`, `dismatout`, `dealign`,
 `mbed`, `mbediteration`, `iterations`, `outfmt`, `order`) plus `stype` and
 `sequence`, `outputLocation` and `errorLocation` (`file:<zip>`), `toolId`,
 `jobId`, `jobTitle`, `emailNotification`, `executionContext`. `& < > " '` are
-escaped.
+escaped. Deviation: `iterations` is `SubmissionInfo::iterations` (the bundle
+passes the refinement rounds) instead of upstream's fixed 3.
 
 ## Full DP matrix text (`write_full_matrix_tsv`)
 
@@ -119,3 +120,107 @@ unknown header keys and, for minor > 0, trailing bytes. Anything else changes
 the major. Corrupt input (bad magic, truncation, bad header, length mismatch,
 trailing bytes at minor 0) is `AwError::Store`; the reader never panics.
 Files written before dpbin (`.bin`, magic `AWT0`) are not read.
+
+## Result bundle (`.awb`)
+
+The layout of spec §7 (`docs/superpowers/specs/2026-12-21-alignwave-design.md`),
+written by `alignwave_core::bundle`. A bundle is a zip archive; `--outdir`
+writes the same tree unzipped (`write_outdir`), from the same file list, so
+both always hold the same paths and bytes.
+
+Archive rules:
+
+- Paths are relative and `/`-separated. Writers and readers reject (as
+  `InvalidInput`) empty paths or components, `.` and `..` components, a
+  leading `/`, backslashes, `:` and control characters; a reader rejects a
+  bundle with such an entry name (zip-slip) or a duplicate name.
+- `dp/` entries are Stored (uncompressed, for random access); all others
+  Deflated (pure-Rust deflate). Entry times are the zip epoch (1980-01-01),
+  modes 0644: the same contents give the same bytes.
+- A file bundle is written to `<name>.awb.part`, synced and renamed to
+  `<name>.awb`; on any error the `.part` is deleted.
+- Run ids map to `dp/<dir>`: characters outside `[A-Za-z0-9._-]` become `_`
+  (a name of only dots becomes underscores). Two run ids of one bundle that
+  map to the same `<dir>` are an error naming both.
+
+### `manifest.json`
+
+Pretty-printed JSON, keys in alphabetical order, all snake_case and stable
+within a format version. Readers ignore unknown keys and reject another
+`format_version` (`Unsupported`).
+
+| Key | Type | Content |
+|---|---|---|
+| `format_version` | int | 1 |
+| `tool_version` | string | crate version that wrote it |
+| `git_hash` | string | `ALIGNWAVE_GIT_HASH` at build time, else `"unknown"` |
+| `created_utc` | string | supplied by the caller (core never reads the clock) |
+| `command` | string | supplied by the caller |
+| `options` | object | the run options (below) |
+| `seeds` | [u64] | MSA: `[seed]`; pairwise: `[]` (no random step) |
+| `score_scale` | int | 4 (internal units per reported unit) |
+| `inputs` | [{`file`, `sha256`, `records`}] | per input file: name as given, sha256 (hex) of its bytes as read, FASTA record count |
+| `warnings` | [{`code`, `message`, `run_id`?}] | input warnings, then each result's, then the bundle's; `run_id` is omitted when the warning is not about one result |
+| `timings_ms` | {string: u64} | supplied by the caller |
+| `kernel` | string | resolved kernel (`scalar`, `avx2`, `neon`, `simd128`); comma-separated if results differ |
+| `runs` | [{`run_id`, `kind`, `m`, `n`, `tile`, `mode`}] | every DP run: `kind` `pair` (one per pairwise result), `window` (a window of an anchored result) or `merge` (an MSA merge); `m` x `n` its size, `tile` its tile side, `mode` `global`/`local`/`semiglobal`/`lcs` |
+
+`options`, pairwise: `kind` `"pairwise"`, `a`, `b` (ids), `modes`, `matrix`,
+`gap_open`, `gap_extend` (reported units), `tile`, `kernel` (as requested),
+`playback`, `anchoring` (`auto`/`off`/`force`), `local_hits`, `png`,
+`no_inputs`. MSA: `kind` `"msa"`, `alphabet`, `matrix`, `gap_open` and
+`gap_extend` (given, `null` when the grid search chose them), `gaps_used`
+`{open, extend}`, `tree` (`upgma`/`nj`), `builders`, `refine_rounds`,
+`refine_iters`, `seed`, `tile`, `kernel`, `playback`, `png`, `no_inputs`.
+
+Bundle warnings: `full_matrix_skipped` (anchored, no store, or more than
+4 000 000 cells), `dp_heatmap_skipped_anchored`, `dp_heatmap_skipped_no_store`;
+`local_support_approx` comes from the support analysis.
+
+### Paths
+
+`<id>` is a run's directory name (above). TSV files have a header line, tab
+separators and `\n` line ends; numbers use Rust's shortest round-trip `f64`
+Display, `NaN` for undefined scores and `NA` for missing values.
+
+| Path | Pairwise | MSA |
+|---|---|---|
+| `manifest.json` | yes | yes |
+| `viewer.html` | yes (caller-supplied viewer) | yes |
+| `inputs/<name>` | each input (last path component, made path-safe), unless `--no-inputs` | same |
+| `alignment/<id>.fasta` | `write_pair_plain`, width 0 (upstream layout) | |
+| `alignment/<id>.stats.json` | `write_pair_stats_json` | |
+| `alignment/stats.tsv` | one row per result: `run_id mode score length identities similarities gaps gap_opens identity_pct similarity_pct` | |
+| `alignment/msa.fasta`, `msa.aln`, `msa.sto` | | aligned FASTA (60 columns), Clustal (60-column blocks), Stockholm with consensus |
+| `tree/guide_tree.nwk` | | Newick |
+| `matrices/<id>.dp.tsv` | full H matrix (`write_full_matrix_tsv`), recomputed from the run's tiles, only for a non-anchored run with a store and `(m+1)(n+1) <= 4e6` | |
+| `matrices/percent_identity.tsv`, `distances.tsv` | | `write_tsv_matrix` (identity x 100; distances `1 - identity` of the pairwise alignments) |
+| `dp/<id>/t_<ti>_<tj>.awdp` | the run's dpbin tiles (and `dp/<window id>/` per window) when a store was kept | per merge step with a store (FFT-banded merges: only band tiles) |
+| `plots/dp_heatmap_<mode>.*` | per non-anchored result with a store | none (one name per mode; merge paths are not kept) |
+| `plots/residue_support.*`, `substitution_heatmap.*` | first result | |
+| `plots/blocks_comparison.*`, `method_comparison.*` | all results | |
+| `plots/identity_heatmap.*`, `dendrogram.*`, `conservation.*`, `gap_grid.*` (grid search only), `builder_comparison.*`, `refine_trace.*` | | `msa_plots` |
+| `report/<id>.support.tsv` | `a_pos dp_score local_support in_strong_block gap_distance gap_proximity` (window 5) | |
+| `report/<id>.substitution.tsv` | `a b count` | |
+| `report/conserved_blocks.tsv` | `run_id mode a_start b_start len identity` (min length 5, identity 0.8) | |
+| `report/consensus.fasta` | | `>consensus` and the consensus row |
+| `report/conservation.tsv` | | `column identity gap` (column from 1) |
+| `report/builder_scores.tsv` | | `builder sp_score chosen` |
+| `report/refine_trace.tsv` | | `round sp_score` |
+| `report/merge_steps.tsv` | | `index run_id left right left_len right_len score` |
+| `report/gap_grid.tsv` | | `gap_open gap_extend sp_score` (grid search only) |
+| `report/summary.json` | pair, results with score, path, stats | sizes, chosen builder, gaps, SP scores |
+| `report/submission.xml` | | `write_submission_xml` from this run (command, bundle name, inputs, alphabet, refinement rounds as `iterations`) |
+
+Plots are PDF and SVG, plus PNG with `--png`.
+
+### Reading
+
+`Bundle::open(&[u8])` (all targets, wasm32 included) checks every entry name
+and parses the manifest; truncated or non-zip bytes are an error, never a
+panic. `Bundle::store(run_id)` returns a read-only `CheckpointStore` over
+`dp/<id>/`: tiles are read with dpbin on demand, `put` is
+`Store("read-only bundle store")`, and meta checks follow `DirStore` (no
+`set_meta`: any header accepted; after it, a mismatching header is an
+error). An unknown run id is `InvalidInput`; a known run without tiles is a
+`Store` error.

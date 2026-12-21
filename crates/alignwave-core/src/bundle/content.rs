@@ -1,0 +1,796 @@
+//! Assembling the files of a pairwise or MSA bundle (spec §7; the path
+//! list is in `docs/formats.md`, "Result bundle").
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::PathBuf;
+
+use serde_json::json;
+
+use super::manifest::{InputEntry, Manifest, ManifestWarning, RunEntry};
+use super::writer::{store_tiles, tile_files, RunDirs};
+use super::{
+    check_rel, run_dir, safe_name, BundleContents, BundleOptions, RunStore, RunStores, Source,
+    MANIFEST, VIEWER,
+};
+use crate::align::{PairwiseOptions, PairwiseResult};
+use crate::analysis::{
+    compare_methods, conserved_blocks, residue_support, substitution_counts, Block, SupportRow,
+};
+use crate::dp::{
+    assemble_h, CellScorer, CheckpointStore, DirStore, DpProblem, ForwardSummary, LcsScorer, Mode,
+    ResidueScorer, TileGrid, FULL_MATRIX_MAX_CELLS,
+};
+use crate::io::dpbin::TileMeta;
+use crate::io::{
+    write_clustal, write_fasta_aln, write_full_matrix_tsv, write_newick, write_pair_plain,
+    write_pair_stats_json, write_stockholm, write_submission_xml, write_tsv_matrix, SubmissionInfo,
+};
+use crate::msa::{MsaOptions, MsaResult, TreeMethod};
+use crate::plots::{
+    blocks_comparison, dp_heatmap, lod_mosaic, method_comparison, msa_plots, residue_support_panel,
+    substitution_heatmap, PlotFormat, PlotSet,
+};
+use crate::{from_units, Alphabet, AnchorPolicy, AwError, Result, SeqRecord, SCALE};
+
+/// `residue_support` window of the bundle's support profiles (the plan's
+/// default).
+pub const SUPPORT_WINDOW: usize = 5;
+/// `conserved_blocks` minimum length and identity of the bundle's block
+/// report (the plan's defaults).
+pub const BLOCK_MIN_LEN: usize = 5;
+pub const BLOCK_MIN_IDENTITY: f64 = 0.8;
+/// Line width of the aligned FASTA and block width of the Clustal file.
+const MSA_WIDTH: usize = 60;
+
+/// The file list under construction.
+#[derive(Default)]
+struct Files {
+    files: Vec<(String, Source)>,
+    seen: BTreeSet<String>,
+    runs: RunDirs,
+    warnings: Vec<ManifestWarning>,
+}
+
+impl Files {
+    fn claim(&mut self, rel: &str) -> Result<()> {
+        check_rel(rel)?;
+        if rel == MANIFEST || rel == VIEWER || !self.seen.insert(rel.to_string()) {
+            return Err(AwError::InvalidInput(format!(
+                "bundle path '{rel}' produced twice"
+            )));
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, rel: String, bytes: Vec<u8>) -> Result<()> {
+        self.claim(&rel)?;
+        self.files.push((rel, Source::Bytes(bytes)));
+        Ok(())
+    }
+
+    fn add_file(&mut self, rel: String, path: PathBuf) -> Result<()> {
+        self.claim(&rel)?;
+        self.files.push((rel, Source::File(path)));
+        Ok(())
+    }
+
+    fn text(&mut self, rel: String, f: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
+        let mut out = Vec::new();
+        f(&mut out)?;
+        self.add(rel, out)
+    }
+
+    fn plots(&mut self, set: PlotSet) -> Result<()> {
+        for (p, b) in set.files {
+            self.add(p, b)?;
+        }
+        Ok(())
+    }
+
+    fn warn(&mut self, code: &str, message: String, run_id: Option<&str>) {
+        self.warnings.push(ManifestWarning {
+            code: code.into(),
+            message,
+            run_id: run_id.map(str::to_string),
+        });
+    }
+
+    /// The `dp/<dir>/` tiles of one run.
+    fn tiles(&mut self, dir: &str, store: &RunStore, grid: TileGrid, meta: TileMeta) -> Result<()> {
+        match store {
+            RunStore::Dir(root) => {
+                for (name, path) in tile_files(root)? {
+                    self.add_file(format!("dp/{dir}/{name}"), path)?;
+                }
+            }
+            RunStore::Store(s) => {
+                for (name, bytes) in store_tiles(*s, grid, meta)? {
+                    self.add(format!("dp/{dir}/{name}"), bytes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A [`RunStore`] opened as a [`CheckpointStore`].
+enum Opened<'s> {
+    Borrowed(&'s dyn CheckpointStore),
+    Dir(DirStore),
+}
+
+impl Opened<'_> {
+    fn get(&self) -> &dyn CheckpointStore {
+        match self {
+            Opened::Borrowed(s) => *s,
+            Opened::Dir(d) => d,
+        }
+    }
+}
+
+fn open_store<'s>(s: &'s RunStore<'_>) -> Result<Opened<'s>> {
+    match s {
+        RunStore::Store(s) => Ok(Opened::Borrowed(*s)),
+        RunStore::Dir(root) => {
+            if !root.is_dir() {
+                return Err(AwError::Store(format!(
+                    "run directory {} does not exist",
+                    root.display()
+                )));
+            }
+            Ok(Opened::Dir(DirStore::new(root.clone())?))
+        }
+    }
+}
+
+fn formats(png: bool) -> Vec<PlotFormat> {
+    let mut f = vec![PlotFormat::Pdf, PlotFormat::Svg];
+    if png {
+        f.push(PlotFormat::Png);
+    }
+    f
+}
+
+fn json_bytes(v: &serde_json::Value) -> Result<Vec<u8>> {
+    let mut out = serde_json::to_vec_pretty(v)
+        .map_err(|e| AwError::Io(std::io::Error::other(e.to_string())))?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+/// Manifest inputs, and `inputs/` unless `no_inputs`.
+fn inputs(f: &mut Files, bo: &BundleOptions) -> Result<Vec<InputEntry>> {
+    let mut entries = Vec::with_capacity(bo.input_files.len());
+    let mut names: BTreeMap<String, String> = BTreeMap::new();
+    for (name, bytes) in &bo.input_files {
+        entries.push(InputEntry::from_bytes(name, bytes)?);
+        if bo.no_inputs {
+            continue;
+        }
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        let safe = safe_name(base);
+        if let Some(prev) = names.insert(safe.clone(), name.clone()) {
+            return Err(AwError::InvalidInput(format!(
+                "input files '{prev}' and '{name}' collide: both map to inputs/{safe}"
+            )));
+        }
+        f.add(format!("inputs/{safe}"), bytes.clone())?;
+    }
+    for w in &bo.input_warnings {
+        f.warnings.push(ManifestWarning::from_warning(w, None));
+    }
+    Ok(entries)
+}
+
+fn contents(f: Files, mut manifest: Manifest, bo: &BundleOptions) -> BundleContents {
+    manifest.warnings = f.warnings;
+    manifest.timings_ms = bo.timings_ms.clone();
+    BundleContents {
+        files: f.files,
+        viewer_html: bo.viewer_html.clone(),
+        manifest,
+    }
+}
+
+fn anchoring_name(a: AnchorPolicy) -> &'static str {
+    match a {
+        AnchorPolicy::Auto => "auto",
+        AnchorPolicy::Off => "off",
+        AnchorPolicy::Force => "force",
+    }
+}
+
+fn alphabet_name(a: Alphabet) -> &'static str {
+    match a {
+        Alphabet::Dna => "dna",
+        Alphabet::Rna => "rna",
+        Alphabet::Protein => "protein",
+    }
+}
+
+fn tree_name(t: TreeMethod) -> &'static str {
+    match t {
+        TreeMethod::Upgma => "upgma",
+        TreeMethod::Nj => "nj",
+    }
+}
+
+fn is_anchored(r: &PairwiseResult) -> bool {
+    !r.windows.is_empty() || r.warnings.iter().any(|w| w.code == "anchored_alignment")
+}
+
+/// A residue byte for a TSV cell: itself when printable ASCII, else `0x..`.
+fn residue(b: u8) -> String {
+    if b.is_ascii_graphic() {
+        char::from(b).to_string()
+    } else {
+        format!("0x{b:02x}")
+    }
+}
+
+fn support_tsv(rows: &[SupportRow]) -> Vec<u8> {
+    let mut s = String::from(
+        "a_pos\tdp_score\tlocal_support\tin_strong_block\tgap_distance\tgap_proximity\n",
+    );
+    for r in rows {
+        let gd = if r.gap_distance == usize::MAX {
+            "NA".to_string()
+        } else {
+            r.gap_distance.to_string()
+        };
+        s.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{gd}\t{}\n",
+            r.a_pos, r.dp_score, r.local_support, r.in_strong_block, r.gap_proximity
+        ));
+    }
+    s.into_bytes()
+}
+
+/// Assemble the bundle of one pair aligned in one or more modes (a
+/// `--mode all` run gives four results). Writes nothing: the returned
+/// [`BundleContents`] goes to [`BundleContents::to_zip`],
+/// [`BundleContents::write_bundle`] or [`super::write_outdir`].
+///
+/// Arguments: `results` of `a` vs `b`, in the order to report them;
+/// `opts` the options they ran with (matrix and tile; mode, gaps and
+/// kernel come from each result); `stores` the checkpoint store of each
+/// run id that kept one (a result's `run_id`, or its windows' run ids for
+/// an anchored result); `bo` the bundle options.
+///
+/// Files, `<id>` being each result's run directory name ([`super::run_path`]):
+///
+/// - `inputs/<name>` per input file, unless `bo.no_inputs`.
+/// - `alignment/<id>.fasta`: [`write_pair_plain`] with width 0 (upstream's
+///   one line per row); `alignment/<id>.stats.json`:
+///   [`write_pair_stats_json`]; `alignment/stats.tsv`: one row per result.
+/// - `matrices/<id>.dp.tsv`: [`write_full_matrix_tsv`], recomputed from the
+///   run's store ([`assemble_h`]), when it has a store, is not anchored and
+///   `(m + 1)(n + 1) <= 4e6`; otherwise warning `full_matrix_skipped`.
+/// - `dp/<id>/t_<ti>_<tj>.awdp`: the run's tiles (and `dp/<window id>/`
+///   for each window of an anchored run), when `stores` has them.
+/// - `plots/dp_heatmap_<mode>.*` per result with a single grid and a
+///   store ([`lod_mosaic`] + [`dp_heatmap`]); anchored results get warning
+///   `dp_heatmap_skipped_anchored`, results without a store
+///   `dp_heatmap_skipped_no_store`. `plots/residue_support.*` and
+///   `plots/substitution_heatmap.*` of the first result;
+///   `plots/blocks_comparison.*` and `plots/method_comparison.*` over all.
+///   PDF and SVG, plus PNG with `bo.png`.
+/// - `report/<id>.support.tsv` ([`residue_support`], window
+///   [`SUPPORT_WINDOW`]), `report/<id>.substitution.tsv`,
+///   `report/conserved_blocks.tsv` ([`conserved_blocks`] with
+///   [`BLOCK_MIN_LEN`], [`BLOCK_MIN_IDENTITY`]), `report/summary.json`.
+/// - `manifest.json`, `viewer.html` (`bo.viewer_html`).
+///
+/// Errors: `InvalidInput` for no results, a result whose path does not fit
+/// `a` x `b`, run ids that collide after sanitising, two results with the
+/// same plot path (two results of one mode) and input-name collisions;
+/// store, analysis and plot errors unchanged.
+pub fn write_pairwise_bundle(
+    results: &[PairwiseResult],
+    a: &SeqRecord,
+    b: &SeqRecord,
+    opts: &PairwiseOptions,
+    stores: &RunStores,
+    bo: &BundleOptions,
+) -> Result<BundleContents> {
+    if results.is_empty() {
+        return Err(AwError::InvalidInput(
+            "pairwise bundle needs at least one result".into(),
+        ));
+    }
+    let (m, n) = (a.seq.len(), b.seq.len());
+    let mut f = Files::default();
+    let mut man = Manifest::new(&bo.command, &bo.created_utc);
+    man.inputs = inputs(&mut f, bo)?;
+
+    for r in results {
+        if r.path.end.0 > m || r.path.end.1 > n {
+            return Err(AwError::InvalidInput(format!(
+                "result '{}' ends at {:?}, outside {m} x {n}",
+                r.run_id, r.path.end
+            )));
+        }
+        f.runs.register(&r.run_id)?;
+        let mode = r.mode.name().to_string();
+        man.runs.push(RunEntry {
+            run_id: r.run_id.clone(),
+            kind: "pair".into(),
+            m,
+            n,
+            tile: opts.tile,
+            mode: mode.clone(),
+        });
+        for w in &r.windows {
+            f.runs.register(&w.run_id)?;
+            man.runs.push(RunEntry {
+                run_id: w.run_id.clone(),
+                kind: "window".into(),
+                m: w.grid.m,
+                n: w.grid.n,
+                tile: w.grid.tile,
+                mode: mode.clone(),
+            });
+        }
+        for w in &r.warnings {
+            f.warnings
+                .push(ManifestWarning::from_warning(w, Some(&r.run_id)));
+        }
+    }
+
+    let fmts = formats(bo.png);
+    let grid = TileGrid {
+        m,
+        n,
+        tile: opts.tile,
+    };
+    let mut stats = String::from(
+        "run_id\tmode\tscore\tlength\tidentities\tsimilarities\tgaps\tgap_opens\tidentity_pct\tsimilarity_pct\n",
+    );
+    let mut blocks_tsv = String::from("run_id\tmode\ta_start\tb_start\tlen\tidentity\n");
+    let mut block_sets: Vec<(&str, Vec<Block>)> = Vec::new();
+    let mut summary = Vec::new();
+
+    for (k, r) in results.iter().enumerate() {
+        let id = r.run_id.as_str();
+        let dir = run_dir(id);
+        let mode = r.mode.name();
+        let meta = TileMeta {
+            mode: r.mode,
+            gaps: r.gaps,
+        };
+        let anchored = is_anchored(r);
+        if let Some(s) = stores.get(id) {
+            f.tiles(&dir, s, grid, meta)?;
+        }
+        for w in &r.windows {
+            if let Some(s) = stores.get(&w.run_id) {
+                f.tiles(&run_dir(&w.run_id), s, w.grid, meta)?;
+            }
+        }
+
+        f.text(format!("alignment/{dir}.fasta"), |w| {
+            write_pair_plain(r, (&a.id, &b.id), w, 0)
+        })?;
+        f.text(format!("alignment/{dir}.stats.json"), |w| {
+            write_pair_stats_json(r, w)
+        })?;
+        let st = &r.stats;
+        stats.push_str(&format!(
+            "{id}\t{mode}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            r.score,
+            st.length,
+            st.identities,
+            st.similarities,
+            st.gaps,
+            st.gap_opens,
+            st.identity_pct,
+            st.similarity_pct
+        ));
+
+        let opened = match stores.get(id) {
+            Some(s) if !anchored => Some(open_store(s)?),
+            _ => None,
+        };
+        let cells = (m + 1).checked_mul(n + 1);
+        match &opened {
+            _ if anchored => f.warn(
+                "full_matrix_skipped",
+                format!("{id}: anchored alignment has no single DP matrix; no matrices/{dir}.dp.tsv"),
+                Some(id),
+            ),
+            None => f.warn(
+                "full_matrix_skipped",
+                format!("{id}: no checkpoint store (playback off); no matrices/{dir}.dp.tsv"),
+                Some(id),
+            ),
+            Some(_) if cells.is_none_or(|c| c > FULL_MATRIX_MAX_CELLS) => f.warn(
+                "full_matrix_skipped",
+                format!(
+                    "{id}: the {} x {} matrix exceeds the {FULL_MATRIX_MAX_CELLS}-cell limit of the text export",
+                    m + 1,
+                    n + 1
+                ),
+                Some(id),
+            ),
+            Some(st) => {
+                let (ls, rs);
+                let scorer: &dyn CellScorer = if r.mode == Mode::Lcs {
+                    ls = LcsScorer::new(&a.seq, &b.seq);
+                    &ls
+                } else {
+                    rs = ResidueScorer::new(&a.seq, &b.seq, &opts.matrix);
+                    &rs
+                };
+                let p = DpProblem {
+                    mode: r.mode,
+                    gaps: r.gaps,
+                    scorer,
+                    kernel: r.kernel,
+                };
+                let s = ForwardSummary {
+                    score: (r.score * SCALE as f64).round() as i32,
+                    end: r.path.end,
+                    grid,
+                    kernel: r.kernel,
+                };
+                let h = assemble_h(&p, &s, st.get())?;
+                f.text(format!("matrices/{dir}.dp.tsv"), |w| {
+                    write_full_matrix_tsv(&h, w)
+                })?;
+            }
+        }
+
+        match &opened {
+            _ if anchored => f.warn(
+                "dp_heatmap_skipped_anchored",
+                format!("{id}: anchored alignment has one tile grid per window; no DP heatmap"),
+                Some(id),
+            ),
+            None => f.warn(
+                "dp_heatmap_skipped_no_store",
+                format!("{id}: no checkpoint store (playback off); no DP heatmap"),
+                Some(id),
+            ),
+            Some(st) => {
+                let mosaic = lod_mosaic(st.get(), grid, None)?;
+                f.plots(dp_heatmap(
+                    &mosaic,
+                    &r.path,
+                    r.mode,
+                    &format!("DP matrix ({mode})"),
+                    &fmts,
+                )?)?;
+            }
+        }
+
+        let support = residue_support(
+            r,
+            &a.seq,
+            &b.seq,
+            opts,
+            opened.as_ref().map(|o| o.get()),
+            SUPPORT_WINDOW,
+        )?;
+        for w in &support.warnings {
+            f.warnings.push(ManifestWarning::from_warning(w, Some(id)));
+        }
+        f.add(
+            format!("report/{dir}.support.tsv"),
+            support_tsv(&support.rows),
+        )?;
+        let subs = substitution_counts(r);
+        let mut t = String::from("a\tb\tcount\n");
+        for (x, y, c) in &subs {
+            t.push_str(&format!("{}\t{}\t{c}\n", residue(*x), residue(*y)));
+        }
+        f.add(format!("report/{dir}.substitution.tsv"), t.into_bytes())?;
+        if k == 0 {
+            f.plots(residue_support_panel(
+                &support.rows,
+                &format!("Residue support ({mode})"),
+                &fmts,
+            )?)?;
+            f.plots(substitution_heatmap(
+                &subs,
+                &format!("Substitutions ({mode})"),
+                &fmts,
+            )?)?;
+        }
+
+        let blocks = conserved_blocks(r, BLOCK_MIN_LEN, BLOCK_MIN_IDENTITY);
+        for bl in &blocks {
+            blocks_tsv.push_str(&format!(
+                "{id}\t{mode}\t{}\t{}\t{}\t{}\n",
+                bl.a_start, bl.b_start, bl.len, bl.identity
+            ));
+        }
+        block_sets.push((mode, blocks));
+
+        summary.push(json!({
+            "run_id": id,
+            "mode": mode,
+            "score": r.score,
+            "anchored": anchored,
+            "windows": r.windows.len(),
+            "path": {
+                "start": [r.path.start.0, r.path.start.1],
+                "end": [r.path.end.0, r.path.end.1],
+                "columns": r.path.ops.len(),
+            },
+            "stats": {
+                "length": st.length,
+                "identities": st.identities,
+                "similarities": st.similarities,
+                "gaps": st.gaps,
+                "gap_opens": st.gap_opens,
+                "identity_pct": st.identity_pct,
+                "similarity_pct": st.similarity_pct,
+            },
+        }));
+    }
+
+    f.add("alignment/stats.tsv".into(), stats.into_bytes())?;
+    f.add(
+        "report/conserved_blocks.tsv".into(),
+        blocks_tsv.into_bytes(),
+    )?;
+    let sets: Vec<(&str, &[Block])> = block_sets.iter().map(|(n, b)| (*n, &b[..])).collect();
+    f.plots(blocks_comparison(&sets, "Conserved blocks", &fmts)?)?;
+    f.plots(method_comparison(
+        &compare_methods(results),
+        "Alignment methods",
+        &fmts,
+    )?)?;
+    f.add(
+        "report/summary.json".into(),
+        json_bytes(&json!({
+            "kind": "pairwise",
+            "a": {"id": a.id, "length": m},
+            "b": {"id": b.id, "length": n},
+            "score_scale": SCALE,
+            "results": summary,
+        }))?,
+    )?;
+
+    let mut kernels: Vec<&str> = Vec::new();
+    for r in results {
+        if !kernels.contains(&r.kernel.name()) {
+            kernels.push(r.kernel.name());
+        }
+    }
+    man.kernel = kernels.join(",");
+    man.options = json!({
+        "kind": "pairwise",
+        "a": a.id,
+        "b": b.id,
+        "modes": results.iter().map(|r| r.mode.name()).collect::<Vec<_>>(),
+        "matrix": opts.matrix.name,
+        "gap_open": from_units(opts.gaps.open as i64),
+        "gap_extend": from_units(opts.gaps.extend as i64),
+        "tile": opts.tile,
+        "kernel": opts.kernel.name(),
+        "playback": opts.playback,
+        "anchoring": anchoring_name(opts.anchoring),
+        "local_hits": opts.local_hits,
+        "png": bo.png,
+        "no_inputs": bo.no_inputs,
+    });
+    Ok(contents(f, man, bo))
+}
+
+/// Assemble the bundle of an MSA run. Writes nothing (see
+/// [`write_pairwise_bundle`]).
+///
+/// Arguments: the result, the options it ran with, the stores of its merge
+/// steps (`stores` by [`crate::MergeStep::run_id`]; a run with playback
+/// keeps one per merge) and the bundle options.
+///
+/// Files:
+///
+/// - `inputs/<name>` per input file, unless `bo.no_inputs`.
+/// - `alignment/msa.fasta` (aligned FASTA, 60 columns), `alignment/msa.aln`
+///   (Clustal, 60-column blocks), `alignment/msa.sto` (Stockholm with the
+///   consensus line).
+/// - `tree/guide_tree.nwk`.
+/// - `matrices/percent_identity.tsv` (identity x 100) and
+///   `matrices/distances.tsv`.
+/// - `dp/<step id>/t_<ti>_<tj>.awdp` for every merge with a store (an
+///   FFT-banded merge has only its band's tiles).
+/// - `plots/`: [`msa_plots`] (PDF and SVG, plus PNG with `bo.png`). No DP
+///   heatmap: `plots/dp_heatmap_global` would be one file for all merges,
+///   and a merge's path is not part of [`MsaResult`].
+/// - `report/consensus.fasta`, `report/conservation.tsv`,
+///   `report/builder_scores.tsv`, `report/refine_trace.tsv`,
+///   `report/merge_steps.tsv`, `report/gap_grid.tsv` (when the grid search
+///   ran), `report/summary.json` and `report/submission.xml` (filled from
+///   this run: `bo.command`, `bo.bundle_name`, the input names, the
+///   alphabet and `opts.refine_rounds` as `iterations`).
+/// - `manifest.json` (seeds `[opts.seed]`, kernel `opts.kernel` resolved
+///   here), `viewer.html`.
+///
+/// Errors: an invalid MSA, run-id and input-name collisions
+/// (`InvalidInput`), a kernel that cannot run here (`Unsupported`); store,
+/// writer and plot errors unchanged.
+pub fn write_msa_bundle(
+    r: &MsaResult,
+    opts: &MsaOptions,
+    stores: &RunStores,
+    bo: &BundleOptions,
+) -> Result<BundleContents> {
+    r.msa.validate()?;
+    let mut f = Files::default();
+    let mut man = Manifest::new(&bo.command, &bo.created_utc);
+    man.inputs = inputs(&mut f, bo)?;
+    for w in &r.warnings {
+        f.warnings.push(ManifestWarning::from_warning(w, None));
+    }
+    let meta = TileMeta {
+        mode: Mode::Global,
+        gaps: r.gaps,
+    };
+    for s in &r.steps {
+        let dir = f.runs.register(&s.run_id)?;
+        man.runs.push(RunEntry {
+            run_id: s.run_id.clone(),
+            kind: "merge".into(),
+            m: s.left_len,
+            n: s.right_len,
+            tile: opts.tile,
+            mode: Mode::Global.name().into(),
+        });
+        if let Some(st) = stores.get(&s.run_id) {
+            let grid = TileGrid {
+                m: s.left_len,
+                n: s.right_len,
+                tile: opts.tile,
+            };
+            f.tiles(&dir, st, grid, meta)?;
+        }
+    }
+
+    let msa = &r.msa;
+    f.text("alignment/msa.fasta".into(), |w| {
+        write_fasta_aln(msa, w, MSA_WIDTH)
+    })?;
+    f.text("alignment/msa.aln".into(), |w| {
+        write_clustal(msa, w, MSA_WIDTH)
+    })?;
+    f.text("alignment/msa.sto".into(), |w| {
+        write_stockholm(msa, &r.consensus, w)
+    })?;
+    f.text("tree/guide_tree.nwk".into(), |w| write_newick(&r.newick, w))?;
+    let pct: Vec<Vec<f64>> = r
+        .identity
+        .iter()
+        .map(|row| row.iter().map(|v| v * 100.0).collect())
+        .collect();
+    f.text("matrices/percent_identity.tsv".into(), |w| {
+        write_tsv_matrix(&msa.ids, &pct, w)
+    })?;
+    f.text("matrices/distances.tsv".into(), |w| {
+        write_tsv_matrix(&msa.ids, &r.distances, w)
+    })?;
+
+    f.plots(msa_plots(r, &formats(bo.png))?)?;
+
+    let mut cons = b">consensus\n".to_vec();
+    cons.extend_from_slice(&r.consensus);
+    cons.push(b'\n');
+    f.add("report/consensus.fasta".into(), cons)?;
+    let mut t = String::from("column\tidentity\tgap\n");
+    for (k, (id, gap)) in r.conservation.iter().enumerate() {
+        t.push_str(&format!("{}\t{id}\t{gap}\n", k + 1));
+    }
+    f.add("report/conservation.tsv".into(), t.into_bytes())?;
+    let mut t = String::from("builder\tsp_score\tchosen\n");
+    for (bld, sp) in &r.builder_scores {
+        t.push_str(&format!(
+            "{}\t{}\t{}\n",
+            bld.name(),
+            from_units(*sp),
+            *bld == r.chosen
+        ));
+    }
+    f.add("report/builder_scores.tsv".into(), t.into_bytes())?;
+    let mut t = String::from("round\tsp_score\n");
+    for (k, sp) in r.refine_trace.iter().enumerate() {
+        t.push_str(&format!("{}\t{}\n", k + 1, from_units(*sp)));
+    }
+    f.add("report/refine_trace.tsv".into(), t.into_bytes())?;
+    let mut t = String::from("index\trun_id\tleft\tright\tleft_len\tright_len\tscore\n");
+    for s in &r.steps {
+        t.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            s.index, s.run_id, s.left, s.right, s.left_len, s.right_len, s.score
+        ));
+    }
+    f.add("report/merge_steps.tsv".into(), t.into_bytes())?;
+    if let Some(g) = &r.grid {
+        let mut t = String::from("gap_open\tgap_extend\tsp_score\n");
+        for (o, row) in g.open.iter().zip(&g.sp) {
+            for (e, sp) in g.extend.iter().zip(row) {
+                let v = if *sp == i64::MIN {
+                    "NA".to_string()
+                } else {
+                    from_units(*sp).to_string()
+                };
+                t.push_str(&format!("{o}\t{e}\t{v}\n"));
+            }
+        }
+        f.add("report/gap_grid.tsv".into(), t.into_bytes())?;
+    }
+    let sp_final = r.refine_trace.last().copied().or_else(|| {
+        r.builder_scores
+            .iter()
+            .find(|(b, _)| *b == r.chosen)
+            .map(|(_, s)| *s)
+    });
+    f.add(
+        "report/summary.json".into(),
+        json_bytes(&json!({
+            "kind": "msa",
+            "sequences": msa.nseq(),
+            "columns": msa.len(),
+            "chosen_builder": r.chosen.name(),
+            "gap_open": from_units(r.gaps.open as i64),
+            "gap_extend": from_units(r.gaps.extend as i64),
+            "sp_score": sp_final.map(from_units),
+            "score_scale": SCALE,
+            "builder_scores": r.builder_scores.iter()
+                .map(|(b, s)| json!({"builder": b.name(), "sp_score": from_units(*s)}))
+                .collect::<Vec<_>>(),
+            "refine_trace": r.refine_trace.iter().map(|s| from_units(*s)).collect::<Vec<_>>(),
+            "merges": r.steps.len(),
+        }))?,
+    )?;
+    let bundle_name = if bo.bundle_name.is_empty() {
+        "result.awb"
+    } else {
+        bo.bundle_name.as_str()
+    };
+    let info = SubmissionInfo {
+        command_line: bo.command.clone(),
+        job_id: bundle_name
+            .strip_suffix(".awb")
+            .unwrap_or(bundle_name)
+            .to_string(),
+        sequence_file: bo
+            .input_files
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+        zip: bundle_name.to_string(),
+        sequence_type: alphabet_name(opts.alphabet).to_string(),
+        iterations: opts.refine_rounds,
+    };
+    f.text("report/submission.xml".into(), |w| {
+        write_submission_xml(&info, w)
+    })?;
+
+    man.seeds = vec![opts.seed];
+    man.kernel = opts.kernel.resolve()?.name().to_string();
+    man.options = json!({
+        "kind": "msa",
+        "alphabet": alphabet_name(opts.alphabet),
+        "matrix": opts.matrix.name,
+        "gap_open": opts.gaps.map(|g| from_units(g.open as i64)),
+        "gap_extend": opts.gaps.map(|g| from_units(g.extend as i64)),
+        "gaps_used": {
+            "open": from_units(r.gaps.open as i64),
+            "extend": from_units(r.gaps.extend as i64),
+        },
+        "tree": tree_name(opts.tree),
+        "builders": opts.builders.iter().map(|b| b.name()).collect::<Vec<_>>(),
+        "refine_rounds": opts.refine_rounds,
+        "refine_iters": opts.refine_iters,
+        "seed": opts.seed,
+        "tile": opts.tile,
+        "kernel": opts.kernel.name(),
+        "playback": opts.playback,
+        "png": bo.png,
+        "no_inputs": bo.no_inputs,
+    });
+    Ok(contents(f, man, bo))
+}

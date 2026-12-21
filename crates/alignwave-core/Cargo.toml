@@ -34,6 +34,14 @@ serde_json = "1"
 charton = { version = "0.10.0", default-features = false }
 svg2pdf = { version = "0.13.0", default-features = false, features = ["text", "image"] }
 resvg = { version = "0.45.1", default-features = false, features = ["text", "raster-images"] }
+# Result bundles (src/bundle): zip with pure-Rust deflate only (flate2's
+# default miniz_oxide backend; no zlib, bzip2, zstd or aes C code), so the
+# in-memory writer and reader build for wasm32. No `time` feature: entries
+# carry the zip epoch, so a bundle's bytes do not depend on the clock.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+serde = { version = "1", features = ["derive"] }
+# sha256 of every input file in the manifest.
+sha2 = "0.10"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 awry = { version = "0.3.1", optional = true }
