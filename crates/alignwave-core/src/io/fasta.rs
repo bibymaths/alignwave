@@ -38,19 +38,25 @@ pub fn parse_fasta(bytes: &[u8], source: &str) -> Result<(Vec<SeqRecord>, Vec<Wa
     let mut records = Vec::new();
     let mut warnings = Vec::new();
     // (header, header line number, raw sequence bytes)
-    let mut cur: Option<(String, usize, Vec<u8>)> = None;
+    let mut cur: Option<(String, usize, Vec<u8>, bool)> = None;
 
     for (i, line) in bytes.split(|&b| b == b'\n').enumerate() {
         let lineno = i + 1;
         if let Some(h) = line.strip_prefix(b">") {
-            if let Some((hdr, hl, raw)) = cur.take() {
-                records.push(finish(&hdr, hl, raw, source, &mut warnings)?);
+            if let Some((hdr, hl, raw, bad)) = cur.take() {
+                records.push(finish(&hdr, hl, raw, bad, source, &mut warnings)?);
             }
             let h = h.strip_suffix(b"\r").unwrap_or(h);
-            cur = Some((String::from_utf8_lossy(h).into_owned(), lineno, Vec::new()));
+            let bad = std::str::from_utf8(h).is_err();
+            cur = Some((
+                String::from_utf8_lossy(h).into_owned(),
+                lineno,
+                Vec::new(),
+                bad,
+            ));
         } else {
             match cur.as_mut() {
-                Some((_, _, raw)) => raw.extend_from_slice(line),
+                Some((_, _, raw, _)) => raw.extend_from_slice(line),
                 None => {
                     if !line.iter().all(u8::is_ascii_whitespace) {
                         return Err(AwError::Parse {
@@ -63,8 +69,8 @@ pub fn parse_fasta(bytes: &[u8], source: &str) -> Result<(Vec<SeqRecord>, Vec<Wa
             }
         }
     }
-    if let Some((hdr, hl, raw)) = cur.take() {
-        records.push(finish(&hdr, hl, raw, source, &mut warnings)?);
+    if let Some((hdr, hl, raw, bad)) = cur.take() {
+        records.push(finish(&hdr, hl, raw, bad, source, &mut warnings)?);
     }
     if records.is_empty() {
         return Err(AwError::InvalidInput(format!(
@@ -78,6 +84,7 @@ fn finish(
     header: &str,
     line: usize,
     raw: Vec<u8>,
+    bad_utf8: bool,
     source: &str,
     warnings: &mut Vec<Warning>,
 ) -> Result<SeqRecord> {
@@ -90,6 +97,14 @@ fn finish(
             file: source.to_string(),
             line,
             msg: "empty record id in header".into(),
+        });
+    }
+    if bad_utf8 {
+        warnings.push(Warning {
+            code: "invalid_utf8_header",
+            message: format!(
+                "record '{id}' in {source}: header contained invalid UTF-8; bytes replaced with U+FFFD"
+            ),
         });
     }
     let mut had_lower = false;

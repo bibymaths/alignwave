@@ -135,3 +135,15 @@ fn fixtures_parse() {
         assert!(!r.is_empty() && !r[0].seq.is_empty(), "{n}");
     }
 }
+
+#[test]
+fn invalid_utf8_header_warns() {
+    let (r, w) = parse_fasta(b">a\xFFb desc\nACGT\n", "x.fa").unwrap();
+    assert_eq!(r[0].seq, b"ACGT");
+    let hw: Vec<_> = w
+        .iter()
+        .filter(|w| w.code == "invalid_utf8_header")
+        .collect();
+    assert_eq!(hw.len(), 1);
+    assert!(hw[0].message.contains(&r[0].id) && hw[0].message.contains("x.fa"));
+}
