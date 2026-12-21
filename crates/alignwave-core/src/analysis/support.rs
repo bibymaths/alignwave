@@ -1,10 +1,18 @@
 //! Per-residue support profile.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::blocks::strong_blocks;
 use super::columns;
-use crate::align::PairwiseResult;
-use crate::dp::{Mode, Op};
-use crate::scoring::{from_units, SubstMatrix, SCALE};
+use crate::align::{PairwiseOptions, PairwiseResult};
+use crate::dp::types::gap_cost;
+use crate::dp::{
+    recompute_tile, run_forward, CellScorer, CheckpointStore, DpProblem, ForwardSummary, LcsScorer,
+    MemStore, Mode, Op, ResidueScorer, TileGrid,
+};
+use crate::progress::NoProgress;
+use crate::scoring::{from_units, GapModel, SCALE};
+use crate::{AwError, Result, Warning};
 
 /// One row of the residue support profile (one residue of sequence `a`).
 ///
@@ -18,16 +26,28 @@ pub struct SupportRow {
     /// Reported-unit path score at the residue's Diag column, `NaN` when the
     /// residue sits in a gap column or outside the aligned region.
     pub dp_score: f64,
-    /// Maximum path score over the path cells within `window` rows and, for
-    /// a Diag residue, `window` columns of the residue's DP cell.
+    /// Python's `local_support`, exact: the maximum of the DP H layer, in
+    /// reported units, over the residue's window of the full `(m + 1) x
+    /// (n + 1)` matrix of the result's mode (row 0 and column 0 included,
+    /// clipped at the matrix edges). For a residue in a Diag column at DP
+    /// cell `(i, j)` the window is rows `i - window ..= i + window` and
+    /// columns `j - window ..= j + window`; for a residue in a gap column
+    /// (no partner) it is those rows and every column. The H values are
+    /// recomputed (see [`residue_support`]), never approximated.
+    ///
+    /// Exception: when `m * n` exceeds [`LOCAL_SUPPORT_EXACT_CELLS`]
+    /// (1e9) nothing is recomputed, and this is a lower bound instead: the
+    /// maximum running path score over the path cells in the same window.
+    /// The report then carries warning `"local_support_approx"`.
     pub local_support: f64,
     /// Inside a `high_identity` or `conservative` gap-free block.
     pub in_strong_block: bool,
     /// Number of Diag columns strictly between the residue's column and the
     /// nearest gap column (a column with a gap in either row): 0 when the
     /// residue is itself aligned to a gap or sits directly next to a gap
-    /// column, 1 with one Diag column in between, and so on. `usize::MAX` when the aligned region has no
-    /// gap column or the residue is outside it.
+    /// column, 1 with one Diag column in between, and so on. `usize::MAX`
+    /// when the aligned region has no gap column or the residue is outside
+    /// it.
     pub gap_distance: usize,
     /// Python's `gap_proximity`: the number of gap columns within `window`
     /// columns either side of the residue's column (`residue_profiles.py:
@@ -35,29 +55,59 @@ pub struct SupportRow {
     pub gap_proximity: usize,
 }
 
-/// The support profile of `r`: one [`SupportRow`] per residue of `a`
-/// (`a_len` residues, `a_pos` 0-based), mirroring `residue_profiles.py`
-/// `compute_residue_support` (lines 22-178), whose default window is 2; the
-/// plan's default of 5 is the usual argument.
+/// Above this many DP cells (`m * n`) [`residue_support`] does not
+/// recompute the DP: `local_support` falls back to a lower bound and the
+/// report carries warning `"local_support_approx"`.
+pub const LOCAL_SUPPORT_EXACT_CELLS: u128 = 1_000_000_000;
+
+/// Output of [`residue_support`].
+#[derive(Debug, Clone)]
+pub struct SupportReport {
+    /// One row per residue of `a`, `a_pos` 0-based.
+    pub rows: Vec<SupportRow>,
+    /// `"local_support_approx"` when `local_support` is a lower bound;
+    /// otherwise empty.
+    pub warnings: Vec<Warning>,
+}
+
+/// The support profile of `r`: one [`SupportRow`] per residue of `a`,
+/// mirroring `residue_profiles.py` `compute_residue_support` (lines 22-178),
+/// whose default window is 2; the plan's default of 5 is the usual argument.
 ///
-/// Signature additions over the plan: `m` (a result does not carry its
-/// matrix; it classifies `conservative` strong blocks) and `a_len` (the
-/// result only knows the aligned region). The gap model comes from `r.gaps`.
+/// Arguments: `a` and `b` are the two full, ungapped sequences `r` was
+/// computed from, and `opts` the options of that run (its matrix scores
+/// `dp_score` and classifies `conservative` blocks; its tile size is the
+/// grid of `store`). Mode, gaps and kernel come from `r` (`r.gaps` is what
+/// ran, `{0, 0}` in Lcs mode). `store` is the run's checkpoint store, if it
+/// kept one; see `local_support` below.
 ///
-/// - `dp_score` (Python `dp_matrix[i+1, j+1]`, lines 114-127): Python reads a
-///   stored matrix; here it is the running score of the path at the residue's
-///   Diag column, from the path start, with the affine model (first gap
-///   residue `open`, further ones `extend`; Lcs: `SCALE` per match), in
-///   reported units. For a canonical optimal path this equals the DP H at
-///   that cell in every mode (Local starts at 0 at the path start,
-///   SemiGlobal's free end gaps are not in the path).
-/// - `local_support` (lines 128-146): Python takes the max over the
-///   `(2w+1)^2` window of the stored DP matrix. The matrix is not kept here
-///   (the tiled engine only checkpoints tile borders), so the max is taken
-///   over the cells of the path in that window. This is a lower bound of
-///   Python's DP-matrix value, because off-path cells in the window can score
-///   higher, and it is at least `dp_score`. A residue in a gap column uses
-///   the row window only, as Python does for a residue without a partner.
+/// - `dp_score` (Python `dp_matrix[i+1, j+1]`, lines 114-127): the running
+///   score of the path at the residue's Diag column, from the path start,
+///   with the affine model (first gap residue `open`, further ones `extend`;
+///   Lcs: `SCALE` per match), in reported units. For a canonical optimal path
+///   this equals the DP H at that cell in every mode (Local starts at 0 at
+///   the path start, SemiGlobal's free end gaps are not in the path).
+/// - `local_support` (lines 128-146): Python takes the max of its stored DP
+///   matrix over the residue's window (see [`SupportRow::local_support`]).
+///   Here the H values of that window are recomputed exactly:
+///   - With `store` (a run with `playback == true` that was not anchored),
+///     the tiles intersecting the windows are recomputed from the stored
+///     boundaries ([`recompute_tile`]) with the kernel the run recorded
+///     (`r.kernel`).
+///   - Without one (`playback == false`, Global's linear-space Hirschberg
+///     run, or any anchored result), the full DP of `r.mode` is re-run into
+///     a [`MemStore`] with the same options and the tiles are recomputed
+///     from that. For an anchored result this is the full unanchored DP, the
+///     matrix Python would have had, and a `store` passed for it (a window's
+///     store) is ignored.
+///   - Each tile is recomputed at most once per call and only one
+///     recomputed tile is held at a time.
+///   - When `m * n > LOCAL_SUPPORT_EXACT_CELLS` (1e9) nothing is recomputed:
+///     `local_support` is the maximum running path score over the path
+///     cells in the window, a lower bound of the exact value that is at
+///     least `dp_score`, and the report carries warning
+///     `"local_support_approx"` stating `m * n`, the limit and that the
+///     values are lower bounds.
 /// - `in_strong_block` (lines 147-159): Python's `high_identity` or
 ///   `conservative` blocks with Python's own defaults (`fasta_utils.py:
 ///   229-231`): runs of at least 5 columns with identity `>= 0.7` or
@@ -65,12 +115,68 @@ pub struct SupportRow {
 ///   identity 0.8, so the two can differ.
 /// - `gap_proximity` (lines 160-170) is Python's count; `gap_distance` is the
 ///   distance to the nearest gap column.
+///
+/// Errors: [`AwError::InvalidInput`] when `r`'s path does not fit in
+/// `a.len() x b.len()`; engine and store errors from the recompute (for
+/// example a `store` whose grid does not match `opts.tile`) unchanged.
 pub fn residue_support(
     r: &PairwiseResult,
-    m: &SubstMatrix,
-    a_len: usize,
+    a: &[u8],
+    b: &[u8],
+    opts: &PairwiseOptions,
+    store: Option<&dyn CheckpointStore>,
     window: usize,
-) -> Vec<SupportRow> {
+) -> Result<SupportReport> {
+    support(r, a, b, opts, store, window, LOCAL_SUPPORT_EXACT_CELLS)
+}
+
+/// [`residue_support`] with `limit` in place of
+/// [`LOCAL_SUPPORT_EXACT_CELLS`], for tests of the lower-bound path.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn residue_support_with_limit(
+    r: &PairwiseResult,
+    a: &[u8],
+    b: &[u8],
+    opts: &PairwiseOptions,
+    store: Option<&dyn CheckpointStore>,
+    window: usize,
+    limit: u128,
+) -> Result<SupportReport> {
+    support(r, a, b, opts, store, window, limit)
+}
+
+/// The window of one residue: inclusive DP-cell ranges `rows x cols`,
+/// clipped to the matrix. `full_row` windows span every column.
+struct Query {
+    a_pos: usize,
+    rows: (usize, usize),
+    cols: (usize, usize),
+    full_row: bool,
+}
+
+fn support(
+    r: &PairwiseResult,
+    a: &[u8],
+    b: &[u8],
+    opts: &PairwiseOptions,
+    store: Option<&dyn CheckpointStore>,
+    window: usize,
+    limit: u128,
+) -> Result<SupportReport> {
+    if r.path.end.0 > a.len() || r.path.end.1 > b.len() || r.path.start > r.path.end {
+        return Err(AwError::InvalidInput(format!(
+            "the result's path ends at {:?}, outside the {} x {} sequences given",
+            r.path.end,
+            a.len(),
+            b.len()
+        )));
+    }
+    let m = &opts.matrix;
+    let a_len = a.len();
+    let (dm, dn) = (a.len(), b.len());
+    let exact = (dm as u128) * (dn as u128) <= limit;
+    let mut warnings = Vec::new();
     let mut rows: Vec<SupportRow> = (0..a_len)
         .map(|a_pos| SupportRow {
             a_pos,
@@ -83,7 +189,10 @@ pub fn residue_support(
         .collect();
     let cols = columns(r);
     if cols.is_empty() {
-        return rows;
+        return Ok(SupportReport {
+            rows,
+            warnings: Vec::new(),
+        });
     }
 
     // Path cells (DP coordinates) with the running score in quarter units.
@@ -122,6 +231,7 @@ pub fn residue_support(
     }
 
     let strong = strong_blocks(&cols, m);
+    let mut queries: Vec<Query> = Vec::new();
 
     for (k, c) in cols.iter().enumerate() {
         if c.op == Op::Left || c.ai >= a_len {
@@ -132,23 +242,20 @@ pub fn residue_support(
         if c.op == Op::Diag {
             row.dp_score = from_units(running);
         }
-        // Local support: path cells within the window (both coordinates are
-        // non-decreasing along the path, so each filter is a contiguous run).
         let w = window;
-        let lo = cells.partition_point(|x| x.0 < ri.saturating_sub(w));
-        let hi = cells.partition_point(|x| x.0 <= ri + w);
-        let (lo, hi) = if c.op == Op::Diag {
-            let (lj, hj) = (
-                cells.partition_point(|x| x.1 < cj.saturating_sub(w)),
-                cells.partition_point(|x| x.1 <= cj + w),
-            );
-            (lo.max(lj), hi.min(hj))
+        if exact {
+            queries.push(Query {
+                a_pos: c.ai,
+                rows: (ri.saturating_sub(w), ri.saturating_add(w).min(dm)),
+                cols: if c.op == Op::Diag {
+                    (cj.saturating_sub(w), cj.saturating_add(w).min(dn))
+                } else {
+                    (0, dn)
+                },
+                full_row: c.op != Op::Diag,
+            });
         } else {
-            (lo, hi)
-        };
-        if lo < hi {
-            let best = cells[lo..hi].iter().map(|x| x.2).max().expect("non-empty");
-            row.local_support = from_units(best);
+            row.local_support = path_cell_bound(&cells, c.op, ri, cj, w);
         }
         row.in_strong_block = strong.iter().any(|&(s, len)| (s..s + len).contains(&c.ai));
         row.gap_distance = match gap_cols.binary_search(&k) {
@@ -166,5 +273,208 @@ pub fn residue_support(
         let (a, b) = (k.saturating_sub(w), (k + w + 1).min(cols.len()));
         row.gap_proximity = gap_prefix[b] - gap_prefix[a];
     }
-    rows
+    if exact {
+        let best = window_maxima(r, a, b, opts, store, &queries)?;
+        for (q, h) in queries.iter().zip(best) {
+            rows[q.a_pos].local_support = from_units(i64::from(h));
+        }
+    } else {
+        warnings.push(Warning {
+            code: "local_support_approx",
+            message: format!(
+                "local_support is a lower bound: the {dm} x {dn} DP has {} cells, above the \
+                 limit of {limit} cells for recomputing it, so each value is the maximum \
+                 path score in the window rather than the maximum of the DP matrix",
+                (dm as u128) * (dn as u128)
+            ),
+        });
+    }
+    Ok(SupportReport { rows, warnings })
+}
+
+/// The lower bound used above the cell limit: the maximum running path
+/// score over the path cells within `w` rows (and, for a Diag residue, `w`
+/// columns) of `(ri, cj)`. Both coordinates are non-decreasing along the
+/// path, so each filter is a contiguous run of `cells`.
+fn path_cell_bound(cells: &[(usize, usize, i64)], op: Op, ri: usize, cj: usize, w: usize) -> f64 {
+    let lo = cells.partition_point(|x| x.0 < ri.saturating_sub(w));
+    let hi = cells.partition_point(|x| x.0 <= ri.saturating_add(w));
+    let (lo, hi) = if op == Op::Diag {
+        let (lj, hj) = (
+            cells.partition_point(|x| x.1 < cj.saturating_sub(w)),
+            cells.partition_point(|x| x.1 <= cj.saturating_add(w)),
+        );
+        (lo.max(lj), hi.min(hj))
+    } else {
+        (lo, hi)
+    };
+    // The residue's own cell is always in range.
+    from_units(cells[lo..hi].iter().map(|x| x.2).max().expect("own cell"))
+}
+
+/// H at row 0 / column 0 index `k` (row 0 at column `k`, or column 0 at
+/// row `k`; both edges have the same values). Global/Lcs: `0` at `k = 0`,
+/// then `open + (k - 1) * extend`; Local/SemiGlobal: `0`. Non-increasing
+/// in `k` (`open <= 0`, `extend <= 0`), so the max over `k in lo..=hi` is
+/// the value at `lo`.
+fn edge_h(mode: Mode, gaps: GapModel, k: usize) -> i32 {
+    if k == 0 || !matches!(mode, Mode::Global | Mode::Lcs) {
+        0
+    } else {
+        gap_cost(gaps, k)
+    }
+}
+
+/// Exact max of H over each query's window (internal units).
+///
+/// Row 0 and column 0 come from [`edge_h`]. Interior cells come from
+/// recomputed tiles: `store` when given and `r` is not anchored, otherwise
+/// a forward pass re-run into a [`MemStore`]. Tiles are visited in
+/// `(ti, tj)` order, each recomputed once and dropped before the next.
+/// Full-row windows use per-row maxima, so their cost per tile does not
+/// depend on the tile width.
+fn window_maxima(
+    r: &PairwiseResult,
+    a: &[u8],
+    b: &[u8],
+    opts: &PairwiseOptions,
+    store: Option<&dyn CheckpointStore>,
+    qs: &[Query],
+) -> Result<Vec<i32>> {
+    let (m, n) = (a.len(), b.len());
+    let mut best: Vec<i32> = qs
+        .iter()
+        .map(|q| {
+            let mut v = i32::MIN;
+            if q.rows.0 == 0 {
+                v = v.max(edge_h(r.mode, r.gaps, q.cols.0));
+            }
+            if q.cols.0 == 0 {
+                v = v.max(edge_h(r.mode, r.gaps, q.rows.0));
+            }
+            v
+        })
+        .collect();
+    if m == 0 || n == 0 {
+        return Ok(best);
+    }
+    let grid = TileGrid {
+        m,
+        n,
+        tile: opts.tile,
+    };
+    if grid.tile == 0 {
+        return Err(AwError::InvalidInput("tile size must be >= 1".into()));
+    }
+    let t = grid.tile;
+
+    // Which tiles each bounded window needs, and which interior rows the
+    // full-row windows need.
+    let mut per_tile: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    let mut needed_rows: BTreeSet<usize> = BTreeSet::new();
+    for (k, q) in qs.iter().enumerate() {
+        let (r0, r1) = (q.rows.0.max(1), q.rows.1);
+        if r0 > r1 {
+            continue;
+        }
+        if q.full_row {
+            needed_rows.extend(r0..=r1);
+            continue;
+        }
+        let (c0, c1) = (q.cols.0.max(1), q.cols.1);
+        if c0 > c1 {
+            continue;
+        }
+        for ti in (r0 - 1) / t..=(r1 - 1) / t {
+            for tj in (c0 - 1) / t..=(c1 - 1) / t {
+                per_tile.entry((ti, tj)).or_default().push(k);
+            }
+        }
+    }
+    if per_tile.is_empty() && needed_rows.is_empty() {
+        return Ok(best);
+    }
+    let full_tile_rows: BTreeSet<usize> = needed_rows.iter().map(|&i| (i - 1) / t).collect();
+    let tile_rows: BTreeSet<usize> = per_tile
+        .keys()
+        .map(|&(ti, _)| ti)
+        .chain(full_tile_rows.iter().copied())
+        .collect();
+
+    let (rs, ls);
+    let scorer: &dyn CellScorer = if r.mode == Mode::Lcs {
+        ls = LcsScorer::new(a, b);
+        &ls
+    } else {
+        rs = ResidueScorer::new(a, b, &opts.matrix);
+        &rs
+    };
+    let p = DpProblem {
+        mode: r.mode,
+        gaps: r.gaps,
+        scorer,
+        kernel: r.kernel.resolve()?,
+    };
+    let anchored = r.warnings.iter().any(|w| w.code == "anchored_alignment");
+    let own;
+    let (store, summary): (&dyn CheckpointStore, ForwardSummary) = match store {
+        Some(s) if !anchored => (
+            s,
+            ForwardSummary {
+                score: 0, // not read by recompute_tile
+                end: r.path.end,
+                grid,
+                kernel: p.kernel,
+            },
+        ),
+        _ => {
+            own = MemStore::new();
+            let s = run_forward(&p, grid, &own, &NoProgress)?;
+            (&own, s)
+        }
+    };
+
+    let mut row_max: BTreeMap<usize, i32> = BTreeMap::new();
+    for &ti in &tile_rows {
+        let tjs: Vec<usize> = if full_tile_rows.contains(&ti) {
+            (0..grid.tiles_c()).collect()
+        } else {
+            per_tile
+                .range((ti, 0)..(ti + 1, 0))
+                .map(|(&(_, tj), _)| tj)
+                .collect()
+        };
+        for tj in tjs {
+            let cells = recompute_tile(&p, &summary, store, ti, tj)?;
+            let c = cells.coords;
+            let width = c.width();
+            let row = |i: usize| &cells.h[(i - c.r0) * width..(i - c.r0 + 1) * width];
+            for &i in needed_rows.range(c.r0..c.r1) {
+                let v = *row(i).iter().max().expect("tiles are non-empty");
+                let e = row_max.entry(i).or_insert(i32::MIN);
+                *e = (*e).max(v);
+            }
+            for &k in per_tile.get(&(ti, tj)).into_iter().flatten() {
+                let q = &qs[k];
+                let (r0, r1) = (q.rows.0.max(c.r0), q.rows.1.min(c.r1 - 1));
+                let (c0, c1) = (q.cols.0.max(c.c0), q.cols.1.min(c.c1 - 1));
+                for i in r0..=r1 {
+                    let v = row(i)[c0 - c.c0..=c1 - c.c0]
+                        .iter()
+                        .copied()
+                        .max()
+                        .expect("non-empty intersection");
+                    best[k] = best[k].max(v);
+                }
+            }
+        }
+    }
+    for (k, q) in qs.iter().enumerate() {
+        if q.full_row {
+            for (_, &v) in row_max.range(q.rows.0.max(1)..=q.rows.1) {
+                best[k] = best[k].max(v);
+            }
+        }
+    }
+    Ok(best)
 }

@@ -18,7 +18,8 @@ pub use align::{
 };
 pub use alphabet::{detect_alphabet, Alphabet};
 pub use analysis::{
-    compare_methods, conserved_blocks, residue_support, substitution_counts, Block, SupportRow,
+    compare_methods, conserved_blocks, residue_support, substitution_counts, Block, SupportReport,
+    SupportRow,
 };
 pub use dp::{
     fill_tile, fill_tile_scalar, initial_left, initial_top, left_for, recompute_tile, run_forward,
