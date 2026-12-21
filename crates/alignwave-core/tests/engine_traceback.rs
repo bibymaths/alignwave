@@ -31,7 +31,9 @@ fn problem<'a>(mode: Mode, gaps: GapModel, s: &'a dyn CellScorer) -> DpProblem<'
     }
 }
 
-/// Forward + traceback with `store`, compared with the reference.
+/// Forward + traceback with `store`, once per available explicit kernel
+/// (Scalar and every SIMD kernel this machine has), each compared with the
+/// reference. Returns the (identical) path.
 fn check_with_store(
     mode: Mode,
     gaps: GapModel,
@@ -41,16 +43,24 @@ fn check_with_store(
 ) -> Path {
     let (m, n) = (s.rows(), s.cols());
     let grid = TileGrid { m, n, tile };
-    let p = problem(mode, gaps, s);
-    let sum = run_forward(&p, grid, store, &NoProgress).unwrap();
-    let path = traceback(&p, &sum, store).unwrap();
     let (score, ops, start, end) = reference::full_dp(mode, gaps, s);
-    let ctx = format!("{mode:?} m={m} n={n} tile={tile} {gaps:?}");
-    assert_eq!(sum.score, score, "score {ctx}");
-    assert_eq!(path.end, end, "end {ctx}");
-    assert_eq!(path.start, start, "start {ctx}");
-    assert_eq!(path.ops, ops, "ops {ctx}");
-    path
+    let mut path = None;
+    for kernel in KernelKind::available() {
+        let p = DpProblem {
+            kernel,
+            ..problem(mode, gaps, s)
+        };
+        let sum = run_forward(&p, grid, store, &NoProgress).unwrap();
+        let ctx = format!("{kernel:?} {mode:?} m={m} n={n} tile={tile} {gaps:?}");
+        assert_eq!(sum.kernel, kernel, "kernel {ctx}");
+        let got = traceback(&p, &sum, store).unwrap();
+        assert_eq!(sum.score, score, "score {ctx}");
+        assert_eq!(got.end, end, "end {ctx}");
+        assert_eq!(got.start, start, "start {ctx}");
+        assert_eq!(got.ops, ops, "ops {ctx}");
+        path = Some(got);
+    }
+    path.expect("Scalar is always available")
 }
 
 fn check(mode: Mode, gaps: GapModel, s: &dyn CellScorer, tile: usize) -> Path {
@@ -141,30 +151,33 @@ proptest! {
         };
         let (m, n) = (a.len(), b.len());
         let grid = TileGrid { m, n, tile };
-        let p = problem(mode, g, s);
-        let store = MemStore::new();
-        run_forward(&p, grid, &store, &NoProgress).unwrap();
+        let (rh, re, rf) = reference::full_matrices(mode, g, s);
         // Prefer an interior tile when the grid has one.
         let (tr, tc) = (grid.tiles_r(), grid.tiles_c());
         let pick_in = |k: u32, len: usize| {
             if len >= 3 { 1 + k as usize % (len - 2) } else { k as usize % len }
         };
         let (ti, tj) = (pick_in(pick.0, tr), pick_in(pick.1, tc));
-        let cells = recompute_tile(&p, grid, &store, ti, tj).unwrap();
         let t = grid.coords(ti, tj);
-        prop_assert_eq!(cells.coords, t);
-        let (rh, re, rf) = reference::full_matrices(mode, g, s);
-        let w = n + 1;
-        let tw = t.width();
-        for i in t.r0..t.r1 {
-            for j in t.c0..t.c1 {
-                let k = (i - t.r0) * tw + (j - t.c0);
-                prop_assert_eq!(cells.h[k], rh[i * w + j], "H ({},{})", i, j);
-                prop_assert_eq!(cells.e[k], re[i * w + j], "E ({},{})", i, j);
-                prop_assert_eq!(cells.f[k], rf[i * w + j], "F ({},{})", i, j);
+        for kernel in KernelKind::available() {
+            let p = DpProblem { kernel, ..problem(mode, g, s) };
+            let store = MemStore::new();
+            let sum = run_forward(&p, grid, &store, &NoProgress).unwrap();
+            prop_assert_eq!(sum.kernel, kernel);
+            let cells = recompute_tile(&p, &sum, &store, ti, tj).unwrap();
+            prop_assert_eq!(cells.coords, t);
+            let w = n + 1;
+            let tw = t.width();
+            for i in t.r0..t.r1 {
+                for j in t.c0..t.c1 {
+                    let k = (i - t.r0) * tw + (j - t.c0);
+                    prop_assert_eq!(cells.h[k], rh[i * w + j], "{:?} H ({},{})", kernel, i, j);
+                    prop_assert_eq!(cells.e[k], re[i * w + j], "{:?} E ({},{})", kernel, i, j);
+                    prop_assert_eq!(cells.f[k], rf[i * w + j], "{:?} F ({},{})", kernel, i, j);
+                }
             }
+            prop_assert_eq!(cells.h.len(), t.height() * tw);
         }
-        prop_assert_eq!(cells.h.len(), t.height() * tw);
     }
 }
 
@@ -445,7 +458,7 @@ fn missing_tile_store_error_is_returned_unchanged() {
         Err(AwError::Store(msg)) => assert_eq!(msg, want),
         other => panic!("expected Store error, got {other:?}"),
     }
-    match recompute_tile(&p, grid, &empty, 4, 4) {
+    match recompute_tile(&p, &sum, &empty, 4, 4) {
         Err(AwError::Store(msg)) => assert_eq!(msg, want),
         other => panic!("expected Store error, got {other:?}"),
     }
@@ -462,18 +475,21 @@ fn unavailable_kernel_is_unsupported() {
         tile: 2,
     };
     let store = MemStore::new();
-    let sum = run_forward(&problem(Mode::Global, g, &s), grid, &store, &NoProgress).unwrap();
+    let p = problem(Mode::Global, g, &s);
+    let sum = run_forward(&p, grid, &store, &NoProgress).unwrap();
+    // Recompute and traceback run the summary's kernel; one this machine
+    // cannot run is Unsupported.
     for k in [KernelKind::Avx2, KernelKind::Neon, KernelKind::Simd128] {
-        let p = DpProblem {
-            kernel: k,
-            ..problem(Mode::Global, g, &s)
-        };
+        if k.is_available() {
+            continue;
+        }
+        let sk = ForwardSummary { kernel: k, ..sum };
         assert!(matches!(
-            recompute_tile(&p, grid, &store, 1, 1),
+            recompute_tile(&p, &sk, &store, 1, 1),
             Err(AwError::Unsupported(_))
         ));
         assert!(matches!(
-            traceback(&p, &sum, &store),
+            traceback(&p, &sk, &store),
             Err(AwError::Unsupported(_))
         ));
     }

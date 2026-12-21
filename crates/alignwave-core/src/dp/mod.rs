@@ -15,7 +15,7 @@ pub mod reference;
 
 pub use engine::{left_for, recompute_tile, run_forward, top_for, DpProblem, ForwardSummary};
 pub use grid::TileGrid;
-pub use kernel::{fill_tile_scalar, KernelKind};
+pub use kernel::{fill_tile, fill_tile_scalar, KernelKind};
 pub use scorer::{CellScorer, LcsScorer, ResidueScorer};
 pub use store::{CheckpointStore, DirStore, MemStore};
 pub use traceback::{traceback, Path};

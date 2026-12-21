@@ -33,8 +33,10 @@ fn problem<'a>(mode: Mode, gaps: GapModel, s: &'a dyn CellScorer) -> DpProblem<'
     }
 }
 
-/// Run the engine with `store` and check it against the reference: score,
-/// end cell, every tile's `best` and `lod`, and the corner rule.
+/// Run the engine with `store` once per available explicit kernel (Scalar
+/// and every SIMD kernel this machine has) and check each run against the
+/// reference: score, end cell, recorded kernel, every tile's `best` and
+/// `lod`, and the corner rule.
 fn check_with_store(
     mode: Mode,
     gaps: GapModel,
@@ -42,17 +44,37 @@ fn check_with_store(
     tile: usize,
     store: &dyn CheckpointStore,
 ) {
+    let (score, _ops, _start, end) = reference::full_dp(mode, gaps, s);
+    let (rh, _, _) = reference::full_matrices(mode, gaps, s);
+    for kernel in KernelKind::available() {
+        check_kernel_with_store(mode, gaps, s, tile, store, kernel, (score, end), &rh);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_kernel_with_store(
+    mode: Mode,
+    gaps: GapModel,
+    s: &dyn CellScorer,
+    tile: usize,
+    store: &dyn CheckpointStore,
+    kernel: KernelKind,
+    (score, end): (i32, (usize, usize)),
+    rh: &[i32],
+) {
     let (m, n) = (s.rows(), s.cols());
     let grid = TileGrid { m, n, tile };
-    let p = problem(mode, gaps, s);
+    let p = DpProblem {
+        kernel,
+        ..problem(mode, gaps, s)
+    };
     let sum = run_forward(&p, grid, store, &NoProgress).unwrap();
-    let (score, _ops, _start, end) = reference::full_dp(mode, gaps, s);
-    let ctx = format!("{mode:?} m={m} n={n} tile={tile} {gaps:?}");
+    let ctx = format!("{kernel:?} {mode:?} m={m} n={n} tile={tile} {gaps:?}");
+    assert_eq!(sum.kernel, kernel, "kernel {ctx}");
     assert_eq!(sum.score, score, "score {ctx}");
     assert_eq!(sum.end, end, "end {ctx}");
     assert_eq!(sum.grid, grid, "grid {ctx}");
 
-    let (rh, _, _) = reference::full_matrices(mode, gaps, s);
     let w = n + 1;
     for ti in 0..grid.tiles_r() {
         for tj in 0..grid.tiles_c() {
@@ -566,11 +588,17 @@ fn unavailable_kernels_are_unsupported() {
     let mat = matrix(false);
     let s = ResidueScorer::new(b"ACGT", b"ACGT", &mat);
     let g = GapModel::new(-5.0, -1.0).unwrap();
-    for (kind, name) in [
-        (KernelKind::Avx2, "avx2"),
-        (KernelKind::Neon, "neon"),
-        (KernelKind::Simd128, "simd128"),
-    ] {
+    let grid = TileGrid {
+        m: 4,
+        n: 4,
+        tile: 2,
+    };
+    let unavailable: Vec<_> = [KernelKind::Avx2, KernelKind::Neon, KernelKind::Simd128]
+        .into_iter()
+        .filter(|k| !k.is_available())
+        .collect();
+    assert!(!unavailable.is_empty(), "no target has every SIMD kernel");
+    for kind in unavailable {
         let p = DpProblem {
             mode: Mode::Global,
             gaps: g,
@@ -578,41 +606,29 @@ fn unavailable_kernels_are_unsupported() {
             kernel: kind,
         };
         let store = MemStore::new();
-        match run_forward(
-            &p,
-            TileGrid {
-                m: 4,
-                n: 4,
-                tile: 2,
-            },
-            &store,
-            &NoProgress,
-        ) {
-            Err(AwError::Unsupported(msg)) => {
-                assert_eq!(msg, format!("{name} kernel not available yet"))
-            }
+        match run_forward(&p, grid, &store, &NoProgress) {
+            Err(AwError::Unsupported(msg)) => assert_eq!(
+                msg,
+                format!(
+                    "{} kernel is not available on this machine or build",
+                    kind.name()
+                )
+            ),
             other => panic!("expected Unsupported, got {other:?}"),
         }
         assert!(store.bottom(0, 0).is_err(), "no tile may run");
     }
-    let p = DpProblem {
-        mode: Mode::Global,
-        gaps: g,
-        scorer: &s,
-        kernel: KernelKind::Scalar,
-    };
-    let sum = run_forward(
-        &p,
-        TileGrid {
-            m: 4,
-            n: 4,
-            tile: 2,
-        },
-        &MemStore::new(),
-        &NoProgress,
-    )
-    .unwrap();
-    assert_eq!(sum.score, reference::full_dp(Mode::Global, g, &s).0);
+    for kind in [KernelKind::Auto, KernelKind::Scalar] {
+        let p = DpProblem {
+            mode: Mode::Global,
+            gaps: g,
+            scorer: &s,
+            kernel: kind,
+        };
+        let sum = run_forward(&p, grid, &MemStore::new(), &NoProgress).unwrap();
+        assert_eq!(sum.score, reference::full_dp(Mode::Global, g, &s).0);
+        assert_eq!(sum.kernel, kind.resolve().unwrap());
+    }
 }
 
 #[test]

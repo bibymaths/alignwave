@@ -6,8 +6,9 @@
 //! move decision uses the rules in [`super::tiebreak`], exactly as
 //! the full-matrix reference does, so the path is identical to it.
 
-use super::engine::{check_kernel, check_scorer, recompute_view, DpProblem, ForwardSummary};
-use super::grid::TileGrid;
+use super::engine::{
+    check_scorer, check_summary_kernel, recompute_view, DpProblem, ForwardSummary,
+};
 use super::store::CheckpointStore;
 use super::tiebreak::{e_from_open, f_from_open, h_move, local_stop, sat_add};
 use super::types::{Boundary, Mode, Op, TileCells, TileCoords};
@@ -77,13 +78,13 @@ struct TileView {
 impl TileView {
     fn load(
         p: &DpProblem,
-        grid: TileGrid,
+        s: &ForwardSummary,
         store: &dyn CheckpointStore,
         i: usize,
         j: usize,
     ) -> Result<TileView> {
-        let (ti, tj) = ((i - 1) / grid.tile, (j - 1) / grid.tile);
-        let (cells, top, left) = recompute_view(p, grid, store, ti, tj)?;
+        let (ti, tj) = ((i - 1) / s.grid.tile, (j - 1) / s.grid.tile);
+        let (cells, top, left) = recompute_view(p, s, store, ti, tj)?;
         Ok(TileView {
             t: cells.coords,
             cells,
@@ -119,7 +120,8 @@ impl TileView {
 }
 
 /// Trace the optimal path back from `s.end`, recomputing each tile the walk
-/// enters from the boundaries in `store`.
+/// enters from the boundaries in `store` with `s.kernel` (the kernel that
+/// wrote them; `p.kernel` is ignored).
 ///
 /// Matches [`super::reference`] exactly (ops, start, end):
 /// - Global/Lcs: forced moves along row 0 / col 0 to `start = (0, 0)`.
@@ -133,11 +135,12 @@ impl TileView {
 /// recomputed once (the path is monotone, so a tile is never re-entered),
 /// and the store is read only for those tiles' top/left neighbours.
 ///
-/// Errors: [`AwError::Unsupported`] for an unavailable kernel,
-/// [`AwError::InvalidInput`] if the summary's grid does not fit the scorer
-/// or its end cell, and store errors unchanged.
+/// Errors: [`AwError::InvalidInput`] if `s.kernel` is `Auto` or the
+/// summary's grid does not fit the scorer or its end cell,
+/// [`AwError::Unsupported`] if `s.kernel` cannot run here, and store errors
+/// unchanged.
 pub fn traceback(p: &DpProblem, s: &ForwardSummary, store: &dyn CheckpointStore) -> Result<Path> {
-    check_kernel(p.kernel)?;
+    check_summary_kernel(s.kernel)?;
     let grid = s.grid;
     check_scorer(p, grid)?;
     if grid.tile == 0 {
@@ -173,7 +176,7 @@ pub fn traceback(p: &DpProblem, s: &ForwardSummary, store: &dyn CheckpointStore)
             break;
         }
         if !view.as_ref().is_some_and(|v| v.contains(i, j)) {
-            view = Some(TileView::load(p, grid, store, i, j)?);
+            view = Some(TileView::load(p, s, store, i, j)?);
         }
         let v = view.as_ref().expect("view loaded above");
         let (hv, ev, fv) = v.at(i, j);

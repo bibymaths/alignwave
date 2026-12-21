@@ -11,6 +11,9 @@ pub const LOD_MAX: usize = 16;
 
 /// Fill one tile from its top (`w + 1`, index 0 = corner) and left (`h`)
 /// boundaries. If `keep` is given, every H/E/F cell is stored in it.
+///
+/// Public as the reference for kernel tests; library code runs every kernel,
+/// this one included, through [`super::fill_tile`].
 pub fn fill_tile_scalar(
     mode: Mode,
     gaps: GapModel,

@@ -6,7 +6,7 @@
 //! result is identical either way.
 
 use super::grid::TileGrid;
-use super::kernel::{fill_tile_scalar, KernelKind};
+use super::kernel::{fill_tile, KernelKind};
 use super::scorer::CellScorer;
 use super::store::CheckpointStore;
 use super::tiebreak::better_end;
@@ -23,16 +23,24 @@ pub struct DpProblem<'a> {
     pub mode: Mode,
     pub gaps: GapModel,
     pub scorer: &'a dyn CellScorer,
+    /// The *requested* kernel. [`run_forward`] resolves it once and records
+    /// the result in [`ForwardSummary::kernel`]; recompute and traceback use
+    /// that, not this field.
     pub kernel: KernelKind,
 }
 
 /// Outcome of the forward pass: the optimal score, the traceback end cell
-/// (global DP coordinates) and the grid the store was filled with.
+/// (global DP coordinates), the grid the store was filled with and the
+/// resolved kernel that wrote the boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForwardSummary {
     pub score: i32,
     pub end: (usize, usize),
     pub grid: TileGrid,
+    /// The kernel the forward pass ran (never [`KernelKind::Auto`]).
+    /// [`recompute_tile`] and [`super::traceback`] recompute with it, so
+    /// recomputed cells come from the kernel that wrote the boundaries.
+    pub kernel: KernelKind,
 }
 
 /// Fill every tile of `grid` and store its checkpoint.
@@ -42,7 +50,10 @@ pub struct ForwardSummary {
 /// every tile's `best` and `(0, 0)`; SemiGlobal the best over the last row,
 /// the last column and the edge cells `(m, 0)` and `(0, n)`.
 ///
-/// Errors: [`AwError::Unsupported`] for a kernel that is not available,
+/// The requested kernel is resolved once, before any tile runs
+/// ([`KernelKind::resolve`]), and recorded in [`ForwardSummary::kernel`].
+///
+/// Errors: [`AwError::Unsupported`] for a kernel that is not available here,
 /// [`AwError::InvalidInput`] for a bad grid, and the first store error in
 /// wavefront order (`ti` order within a wavefront). A failing wavefront
 /// stops the run; later wavefronts never start.
@@ -117,38 +128,62 @@ pub fn left_for(
 }
 
 /// Recompute every H/E/F cell of tile `(ti, tj)` from its stored
-/// boundaries (via [`top_for`] / [`left_for`]), with the same kernel path as
-/// [`run_forward`]. Returns the tile interior only, row-major.
+/// boundaries (via [`top_for`] / [`left_for`]) on `s.grid`, with the kernel
+/// that ran the forward pass (`s.kernel`; `p.kernel` is ignored). Returns
+/// the tile interior only, row-major.
 ///
-/// Errors: [`AwError::Unsupported`] for an unavailable kernel,
-/// [`AwError::InvalidInput`] for a bad grid or tile index, and store errors
-/// unchanged.
+/// Errors: [`AwError::InvalidInput`] if `s.kernel` is `Auto` (summaries
+/// carry a resolved kernel; it is never re-resolved), for a bad grid or
+/// tile index; [`AwError::Unsupported`] if `s.kernel` cannot run here; and
+/// store errors unchanged.
 pub fn recompute_tile(
     p: &DpProblem,
-    grid: TileGrid,
+    s: &ForwardSummary,
     store: &dyn CheckpointStore,
     ti: usize,
     tj: usize,
 ) -> Result<TileCells> {
-    Ok(recompute_view(p, grid, store, ti, tj)?.0)
+    check_summary_kernel(s.kernel)?;
+    Ok(recompute_view(p, s, store, ti, tj)?.0)
 }
 
 /// [`recompute_tile`] plus the top and left boundaries it was filled from.
+/// The caller has checked `s.kernel` with [`check_summary_kernel`].
 pub(crate) fn recompute_view(
     p: &DpProblem,
-    grid: TileGrid,
+    s: &ForwardSummary,
     store: &dyn CheckpointStore,
     ti: usize,
     tj: usize,
 ) -> Result<(TileCells, Boundary, Boundary)> {
-    check_kernel(p.kernel)?;
+    let grid = s.grid;
     check_scorer(p, grid)?;
     let t = checked_coords(grid, ti, tj)?;
     let top = top_for(p, grid, store, ti, tj)?;
     let left = left_for(p, grid, store, ti, tj)?;
     let mut cells = TileCells::default();
-    fill_tile_scalar(p.mode, p.gaps, p.scorer, t, &top, &left, Some(&mut cells));
+    fill_tile(
+        s.kernel,
+        p.mode,
+        p.gaps,
+        p.scorer,
+        t,
+        &top,
+        &left,
+        Some(&mut cells),
+    );
     Ok((cells, top, left))
+}
+
+/// A summary's kernel must be resolved and runnable here.
+pub(crate) fn check_summary_kernel(k: KernelKind) -> Result<()> {
+    if k == KernelKind::Auto {
+        return Err(AwError::InvalidInput(
+            "ForwardSummary.kernel must be the resolved kernel of the forward pass, not auto"
+                .into(),
+        ));
+    }
+    k.resolve().map(|_| ())
 }
 
 pub(crate) fn check_scorer(p: &DpProblem, grid: TileGrid) -> Result<()> {
@@ -188,16 +223,6 @@ fn check_len(b: &Boundary, want: usize, what: &str, ti: usize, tj: usize) -> Res
     Ok(())
 }
 
-pub(crate) fn check_kernel(k: KernelKind) -> Result<()> {
-    match k {
-        KernelKind::Auto | KernelKind::Scalar => Ok(()),
-        other => Err(AwError::Unsupported(format!(
-            "{} kernel not available yet",
-            other.name()
-        ))),
-    }
-}
-
 fn forward(
     p: &DpProblem,
     grid: TileGrid,
@@ -205,7 +230,7 @@ fn forward(
     progress: &dyn ProgressSink,
     parallel: bool,
 ) -> Result<ForwardSummary> {
-    check_kernel(p.kernel)?;
+    let kernel = p.kernel.resolve()?;
     debug_assert!(
         p.mode != Mode::Lcs || p.gaps == GapModel { open: 0, extend: 0 },
         "Lcs mode requires GapModel {{ open: 0, extend: 0 }}, got {:?}",
@@ -227,7 +252,7 @@ fn forward(
         let fill = |t: &TileCoords| -> Result<TileResult> {
             let top = top_for(p, grid, store, t.ti, t.tj)?;
             let left = left_for(p, grid, store, t.ti, t.tj)?;
-            let r = fill_tile_scalar(p.mode, p.gaps, p.scorer, *t, &top, &left, None);
+            let r = fill_tile(kernel, p.mode, p.gaps, p.scorer, *t, &top, &left, None);
             store.put(*t, &r)?;
             Ok(r)
         };
@@ -249,6 +274,7 @@ fn forward(
         score,
         end: (i, j),
         grid,
+        kernel,
     })
 }
 
