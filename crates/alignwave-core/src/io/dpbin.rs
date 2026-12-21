@@ -31,6 +31,7 @@
 
 use std::io::{Read, Write};
 
+use crate::dp::types::LOD_MAX;
 use crate::dp::{Boundary, Mode, TileCoords, TileResult};
 use crate::scoring::{GapModel, SCALE};
 use crate::{AwError, Result};
@@ -51,20 +52,6 @@ pub struct TileMeta {
     pub mode: Mode,
     /// Gap penalties in quarter units.
     pub gaps: GapModel,
-}
-
-impl Default for TileMeta {
-    /// Global, open -5 / extend -1 (the pairwise defaults), for stores that
-    /// were never told the run's parameters.
-    fn default() -> Self {
-        TileMeta {
-            mode: Mode::Global,
-            gaps: GapModel {
-                open: -5 * SCALE,
-                extend: -SCALE,
-            },
-        }
-    }
 }
 
 /// Lower-case name of a mode as written in headers and manifests.
@@ -92,7 +79,7 @@ fn bad(msg: impl Into<String>) -> AwError {
 }
 
 fn lod_len(t: &TileCoords) -> usize {
-    t.height().min(16) * t.width().min(16)
+    t.height().min(LOD_MAX) * t.width().min(LOD_MAX)
 }
 
 /// Write tile `t` / `r` with `meta` in the header. Errors: `Store` if the

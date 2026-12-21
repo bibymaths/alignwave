@@ -24,7 +24,9 @@ pub trait CheckpointStore: Send + Sync {
     /// Tell the store which mode and gaps the following tiles belong to.
     /// The forward pass calls this once before its first [`put`]; stores
     /// that record run parameters ([`DirStore`], in the dpbin header) keep
-    /// them, others ignore it.
+    /// them, others ignore it ([`MemStore`] keeps no header, so its
+    /// `set_meta` is a no-op). A wrapper around a [`DirStore`] must forward
+    /// this call, or the DirStore refuses `put` (fail closed).
     ///
     /// [`put`]: CheckpointStore::put
     fn set_meta(&self, _meta: TileMeta) {}
@@ -74,13 +76,16 @@ impl CheckpointStore for MemStore {
 /// On-disk store: one dpbin file `t_<ti>_<tj>.awdp` per tile (see
 /// [`crate::io::dpbin`]) in the run directory `root` (callers pass
 /// `<out>/dp/<run_id>`). The header records the mode and gaps given to
-/// [`CheckpointStore::set_meta`] (the forward pass does this), by default
-/// [`TileMeta::default`]. Tiles written before dpbin existed are not
+/// [`CheckpointStore::set_meta`] (the forward pass does this). Fail closed:
+/// [`put`](CheckpointStore::put) before `set_meta` is a [`AwError::Store`],
+/// and a load whose header differs from the meta set is a `Store` error
+/// (a stale run directory of another mode or gaps). A load with no meta set
+/// accepts any header. Tiles written before dpbin existed are not
 /// readable (they are a [`AwError::Store`] "bad magic").
 #[derive(Debug)]
 pub struct DirStore {
     root: PathBuf,
-    meta: Mutex<TileMeta>,
+    meta: Mutex<Option<TileMeta>>,
 }
 
 impl DirStore {
@@ -94,7 +99,7 @@ impl DirStore {
         })?;
         Ok(DirStore {
             root,
-            meta: Mutex::new(TileMeta::default()),
+            meta: Mutex::new(None),
         })
     }
 
@@ -124,7 +129,7 @@ impl DirStore {
                 )))
             }
         };
-        let (_, t, r) = read_tile_with_meta(&mut &bytes[..]).map_err(|e| match e {
+        let (hm, t, r) = read_tile_with_meta(&mut &bytes[..]).map_err(|e| match e {
             AwError::Store(msg) => AwError::Store(format!("{}: {msg}", path.display())),
             other => other,
         })?;
@@ -134,6 +139,14 @@ impl DirStore {
                 path.display(),
                 t.ti,
                 t.tj
+            )));
+        }
+        let want = *self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        if want.is_some_and(|m| m != hm) {
+            return Err(AwError::Store(format!(
+                "{}: header has {hm:?}, store was set to {:?}",
+                path.display(),
+                want.unwrap()
             )));
         }
         Ok(r)
@@ -148,7 +161,9 @@ impl CheckpointStore for DirStore {
         let mut tmp_name = path.as_os_str().to_owned();
         tmp_name.push(".tmp");
         let tmp = PathBuf::from(tmp_name);
-        let meta = *self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(meta) = *self.meta.lock().unwrap_or_else(|e| e.into_inner()) else {
+            return Err(AwError::Store("set_meta not called before put".into()));
+        };
         let write = || -> Result<()> {
             let mut f = std::fs::File::create(&tmp)?;
             write_tile(&mut f, &meta, &t, r)?;
@@ -163,7 +178,7 @@ impl CheckpointStore for DirStore {
         })
     }
     fn set_meta(&self, meta: TileMeta) {
-        *self.meta.lock().unwrap_or_else(|e| e.into_inner()) = meta;
+        *self.meta.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta);
     }
     fn bottom(&self, ti: usize, tj: usize) -> Result<Boundary> {
         self.load(ti, tj).map(|r| r.bottom)

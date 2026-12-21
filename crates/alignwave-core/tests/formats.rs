@@ -529,3 +529,127 @@ fn dpbin_corrupt_input_is_store_error_never_a_panic() {
         let _ = read_tile(&mut &bad[..]);
     }
 }
+
+// ---------- fix round 1 ----------
+
+fn meta(mode: Mode) -> TileMeta {
+    TileMeta {
+        mode,
+        gaps: GapModel {
+            open: -20,
+            extend: -4,
+        },
+    }
+}
+
+#[test]
+fn dir_store_put_without_meta_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    let dir = DirStore::new(run.clone()).unwrap();
+    let (t, r) = random_tile(&mut Lcg(3));
+    match dir.put(t, &r) {
+        Err(AwError::Store(m)) => assert!(m.contains("set_meta not called before put"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_dir(&run).unwrap().count(),
+        0,
+        "no file, no .tmp"
+    );
+}
+
+#[test]
+fn dir_store_load_with_mismatched_meta_is_store_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = DirStore::new(tmp.path().join("run")).unwrap();
+    let (t, r) = random_tile(&mut Lcg(4));
+    dir.set_meta(meta(Mode::Global));
+    dir.put(t, &r).unwrap();
+    assert!(dir.best(t.ti, t.tj).is_ok());
+    dir.set_meta(meta(Mode::Local));
+    assert!(matches!(dir.best(t.ti, t.tj), Err(AwError::Store(_))));
+    dir.set_meta(TileMeta {
+        mode: Mode::Global,
+        gaps: GapModel {
+            open: -24,
+            extend: -4,
+        },
+    });
+    assert!(matches!(dir.bottom(t.ti, t.tj), Err(AwError::Store(_))));
+    // A fresh store over the same directory has no meta set: accepts.
+    let fresh = DirStore::new(tmp.path().join("run")).unwrap();
+    assert!(fresh.best(t.ti, t.tj).is_ok());
+}
+
+#[test]
+fn clustal_nucleotide_alignments_only_get_stars() {
+    let m = Msa {
+        ids: vec!["x".into(), "y".into()],
+        rows: vec![b"ACGTACGT".to_vec(), b"ACCTACGA".to_vec()],
+    };
+    let text = s(&|w| write_clustal(&m, w, 60));
+    let cons = text.lines().find(|l| l.starts_with(' ')).unwrap();
+    assert!(
+        cons.trim_start().chars().all(|c| c == '*' || c == ' '),
+        "{cons:?}"
+    );
+    assert!(cons.contains('*'));
+}
+
+#[test]
+fn colliding_cleaned_ids_are_invalid_input() {
+    let m = Msa {
+        ids: vec!["a b".into(), "a_b".into()],
+        rows: vec![b"AC".to_vec(), b"AC".to_vec()],
+    };
+    for r in [
+        write_clustal(&m, &mut Vec::new(), 60),
+        write_stockholm(&m, b"AC", &mut Vec::new()),
+    ] {
+        match r {
+            Err(AwError::InvalidInput(msg)) => {
+                assert!(msg.contains("a b") && msg.contains("a_b"), "{msg}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let ids = vec!["p\tq".to_string(), "p_q".to_string()];
+    let mat = vec![vec![0.0, 1.0], vec![1.0, 0.0]];
+    assert!(matches!(
+        write_tsv_matrix(&ids, &mat, &mut Vec::new()),
+        Err(AwError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn assemble_h_has_its_own_cell_limit() {
+    let a = vec![b'A'; 2000];
+    let b = vec![b'A'; 2001];
+    let mat = SubstMatrix::builtin("EDNAFULL").unwrap();
+    let rs = ResidueScorer::new(&a, &b, &mat);
+    let p = DpProblem {
+        mode: Mode::Global,
+        gaps: GapModel {
+            open: -20,
+            extend: -4,
+        },
+        scorer: &rs,
+        kernel: KernelKind::Scalar,
+    };
+    // Fabricated summary: assemble_h must refuse before touching the store.
+    let sum = ForwardSummary {
+        score: 0,
+        end: (2000, 2001),
+        grid: TileGrid {
+            m: 2000,
+            n: 2001,
+            tile: 256,
+        },
+        kernel: KernelKind::Scalar,
+    };
+    assert!(matches!(
+        assemble_h(&p, &sum, &MemStore::new()),
+        Err(AwError::InvalidInput(_))
+    ));
+}

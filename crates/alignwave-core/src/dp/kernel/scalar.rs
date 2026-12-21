@@ -3,11 +3,8 @@
 
 use crate::dp::scorer::CellScorer;
 use crate::dp::tiebreak::{better_end, sat_add};
-use crate::dp::types::{Boundary, Mode, TileCells, TileCoords, TileResult};
+use crate::dp::types::{Boundary, Mode, TileCells, TileCoords, TileResult, LOD_MAX};
 use crate::GapModel;
-
-/// Side length cap of the LOD grid.
-pub const LOD_MAX: usize = 16;
 
 /// Fill one tile from its top (`w + 1`, index 0 = corner) and left (`h`)
 /// boundaries. If `keep` is given, every H/E/F cell is stored in it.

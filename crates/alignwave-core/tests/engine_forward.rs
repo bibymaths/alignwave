@@ -475,6 +475,13 @@ fn dir_store_put_leaves_no_tmp_files() {
     let run = tmp.path().join("run");
     let dir = DirStore::new(run.clone()).unwrap();
     let (t, r) = tiny_tile();
+    dir.set_meta(alignwave_core::io::TileMeta {
+        mode: Mode::Global,
+        gaps: GapModel {
+            open: -20,
+            extend: -4,
+        },
+    });
     dir.put(t, &r).unwrap();
     assert_eq!(names(&run), vec!["t_0_0.awdp".to_string()]);
     assert_eq!(dir.best(0, 0).unwrap(), (7, 1, 1));
@@ -490,6 +497,13 @@ fn dir_store_failed_write_leaves_no_tmp_or_partial_tile() {
     let squat = run.join("t_0_0.awdp");
     std::fs::create_dir(&squat).unwrap();
     let (t, r) = tiny_tile();
+    dir.set_meta(alignwave_core::io::TileMeta {
+        mode: Mode::Global,
+        gaps: GapModel {
+            open: -20,
+            extend: -4,
+        },
+    });
     match dir.put(t, &r) {
         Err(AwError::Store(msg)) => assert!(msg.contains("t_0_0.awdp"), "{msg}"),
         other => panic!("expected Store error, got {other:?}"),
@@ -508,6 +522,13 @@ fn dir_store_failed_tmp_create_writes_no_tile() {
     // (also as root). Nothing may be written under the final tile name.
     std::fs::create_dir(run.join("t_0_0.awdp.tmp")).unwrap();
     let (t, r) = tiny_tile();
+    dir.set_meta(alignwave_core::io::TileMeta {
+        mode: Mode::Global,
+        gaps: GapModel {
+            open: -20,
+            extend: -4,
+        },
+    });
     match dir.put(t, &r) {
         Err(AwError::Store(msg)) => assert!(msg.contains("t_0_0.awdp"), "{msg}"),
         other => panic!("expected Store error, got {other:?}"),

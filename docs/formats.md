@@ -12,10 +12,12 @@ For each sequence: line `>id`, then the gapped row (`-` for gaps) wrapped at
 
 - Line 1: `CLUSTAL multiple sequence alignment by alignwave`; line 2: blank.
 - Per block of `block` columns (default 60): one line per sequence,
-  `id` left-padded to `max(16, longest id)` characters, one space, the slice
+  `id` left-aligned and right-padded to `max(16, longest id)` characters, one space, the slice
   of the row; then a conservation line (same padding of spaces, one space, one
   symbol per column); then a blank line.
-- Whitespace in ids becomes `_`.
+- Whitespace in ids becomes `_`; ids that collide after cleaning are
+  `InvalidInput` (ids must be unique and whitespace-free). The same holds for
+  TSV matrices (tabs and line breaks become `_`) and Stockholm.
 - Conservation symbol per column, case-insensitive:
   - `*`: all residues identical, no gap;
   - `:`: all residues inside one strong group
@@ -23,6 +25,7 @@ For each sequence: line `>id`, then the gapped row (`-` for gaps) wrapped at
   - `.`: all residues inside one weak group
     `CSA ATV SAG STNK STPA SGND SNDEQK NDEQHK NEQHRK FVLIM HFY`;
   - space: anything else, and any column containing a gap.
+  Nucleotide alignments (DNA/RNA by alphabet detection) get only `*`.
   The groups are the Clustal X / Clustal Omega sets (Larkin et al. 2007,
   Bioinformatics 23:2947).
 
@@ -80,7 +83,8 @@ space, and reported units instead of integer scores. Assembled by
 ## dpbin tile files (`.awdp`)
 
 One tile per file, written by `DirStore` as `t_<ti>_<tj>.awdp` (atomically:
-`.tmp`, fsync, rename). Little-endian throughout.
+`.tmp`, fsync, rename). The store refuses `put` before `set_meta` and a
+load whose header mode/gaps differ from the set meta. Little-endian throughout.
 
 | Offset | Size | Field |
 |---|---|---|
@@ -104,7 +108,8 @@ JSON header:
 `mode` is `global`, `local`, `semiglobal` or `lcs`; gaps are quarter units;
 `score_scale` must be 4. Array order is fixed: `bottom_h`, `bottom_e`,
 `bottom_f` (each `w + 1`), `right_h`, `right_e`, `right_f` (each `h`), `best`
-(`[score, i, j]`, length 3), `lod` (`min(16,h) * min(16,w)`, row-major).
+(`[score, i, j]`, length 3; `i` and `j` must fit an `i32`, the writer returns
+`Store` otherwise), `lod` (`min(LOD_MAX,h) * min(LOD_MAX,w)` with `LOD_MAX` = 16, row-major).
 `h = r1 - r0`, `w = c1 - c0`, each between 1 and 2^24. Every `layers` length
 must equal these values and the file must hold exactly that many bytes.
 

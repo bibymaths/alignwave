@@ -24,11 +24,12 @@ mod simd128;
 ))]
 mod vector;
 
+pub use crate::dp::types::LOD_MAX;
 pub use dispatch::fill_tile;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use dispatch::fill_tile_simd_only;
-pub use scalar::{fill_tile_scalar, LOD_MAX};
+pub use scalar::fill_tile_scalar;
 
 use crate::{AwError, Result};
 

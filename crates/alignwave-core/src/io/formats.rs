@@ -6,6 +6,7 @@
 use std::io::Write;
 
 use crate::align::PairwiseResult;
+use crate::alphabet::{detect_alphabet, Alphabet};
 use crate::dp::{FullMatrix, FULL_MATRIX_MAX_CELLS};
 use crate::msa::{Msa, GAP};
 use crate::scoring::{from_units, SCALE};
@@ -22,6 +23,21 @@ fn clean_id(id: &str) -> String {
     id.chars()
         .map(|c| if c.is_whitespace() { '_' } else { c })
         .collect()
+}
+
+/// Clean all `ids` with `clean`; two ids that become equal are
+/// [`AwError::InvalidInput`] naming both originals.
+fn clean_ids(ids: &[String], clean: fn(&str) -> String) -> Result<Vec<String>> {
+    let out: Vec<String> = ids.iter().map(|i| clean(i)).collect();
+    for k in 1..out.len() {
+        if let Some(j) = out[..k].iter().position(|x| *x == out[k]) {
+            return Err(AwError::InvalidInput(format!(
+                "ids '{}' and '{}' are the same after cleaning ('{}'); ids must be unique and whitespace-free",
+                ids[j], ids[k], out[k]
+            )));
+        }
+    }
+    Ok(out)
 }
 
 fn wrap(w: &mut dyn Write, seq: &[u8], width: usize) -> Result<()> {
@@ -62,7 +78,7 @@ pub const CLUSTAL_WEAK: [&str; 11] = [
 /// The Clustal conservation symbol of column `col`: `*` identical residues
 /// and no gap, `:` all residues in one strong group, `.` in one weak group,
 /// otherwise a space. Any gap gives a space. Case-insensitive.
-fn conservation_symbol(msa: &Msa, col: usize) -> u8 {
+fn conservation_symbol(msa: &Msa, col: usize, nucleotide: bool) -> u8 {
     let mut seen: Vec<u8> = Vec::new();
     for row in &msa.rows {
         let c = row[col].to_ascii_uppercase();
@@ -76,7 +92,7 @@ fn conservation_symbol(msa: &Msa, col: usize) -> u8 {
     if seen.len() == 1 {
         return b'*';
     }
-    if seen.len() < 2 {
+    if seen.len() < 2 || nucleotide {
         return b' ';
     }
     let inside = |g: &str| seen.iter().all(|c| g.as_bytes().contains(c));
@@ -94,14 +110,20 @@ fn conservation_symbol(msa: &Msa, col: usize) -> u8 {
 /// one line per sequence (`id`, padded to the longest id but at least 16
 /// characters, one space, the slice), a conservation line (`*`, `:`, `.`;
 /// see [`CLUSTAL_STRONG`]) aligned under the slices, and a blank line.
-/// Whitespace in ids becomes `_`. `block` must be at least 1.
+/// Nucleotide alignments (DNA or RNA by [`detect_alphabet`]) get only `*`,
+/// as Clustal does for nucleotides. Ids are left-aligned and right-padded;
+/// whitespace in ids becomes `_`, and ids that collide after that are
+/// [`AwError::InvalidInput`] (ids must be unique and whitespace-free).
+/// `block` must be at least 1.
 pub fn write_clustal(msa: &Msa, w: &mut dyn Write, block: usize) -> Result<()> {
     msa.validate()?;
     if block == 0 {
         return Err(AwError::InvalidInput("clustal block must be >= 1".into()));
     }
-    let ids: Vec<String> = msa.ids.iter().map(|i| clean_id(i)).collect();
+    let ids = clean_ids(&msa.ids, clean_id)?;
     let pad = ids.iter().map(String::len).max().unwrap_or(0).max(16);
+    let all: Vec<u8> = msa.rows.iter().flatten().copied().collect();
+    let nucleotide = detect_alphabet(&all) != Alphabet::Protein;
     writeln!(w, "CLUSTAL multiple sequence alignment by alignwave\n")?;
     let len = msa.len();
     let mut start = 0;
@@ -110,7 +132,9 @@ pub fn write_clustal(msa: &Msa, w: &mut dyn Write, block: usize) -> Result<()> {
         for (id, row) in ids.iter().zip(&msa.rows) {
             writeln!(w, "{id:<pad$} {}", lossy(&row[start..end]))?;
         }
-        let cons: Vec<u8> = (start..end).map(|c| conservation_symbol(msa, c)).collect();
+        let cons: Vec<u8> = (start..end)
+            .map(|c| conservation_symbol(msa, c, nucleotide))
+            .collect();
         writeln!(w, "{:<pad$} {}\n", "", lossy(&cons))?;
         start = end;
     }
@@ -130,7 +154,7 @@ pub fn write_stockholm(msa: &Msa, consensus: &[u8], w: &mut dyn Write) -> Result
             msa.len()
         )));
     }
-    let ids: Vec<String> = msa.ids.iter().map(|i| clean_id(i)).collect();
+    let ids = clean_ids(&msa.ids, clean_id)?;
     let label = "#=GC seq_cons";
     let pad = ids
         .iter()
@@ -171,7 +195,8 @@ fn cell_id(id: &str) -> String {
 /// Square labelled matrix, tab separated: a header row (an empty first cell,
 /// then the ids), then one row per id (the id, then the values). Values use
 /// Rust's shortest round-trip `f64` Display (`0`, `0.25`, `12.5`), so they
-/// parse back exactly. Tabs and line breaks inside ids become `_`.
+/// parse back exactly. Tabs and line breaks inside ids become `_`; ids that
+/// collide after that are [`AwError::InvalidInput`].
 pub fn write_tsv_matrix(ids: &[String], m: &[Vec<f64>], w: &mut dyn Write) -> Result<()> {
     if m.len() != ids.len() || m.iter().any(|r| r.len() != ids.len()) {
         return Err(AwError::InvalidInput(format!(
@@ -179,12 +204,13 @@ pub fn write_tsv_matrix(ids: &[String], m: &[Vec<f64>], w: &mut dyn Write) -> Re
             ids.len()
         )));
     }
-    for id in ids {
-        write!(w, "\t{}", cell_id(id))?;
+    let cids = clean_ids(ids, cell_id)?;
+    for id in &cids {
+        write!(w, "\t{id}")?;
     }
     writeln!(w)?;
-    for (id, row) in ids.iter().zip(m) {
-        write!(w, "{}", cell_id(id))?;
+    for (id, row) in cids.iter().zip(m) {
+        write!(w, "{id}")?;
         for v in row {
             write!(w, "\t{v}")?;
         }

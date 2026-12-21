@@ -7,6 +7,10 @@ use crate::GapModel;
 /// goes through [`super::tiebreak::sat_add`], which clamps at `NEG_INF`.
 pub const NEG_INF: i32 = i32::MIN / 4;
 
+/// Side length cap of the LOD grid (`min(LOD_MAX, h) x min(LOD_MAX, w)`);
+/// shared by the kernels and the dpbin format.
+pub const LOD_MAX: usize = 16;
+
 /// Alignment mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mode {
@@ -98,7 +102,7 @@ pub struct TileResult {
     /// Max H in the tile as `(score, i, j)` in global DP coordinates, ties
     /// to the smallest `(i, j)` (see [`super::tiebreak::better_end`]).
     pub best: (i32, usize, usize),
-    /// Row-major `min(16, h) x min(16, w)` grid of max H. Local row `r` goes
+    /// Row-major `min(LOD_MAX, h) x min(LOD_MAX, w)` grid of max H. Local row `r` goes
     /// to bin `r * gh / h`, local col `c` to bin `c * gw / w`.
     pub lod: Vec<i32>,
 }

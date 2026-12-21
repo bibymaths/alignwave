@@ -51,8 +51,8 @@
 //! real column (E flows rightwards only, F and the diagonal read columns
 //! `<= w`) and is never read back.
 
-use super::scalar::LOD_MAX;
 use crate::dp::scorer::CellScorer;
+use crate::dp::types::LOD_MAX;
 use crate::dp::types::{Boundary, Mode, TileCells, TileCoords, TileResult, NEG_INF};
 use crate::GapModel;
 
