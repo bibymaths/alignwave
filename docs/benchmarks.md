@@ -47,7 +47,7 @@ same machine, protein / DNA × Global / Local:
 | AVX2 variant | M cells/s |
 |---|---|
 | v1: one-lane shifts and scan with `vperm2i128` + `vpalignr` | 470–487 |
-| v2 (shipped): scan inside 128-bit halves (`vpalignr` against a fill vector, then one `vinserti128` carry), one-lane shift with `vpermd` + blend | 500–515 |
+| v2 (shipped): scan inside 128-bit halves (`vpalignr` against a fill vector, then one `vinserti128` carry), one-lane shift with `vpermd` + blend | ≈500–508 (499.85–507.58, table above) |
 | v3: v2 with two rows interleaved, one vector apart | 470–487 |
 
 The two-row interleave (v3) tested whether the kernel was latency-bound.

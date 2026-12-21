@@ -63,7 +63,11 @@ jobs:
           RUSTFLAGS: "" # host build: no wasm target features
         run: |
           v=$(cargo metadata --format-version 1 --locked \
-            | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version')
+            | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version' | sort -u)
+          if [ "$(printf '%s\n' "$v" | wc -l)" -ne 1 ] || [ -z "$v" ]; then
+            echo "expected exactly one wasm-bindgen version in Cargo.lock, got: $v" >&2
+            exit 1
+          fi
           cargo install wasm-bindgen-cli --version "$v" --locked
       # The simd128 kernel equivalence tests, under wasm-bindgen-test in
       # Node. Core alone without `native`, so rayon is not pulled in.
