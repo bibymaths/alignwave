@@ -50,4 +50,6 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p alignwave-core -p alignwave-wasm --target wasm32-unknown-unknown
+      # Build the wasm crate alone: adding -p alignwave-core would unify its
+      # default (native) features and hide native-only dependencies.
+      - run: cargo build -p alignwave-wasm --target wasm32-unknown-unknown

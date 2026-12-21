@@ -1,0 +1,307 @@
+//! Tiled forward pass: fill tiles in anti-diagonal wavefronts and keep only
+//! tile boundaries, best cells and LOD summaries in a [`CheckpointStore`].
+//!
+//! Tiles of one wavefront depend only on tiles of earlier wavefronts, so
+//! they run in parallel (rayon, feature `native`) or sequentially; the
+//! result is identical either way.
+
+use super::grid::TileGrid;
+use super::kernel::{fill_tile_scalar, KernelKind};
+use super::scorer::CellScorer;
+use super::store::CheckpointStore;
+use super::tiebreak::better_end;
+use super::types::{initial_left, initial_top, Boundary, Mode, TileCoords, TileResult};
+use crate::progress::{ProgressEvent, ProgressSink};
+use crate::{AwError, GapModel, Result};
+
+/// Progress stage id of the forward pass.
+pub const STAGE_FORWARD: &str = "dp.forward";
+
+/// One DP problem: mode, gaps, scores and the kernel to run.
+#[derive(Clone, Copy)]
+pub struct DpProblem<'a> {
+    pub mode: Mode,
+    pub gaps: GapModel,
+    pub scorer: &'a dyn CellScorer,
+    pub kernel: KernelKind,
+}
+
+/// Outcome of the forward pass: the optimal score, the traceback end cell
+/// (global DP coordinates) and the grid the store was filled with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForwardSummary {
+    pub score: i32,
+    pub end: (usize, usize),
+    pub grid: TileGrid,
+}
+
+/// Fill every tile of `grid` and store its checkpoint.
+///
+/// The end cell follows the candidate sets on
+/// [`super::tiebreak::better_end`]: Global/Lcs `(m, n)`; Local the best of
+/// every tile's `best` and `(0, 0)`; SemiGlobal the best over the last row,
+/// the last column and the edge cells `(m, 0)` and `(0, n)`.
+///
+/// Errors: [`AwError::Unsupported`] for a kernel that is not available,
+/// [`AwError::InvalidInput`] for a bad grid, and the first store error in
+/// wavefront order (`ti` order within a wavefront). A failing wavefront
+/// stops the run; later wavefronts never start.
+pub fn run_forward(
+    p: &DpProblem,
+    grid: TileGrid,
+    store: &dyn CheckpointStore,
+    progress: &dyn ProgressSink,
+) -> Result<ForwardSummary> {
+    forward(p, grid, store, progress, true)
+}
+
+/// [`run_forward`] without rayon, for tests that compare both paths.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn run_forward_sequential(
+    p: &DpProblem,
+    grid: TileGrid,
+    store: &dyn CheckpointStore,
+    progress: &dyn ProgressSink,
+) -> Result<ForwardSummary> {
+    forward(p, grid, store, progress, false)
+}
+
+/// Top boundary of tile `(ti, tj)` (length `w + 1`): the initial row at the
+/// top edge, otherwise the stored bottom of the tile above. Its index 0 (the
+/// corner) is therefore the bottom-right cell of the diagonal neighbour.
+pub fn top_for(
+    p: &DpProblem,
+    grid: TileGrid,
+    store: &dyn CheckpointStore,
+    ti: usize,
+    tj: usize,
+) -> Result<Boundary> {
+    let t = checked_coords(grid, ti, tj)?;
+    if ti == 0 {
+        return Ok(initial_top(p.mode, p.gaps, t.c0, t.c1));
+    }
+    let top = store.bottom(ti - 1, tj)?;
+    check_len(&top, t.width() + 1, "bottom", ti - 1, tj)?;
+    #[cfg(debug_assertions)]
+    if tj > 0 {
+        if let Ok(diag) = store.right(ti - 1, tj - 1) {
+            let last = diag.len() - 1;
+            debug_assert!(
+                (top.h[0], top.e[0], top.f[0]) == (diag.h[last], diag.e[last], diag.f[last]),
+                "corner of tile ({ti},{tj}) disagrees with tile ({},{})",
+                ti - 1,
+                tj - 1
+            );
+        }
+    }
+    Ok(top)
+}
+
+/// Left boundary of tile `(ti, tj)` (length `h`): the initial column at the
+/// left edge, otherwise the stored right of the tile to the left.
+pub fn left_for(
+    p: &DpProblem,
+    grid: TileGrid,
+    store: &dyn CheckpointStore,
+    ti: usize,
+    tj: usize,
+) -> Result<Boundary> {
+    let t = checked_coords(grid, ti, tj)?;
+    if tj == 0 {
+        return Ok(initial_left(p.mode, p.gaps, t.r0, t.r1));
+    }
+    let left = store.right(ti, tj - 1)?;
+    check_len(&left, t.height(), "right", ti, tj - 1)?;
+    Ok(left)
+}
+
+fn checked_coords(grid: TileGrid, ti: usize, tj: usize) -> Result<TileCoords> {
+    if grid.tile == 0 {
+        return Err(AwError::InvalidInput("tile size must be >= 1".into()));
+    }
+    if ti >= grid.tiles_r() || tj >= grid.tiles_c() {
+        return Err(AwError::InvalidInput(format!(
+            "tile ({ti},{tj}) outside the {}x{} grid",
+            grid.tiles_r(),
+            grid.tiles_c()
+        )));
+    }
+    Ok(grid.coords(ti, tj))
+}
+
+fn check_len(b: &Boundary, want: usize, what: &str, ti: usize, tj: usize) -> Result<()> {
+    if b.h.len() != want || b.e.len() != want || b.f.len() != want {
+        return Err(AwError::Store(format!(
+            "tile ({ti},{tj}): stored {what} boundary has length {}, expected {want}",
+            b.h.len()
+        )));
+    }
+    Ok(())
+}
+
+fn check_kernel(k: KernelKind) -> Result<()> {
+    match k {
+        KernelKind::Auto | KernelKind::Scalar => Ok(()),
+        other => Err(AwError::Unsupported(format!(
+            "{} kernel not available yet",
+            other.name()
+        ))),
+    }
+}
+
+fn forward(
+    p: &DpProblem,
+    grid: TileGrid,
+    store: &dyn CheckpointStore,
+    progress: &dyn ProgressSink,
+    parallel: bool,
+) -> Result<ForwardSummary> {
+    check_kernel(p.kernel)?;
+    debug_assert!(
+        p.mode != Mode::Lcs || p.gaps == GapModel { open: 0, extend: 0 },
+        "Lcs mode requires GapModel {{ open: 0, extend: 0 }}, got {:?}",
+        p.gaps
+    );
+    if grid.tile == 0 {
+        return Err(AwError::InvalidInput("tile size must be >= 1".into()));
+    }
+    let (m, n) = (grid.m, grid.n);
+    if (p.scorer.rows(), p.scorer.cols()) != (m, n) {
+        return Err(AwError::InvalidInput(format!(
+            "grid is {m}x{n} but the scorer is {}x{}",
+            p.scorer.rows(),
+            p.scorer.cols()
+        )));
+    }
+
+    progress.event(ProgressEvent::StageStart {
+        id: STAGE_FORWARD.into(),
+        label: "DP forward".into(),
+        total: grid.tile_count() as u64,
+    });
+
+    let mut end = EndCell::new(p, grid);
+    for wf in grid.wavefronts() {
+        let fill = |t: &TileCoords| -> Result<TileResult> {
+            let top = top_for(p, grid, store, t.ti, t.tj)?;
+            let left = left_for(p, grid, store, t.ti, t.tj)?;
+            let r = fill_tile_scalar(p.mode, p.gaps, p.scorer, *t, &top, &left, None);
+            store.put(*t, &r)?;
+            Ok(r)
+        };
+        let results = map_tiles(&wf, parallel, fill);
+        for (t, r) in wf.iter().zip(results) {
+            end.add(t, &r?);
+        }
+        progress.event(ProgressEvent::Advance {
+            id: STAGE_FORWARD.into(),
+            n: wf.len() as u64,
+        });
+    }
+
+    progress.event(ProgressEvent::StageEnd {
+        id: STAGE_FORWARD.into(),
+    });
+    let (score, i, j) = end.finish();
+    Ok(ForwardSummary {
+        score,
+        end: (i, j),
+        grid,
+    })
+}
+
+/// Run `f` over the tiles of one wavefront, results in tile order.
+fn map_tiles<F>(wf: &[TileCoords], parallel: bool, f: F) -> Vec<Result<TileResult>>
+where
+    F: Fn(&TileCoords) -> Result<TileResult> + Sync + Send,
+{
+    #[cfg(feature = "native")]
+    if parallel && wf.len() > 1 {
+        use rayon::prelude::*;
+        return wf.par_iter().map(f).collect();
+    }
+    #[cfg(not(feature = "native"))]
+    let _ = parallel;
+    wf.iter().map(f).collect()
+}
+
+/// End-cell accumulator over the candidate sets of each mode.
+struct EndCell {
+    mode: Mode,
+    grid: TileGrid,
+    best: (i32, usize, usize),
+}
+
+impl EndCell {
+    fn new(p: &DpProblem, grid: TileGrid) -> EndCell {
+        let (m, n) = (grid.m, grid.n);
+        let best = match p.mode {
+            // (m, n) itself; only an empty matrix has no tile covering it.
+            Mode::Global | Mode::Lcs => {
+                let h = if m == 0 && n == 0 {
+                    0
+                } else if m == 0 {
+                    initial_top(p.mode, p.gaps, 1, n + 1).h[n]
+                } else if n == 0 {
+                    initial_left(p.mode, p.gaps, 1, m + 1).h[m - 1]
+                } else {
+                    i32::MIN // replaced by the bottom-right tile
+                };
+                (h, m, n)
+            }
+            // Row 0 / col 0 cells have H = 0; (0, 0) is the smallest.
+            Mode::Local => (0, 0, 0),
+            // Edge cells (0, n) and (m, 0), both H = 0.
+            Mode::SemiGlobal => {
+                let (a, b) = ((0, 0, n), (0, m, 0));
+                if better_end(a, b) {
+                    a
+                } else {
+                    b
+                }
+            }
+        };
+        EndCell {
+            mode: p.mode,
+            grid,
+            best,
+        }
+    }
+
+    fn offer(&mut self, c: (i32, usize, usize)) {
+        if better_end(c, self.best) {
+            self.best = c;
+        }
+    }
+
+    fn add(&mut self, t: &TileCoords, r: &TileResult) {
+        let g = self.grid;
+        let last_r = t.ti + 1 == g.tiles_r();
+        let last_c = t.tj + 1 == g.tiles_c();
+        match self.mode {
+            Mode::Global | Mode::Lcs => {
+                if last_r && last_c {
+                    self.best = (r.right.h[t.height() - 1], g.m, g.n);
+                }
+            }
+            Mode::Local => self.offer(r.best),
+            Mode::SemiGlobal => {
+                if last_r {
+                    for (k, &h) in r.bottom.h.iter().enumerate() {
+                        self.offer((h, g.m, t.c0 - 1 + k));
+                    }
+                }
+                if last_c {
+                    for (k, &h) in r.right.h.iter().enumerate() {
+                        self.offer((h, t.r0 + k, g.n));
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> (i32, usize, usize) {
+        self.best
+    }
+}
