@@ -10,7 +10,7 @@ use super::kernel::{fill_tile_scalar, KernelKind};
 use super::scorer::CellScorer;
 use super::store::CheckpointStore;
 use super::tiebreak::better_end;
-use super::types::{initial_left, initial_top, Boundary, Mode, TileCoords, TileResult};
+use super::types::{initial_left, initial_top, Boundary, Mode, TileCells, TileCoords, TileResult};
 use crate::progress::{ProgressEvent, ProgressSink};
 use crate::{AwError, GapModel, Result};
 
@@ -116,6 +116,54 @@ pub fn left_for(
     Ok(left)
 }
 
+/// Recompute every H/E/F cell of tile `(ti, tj)` from its stored
+/// boundaries (via [`top_for`] / [`left_for`]), with the same kernel path as
+/// [`run_forward`]. Returns the tile interior only, row-major.
+///
+/// Errors: [`AwError::Unsupported`] for an unavailable kernel,
+/// [`AwError::InvalidInput`] for a bad grid or tile index, and store errors
+/// unchanged.
+pub fn recompute_tile(
+    p: &DpProblem,
+    grid: TileGrid,
+    store: &dyn CheckpointStore,
+    ti: usize,
+    tj: usize,
+) -> Result<TileCells> {
+    Ok(recompute_view(p, grid, store, ti, tj)?.0)
+}
+
+/// [`recompute_tile`] plus the top and left boundaries it was filled from.
+pub(crate) fn recompute_view(
+    p: &DpProblem,
+    grid: TileGrid,
+    store: &dyn CheckpointStore,
+    ti: usize,
+    tj: usize,
+) -> Result<(TileCells, Boundary, Boundary)> {
+    check_kernel(p.kernel)?;
+    check_scorer(p, grid)?;
+    let t = checked_coords(grid, ti, tj)?;
+    let top = top_for(p, grid, store, ti, tj)?;
+    let left = left_for(p, grid, store, ti, tj)?;
+    let mut cells = TileCells::default();
+    fill_tile_scalar(p.mode, p.gaps, p.scorer, t, &top, &left, Some(&mut cells));
+    Ok((cells, top, left))
+}
+
+pub(crate) fn check_scorer(p: &DpProblem, grid: TileGrid) -> Result<()> {
+    if (p.scorer.rows(), p.scorer.cols()) != (grid.m, grid.n) {
+        return Err(AwError::InvalidInput(format!(
+            "grid is {}x{} but the scorer is {}x{}",
+            grid.m,
+            grid.n,
+            p.scorer.rows(),
+            p.scorer.cols()
+        )));
+    }
+    Ok(())
+}
+
 fn checked_coords(grid: TileGrid, ti: usize, tj: usize) -> Result<TileCoords> {
     if grid.tile == 0 {
         return Err(AwError::InvalidInput("tile size must be >= 1".into()));
@@ -140,7 +188,7 @@ fn check_len(b: &Boundary, want: usize, what: &str, ti: usize, tj: usize) -> Res
     Ok(())
 }
 
-fn check_kernel(k: KernelKind) -> Result<()> {
+pub(crate) fn check_kernel(k: KernelKind) -> Result<()> {
     match k {
         KernelKind::Auto | KernelKind::Scalar => Ok(()),
         other => Err(AwError::Unsupported(format!(
@@ -166,14 +214,7 @@ fn forward(
     if grid.tile == 0 {
         return Err(AwError::InvalidInput("tile size must be >= 1".into()));
     }
-    let (m, n) = (grid.m, grid.n);
-    if (p.scorer.rows(), p.scorer.cols()) != (m, n) {
-        return Err(AwError::InvalidInput(format!(
-            "grid is {m}x{n} but the scorer is {}x{}",
-            p.scorer.rows(),
-            p.scorer.cols()
-        )));
-    }
+    check_scorer(p, grid)?;
 
     progress.event(ProgressEvent::StageStart {
         id: STAGE_FORWARD.into(),

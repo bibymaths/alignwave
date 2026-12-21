@@ -9,9 +9,10 @@ pub mod scoring;
 
 pub use alphabet::{detect_alphabet, Alphabet};
 pub use dp::{
-    fill_tile_scalar, initial_left, initial_top, left_for, run_forward, top_for, Boundary,
-    CellScorer, CheckpointStore, DirStore, DpProblem, ForwardSummary, KernelKind, LcsScorer,
-    MemStore, Mode, Op, ResidueScorer, TileCells, TileCoords, TileGrid, TileResult, NEG_INF,
+    fill_tile_scalar, initial_left, initial_top, left_for, recompute_tile, run_forward, top_for,
+    traceback, Boundary, CellScorer, CheckpointStore, DirStore, DpProblem, ForwardSummary,
+    KernelKind, LcsScorer, MemStore, Mode, Op, Path, ResidueScorer, TileCells, TileCoords,
+    TileGrid, TileResult, NEG_INF,
 };
 pub use error::{AwError, Result, Warning};
 pub use io::{make_ids_unique, parse_fasta, read_fasta, SeqRecord};
