@@ -18,8 +18,8 @@ mod seed_index;
 mod stats;
 
 pub use anchor::{
-    anchored_align, best_chain, default_kmer, seeds, Seed, WindowRun, AUTO_ANCHOR_CELLS,
-    MAX_HITS_PER_KMER, MIN_CHAIN_COVERAGE_PCT,
+    anchored_align, best_chain, default_kmer, seeds, seeds_with_stats, Seed, SeedStats, WindowRun,
+    AUTO_ANCHOR_CELLS, MAX_HITS_PER_KMER, MIN_CHAIN_COVERAGE_PCT,
 };
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]

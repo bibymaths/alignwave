@@ -4,7 +4,7 @@
 
 use std::sync::Mutex;
 
-use alignwave_core::align::{default_kmer, MAX_HITS_PER_KMER};
+use alignwave_core::align::{default_kmer, seeds_with_stats, SeedStats, MAX_HITS_PER_KMER};
 use alignwave_core::*;
 
 // ---------- helpers ----------
@@ -305,6 +305,127 @@ fn seeds_step_half_k_and_cap() {
     assert_eq!(q, vec![0, 3, 4], "N is asparagine in a protein");
 }
 
+#[test]
+fn seed_stats_count_dropped_kmers() {
+    // k = 2, step 1 over "ACGTNACGT*": k-mers at 3, 4 contain N and the one
+    // at 8 contains `*`.
+    let idx = FmIndexSeed::build(b"ACGTNACGT*", Alphabet::Dna).unwrap();
+    let (s, st) = seeds_with_stats(&idx, b"ACGTNACGT*", 2);
+    assert_eq!(s, seeds(&idx, b"ACGTNACGT*", 2));
+    assert_eq!(
+        st,
+        SeedStats {
+            repeat_masked: 0,
+            ambiguous: 3
+        }
+    );
+    // Repeat mask: "AAAA" occurs 497 times in poly-A 500; k = 4, step 2 over
+    // a 10-residue poly-A query gives k-mers at 0, 2, 4, 6.
+    let poly = vec![b'A'; 500];
+    let idx = FmIndexSeed::build(&poly, Alphabet::Dna).unwrap();
+    let (s, st) = seeds_with_stats(&idx, &[b'A'; 10], 4);
+    assert!(s.is_empty());
+    assert_eq!(
+        st,
+        SeedStats {
+            repeat_masked: 4,
+            ambiguous: 0
+        }
+    );
+    // An ambiguous k-mer is not also counted as a repeat.
+    let (_, st) = seeds_with_stats(&idx, b"AANA", 2);
+    assert_eq!((st.repeat_masked, st.ambiguous), (1, 2));
+    // Nothing dropped on a clean query.
+    let idx = FmIndexSeed::build(b"ACGTACGTTTTT", Alphabet::Dna).unwrap();
+    assert_eq!(
+        seeds_with_stats(&idx, b"ACGTACGT", 4).1,
+        SeedStats::default()
+    );
+}
+
+fn seed_warning(r: &PairwiseResult) -> Option<&Warning> {
+    r.warnings.iter().find(|w| w.code == "seed_kmers_filtered")
+}
+
+/// Anchoring over N and poly-A runs: the result says how many k-mers the
+/// seed filter dropped, with both counts.
+#[test]
+fn seed_filter_warning_on_anchored_result() {
+    let mut g = Lcg(41);
+    let (c1, c2) = (g.seq(DNA, 1500), g.seq(DNA, 1500));
+    let mut a = c1.clone();
+    a.extend_from_slice(&[b'N'; 300]);
+    a.extend_from_slice(&[b'A'; 300]);
+    a.extend_from_slice(&c2);
+    let mut b = c1.clone();
+    b.extend_from_slice(&[b'A'; 300]);
+    b.extend_from_slice(&[b'N'; 200]);
+    b.extend_from_slice(&c2);
+    let (ra, rb) = (rec("sa", &a), rec("sb", &b));
+    let k = default_kmer(Mode::Global, a.len(), b.len());
+    let idx = FmIndexSeed::build(&b, Alphabet::Dna).unwrap();
+    let (_, st) = seeds_with_stats(&idx, &a, k);
+    assert!(st.repeat_masked > 0 && st.ambiguous > 0, "{st:?}");
+
+    for playback in [true, false] {
+        let mut o = opts(Alphabet::Dna, Mode::Global, AnchorPolicy::Force);
+        o.playback = playback;
+        let r = run(&ra, &rb, &o);
+        assert!(has_warning(&r, "anchored_alignment"));
+        let w = seed_warning(&r).expect("seed_kmers_filtered warning");
+        assert_eq!(
+            w.message,
+            format!(
+                "seeding skipped {} k-mers occurring more than {MAX_HITS_PER_KMER} times and \
+                 {} k-mers containing ambiguous residues (N or *)",
+                st.repeat_masked, st.ambiguous
+            )
+        );
+    }
+}
+
+/// The warning is also there when anchoring falls back to the full DP:
+/// seeding ran either way.
+#[test]
+fn seed_filter_warning_on_fallback() {
+    let mut g = Lcg(43);
+    let mut a = g.seq(AA, 400);
+    a.extend_from_slice(&[b'X'; 40]);
+    a.extend(g.seq(AA, 400));
+    let b = g.seq(AA, 900);
+    let (ra, rb) = (rec("fa", &a), rec("fb", &b));
+    let o = opts(Alphabet::Protein, Mode::Global, AnchorPolicy::Force);
+    let r = run(&ra, &rb, &o);
+    assert!(has_warning(&r, "anchoring_fallback"), "{:?}", r.warnings);
+    let w = seed_warning(&r).expect("seed_kmers_filtered warning");
+    assert!(
+        w.message.contains("0 k-mers occurring more than 64 times"),
+        "{}",
+        w.message
+    );
+    assert!(w.message.contains("(X or *)"), "{}", w.message);
+    assert!(!w.message.contains(" 0 k-mers containing"), "{}", w.message);
+}
+
+/// A clean random pair drops nothing and gets no such warning; neither does
+/// a run that never seeds (Off, or Auto below the threshold).
+#[test]
+fn no_seed_filter_warning_when_nothing_dropped() {
+    let (a, b) = core_with_insertions(11, None);
+    for policy in [AnchorPolicy::Force, AnchorPolicy::Off, AnchorPolicy::Auto] {
+        let r = run(&a, &b, &opts(Alphabet::Dna, Mode::Global, policy));
+        assert!(seed_warning(&r).is_none(), "{policy:?}: {:?}", r.warnings);
+    }
+    let mut n = a.seq.clone();
+    n[100] = b'N';
+    let r = run(
+        &rec("n", &n),
+        &b,
+        &opts(Alphabet::Dna, Mode::Global, AnchorPolicy::Off),
+    );
+    assert!(seed_warning(&r).is_none(), "Off never seeds");
+}
+
 /// Two ~200 kb DNA sequences sharing a 120 kb core (two co-linear halves),
 /// each with a 50 kb N run and a 20 kb poly-A run in different places.
 /// Seeding must not pay for the repeats, and the chain must still anchor
@@ -329,10 +450,14 @@ fn repeats_and_n_runs_are_masked_quickly() {
     let t = std::time::Instant::now();
     let idx = FmIndexSeed::build(&b, Alphabet::Dna).unwrap();
     let k = default_kmer(Mode::Global, a.len(), b.len());
-    let s = seeds(&idx, &a, k);
+    let (s, stats) = seeds_with_stats(&idx, &a, k);
     let chain = best_chain(&s);
     let took = t.elapsed();
     assert!(took.as_secs_f64() < 5.0, "seeding + chaining took {took:?}");
+    // The N run gives ambiguous k-mers, the poly-A run repeat-masked ones.
+    assert!(stats.ambiguous > 0, "{stats:?}");
+    assert!(stats.repeat_masked > 0, "{stats:?}");
+    assert_eq!(s, seeds(&idx, &a, k), "seeds() is seeds_with_stats().0");
 
     for x in &s {
         let ka = &a[x.qpos..x.qpos + x.len];

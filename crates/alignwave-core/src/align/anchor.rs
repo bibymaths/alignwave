@@ -19,7 +19,10 @@
 //!    - SemiGlobal: not supported.
 //!
 //! The result carries warning `"anchored_alignment"`: anchoring is a
-//! heuristic and the score may be below the exact optimum.
+//! heuristic and the score may be below the exact optimum. When the seed
+//! filter dropped k-mers ([`seeds_with_stats`]), the result also carries
+//! warning `"seed_kmers_filtered"` with both counts, whether anchoring
+//! succeeded or fell back to the full DP.
 //!
 //! [`align`]: super::align
 
@@ -103,32 +106,62 @@ pub fn default_kmer(mode: Mode, m: usize, n: usize) -> usize {
     k.min(m / d).min(n / d).max(1)
 }
 
-/// Seeds of `query` against the indexed text.
+/// What [`seeds_with_stats`] dropped: the number of query k-mers (sampled
+/// k-mer start positions, not distinct k-mers) skipped by each filter. A
+/// k-mer containing an ambiguous residue is counted as `ambiguous` only (it
+/// is never looked up, so it cannot also be a repeat).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct SeedStats {
+    /// K-mers with more than [`MAX_HITS_PER_KMER`] occurrences in the target.
+    pub repeat_masked: usize,
+    /// K-mers containing the alphabet's ambiguity code or `*`.
+    pub ambiguous: usize,
+}
+
+impl SeedStats {
+    /// Whether any k-mer was dropped.
+    pub fn any(&self) -> bool {
+        self.repeat_masked > 0 || self.ambiguous > 0
+    }
+}
+
+/// Seeds of `query` against the indexed text: [`seeds_with_stats`] without
+/// the counts.
+pub fn seeds(index: &dyn SeedIndex, query: &[u8], k: usize) -> Vec<Seed> {
+    seeds_with_stats(index, query, k).0
+}
+
+/// Seeds of `query` against the indexed text, with the number of k-mers
+/// each filter dropped.
 ///
 /// - The k-mers of `query` start at `0, s, 2s, ...` with step
 ///   `s = max(1, k / 2)`, so consecutive k-mers overlap by about half.
 /// - Skipped: k-mers containing `*` or the ambiguity code of the query's
-///   alphabet ([`detect_alphabet`]: `N` for DNA/RNA, `X` for protein), and
-///   repeats, i.e. k-mers with more than [`MAX_HITS_PER_KMER`] occurrences
-///   ([`SeedIndex::count`]; such a k-mer is dropped entirely, never
-///   truncated, so no part of the target is favoured).
+///   alphabet ([`detect_alphabet`]: `N` for DNA/RNA, `X` for protein),
+///   counted in [`SeedStats::ambiguous`], and repeats, i.e. k-mers with more
+///   than [`MAX_HITS_PER_KMER`] occurrences ([`SeedIndex::count`]; such a
+///   k-mer is dropped entirely, never truncated, so no part of the target is
+///   favoured), counted in [`SeedStats::repeat_masked`].
 /// - Every other k-mer contributes one seed per [`SeedIndex::locate`] hit.
 ///
-/// Sorted by `(qpos, tpos)`. Empty when `k == 0` or `k > query.len()`.
-pub fn seeds(index: &dyn SeedIndex, query: &[u8], k: usize) -> Vec<Seed> {
+/// Seeds sorted by `(qpos, tpos)`. Empty (and zero counts) when `k == 0` or
+/// `k > query.len()`.
+pub fn seeds_with_stats(index: &dyn SeedIndex, query: &[u8], k: usize) -> (Vec<Seed>, SeedStats) {
     let mut out = Vec::new();
+    let mut stats = SeedStats::default();
     if k == 0 || k > query.len() {
-        return out;
+        return (out, stats);
     }
-    let amb = match detect_alphabet(query) {
-        Alphabet::Dna | Alphabet::Rna => b'N',
-        Alphabet::Protein => b'X',
-    };
+    let amb = ambiguity_code(query);
     let step = (k / 2).max(1);
     let mut q = 0;
     while q + k <= query.len() {
         let kmer = &query[q..q + k];
-        if !kmer.iter().any(|&c| c == amb || c == b'*') && index.count(kmer) <= MAX_HITS_PER_KMER {
+        if kmer.iter().any(|&c| c == amb || c == b'*') {
+            stats.ambiguous += 1;
+        } else if index.count(kmer) > MAX_HITS_PER_KMER {
+            stats.repeat_masked += 1;
+        } else {
             out.extend(index.locate(kmer).into_iter().map(|t| Seed {
                 qpos: q,
                 tpos: t,
@@ -137,7 +170,29 @@ pub fn seeds(index: &dyn SeedIndex, query: &[u8], k: usize) -> Vec<Seed> {
         }
         q += step;
     }
-    out
+    (out, stats)
+}
+
+/// Warning `"seed_kmers_filtered"` when `stats` dropped any k-mer, with
+/// both counts; `amb` is the query's ambiguity code.
+pub(crate) fn seed_filter_warning(stats: SeedStats, amb: u8) -> Option<Warning> {
+    stats.any().then(|| Warning {
+        code: "seed_kmers_filtered",
+        message: format!(
+            "seeding skipped {} k-mers occurring more than {MAX_HITS_PER_KMER} times and {} \
+             k-mers containing ambiguous residues ({} or *)",
+            stats.repeat_masked, stats.ambiguous, amb as char
+        ),
+    })
+}
+
+/// The ambiguity code [`seeds_with_stats`] skips in `query`: `N` for
+/// DNA/RNA, `X` for protein.
+fn ambiguity_code(query: &[u8]) -> u8 {
+    match detect_alphabet(query) {
+        Alphabet::Dna | Alphabet::Rna => b'N',
+        Alphabet::Protein => b'X',
+    }
 }
 
 /// The co-linear chain of maximal total length.
@@ -251,10 +306,13 @@ impl Fenwick {
 /// Outcome of an anchoring attempt.
 pub(crate) enum Anchored {
     Done(Box<PairwiseResult>),
-    /// The chain covers `covered` residues of a shorter sequence of `shorter`.
+    /// The chain covers `covered` residues of a shorter sequence of
+    /// `shorter`. `seed_warning` is the `"seed_kmers_filtered"` warning, if
+    /// seeding dropped k-mers (the full DP's result carries it too).
     Fallback {
         covered: usize,
         shorter: usize,
+        seed_warning: Option<Warning>,
     },
 }
 
@@ -288,6 +346,10 @@ fn pct(x: usize, of: usize) -> f64 {
 ///   [`AwError::InvalidInput`] (multi-hit search needs the full matrix).
 /// - `Ok(None)`: the chain covers less than [`MIN_CHAIN_COVERAGE_PCT`] % of
 ///   the shorter sequence; nothing was run and `store_for` was not called.
+///   The seed-filter counts are not reported then; [`super::align`]'s
+///   fallback result carries them as warning `"seed_kmers_filtered"`.
+/// - A result carries `"seed_kmers_filtered"` (before
+///   `"anchored_alignment"`) when seeding dropped k-mers.
 /// - With `playback == true`, every window DP runs through the tiled engine,
 ///   requests its store as `store_for("<run_id>-w<k>")` and is listed in
 ///   [`PairwiseResult::windows`]. `k` counts, from 0 in path order, only the
@@ -477,13 +539,19 @@ pub(crate) fn try_anchored(
     let (m, n) = (a.seq.len(), b.seq.len());
     let k = default_kmer(opts.mode, m, n);
     let index = FmIndexSeed::build(&b.seq, detect_alphabet(&b.seq))?;
-    let chain = best_chain(&seeds(&index, &a.seq, k));
-    drop(index);
+    let (found, seed_stats) = seeds_with_stats(&index, &a.seq, k);
+    let seed_warning = seed_filter_warning(seed_stats, ambiguity_code(&a.seq));
+    let chain = best_chain(&found);
+    drop((index, found));
     let covered: usize = chain.iter().map(|s| s.len).sum();
     let shorter = m.min(n);
     // u64: usize is 32 bits on wasm32.
     if (covered as u64) * 100 < (MIN_CHAIN_COVERAGE_PCT as u64) * (shorter as u64) {
-        return Ok(Anchored::Fallback { covered, shorter });
+        return Ok(Anchored::Fallback {
+            covered,
+            shorter,
+            seed_warning,
+        });
     }
 
     let id = run_id(opts.mode, a, b);
@@ -585,7 +653,8 @@ pub(crate) fn try_anchored(
     let windows = cx.windows;
     let (aligned_a, aligned_b) = path.aligned(&a.seq, &b.seq);
     let stats = AlignStats::compute(&path, full);
-    let warnings = vec![Warning {
+    let mut warnings: Vec<Warning> = seed_warning.into_iter().collect();
+    warnings.push(Warning {
         code: "anchored_alignment",
         message: format!(
             "anchored alignment: DP ran only around {} exact {k}-mer anchors covering {:.1}% \
@@ -594,7 +663,7 @@ pub(crate) fn try_anchored(
             chain.len(),
             pct(covered, shorter)
         ),
-    }];
+    });
     Ok(Anchored::Done(Box::new(PairwiseResult {
         mode: opts.mode,
         score: from_units(score as i64),

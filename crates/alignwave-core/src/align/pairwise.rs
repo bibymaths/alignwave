@@ -92,7 +92,10 @@ pub struct PairwiseResult {
     /// The resolved kernel that ran (never `Auto`).
     pub kernel: KernelKind,
     /// Notes about how the result was obtained: `"anchored_alignment"`,
-    /// `"anchoring_fallback"` or `"anchoring_unsupported_mode"`.
+    /// `"anchoring_fallback"`, `"anchoring_unsupported_mode"`, and
+    /// `"seed_kmers_filtered"` whenever an anchoring attempt's seed filter
+    /// dropped k-mers (repeats or ambiguous residues; see
+    /// [`super::seeds_with_stats`]), on the anchored and the fallback path.
     pub warnings: Vec<Warning>,
     /// The tiled window DPs of an anchored alignment, in path order (empty
     /// for a full DP). See [`super::anchored_align`].
@@ -183,6 +186,9 @@ pub(crate) fn prepare(a: &SeqRecord, b: &SeqRecord, opts: &PairwiseOptions) -> R
 /// - When anchoring applies, `local_hits > 1` is [`AwError::InvalidInput`].
 /// - When the anchor chain is too sparse the full DP runs, with warning
 ///   `"anchoring_fallback"` (also under `Force`).
+/// - Whenever an anchoring attempt's seed filter dropped k-mers, the result
+///   carries warning `"seed_kmers_filtered"` with the number of
+///   repeat-masked and ambiguous k-mers, anchored or not.
 ///
 /// Stores: `store_for(id)` supplies the [`CheckpointStore`] of one tiled DP
 /// run (a [`crate::MemStore`] or a [`crate::DirStore`] under
@@ -226,7 +232,12 @@ pub fn align(
         check_anchorable(opts)?;
         match try_anchored(a, b, opts, &prep, store_for, progress)? {
             Anchored::Done(r) => return Ok(*r),
-            Anchored::Fallback { covered, shorter } => {
+            Anchored::Fallback {
+                covered,
+                shorter,
+                seed_warning,
+            } => {
+                warnings.extend(seed_warning);
                 warnings.push(Anchored::fallback_warning(covered, shorter))
             }
         }
