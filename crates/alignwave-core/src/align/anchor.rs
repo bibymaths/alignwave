@@ -34,7 +34,8 @@ use crate::dp::{
 };
 use crate::progress::ProgressSink;
 use crate::{
-    detect_alphabet, from_units, AwError, GapModel, Result, SeqRecord, SubstMatrix, Warning,
+    detect_alphabet, from_units, Alphabet, AwError, GapModel, Result, SeqRecord, SubstMatrix,
+    Warning,
 };
 
 /// An exact match: `a[qpos..qpos + len] == b[tpos..tpos + len]`.
@@ -63,8 +64,10 @@ pub struct WindowRun {
     pub kernel: KernelKind,
 }
 
-/// At most this many hits are kept per query k-mer (the smallest target
-/// positions), so low-complexity k-mers cannot explode the seed set.
+/// Repeat mask: a query k-mer that occurs more than this many times in the
+/// target is skipped entirely by [`seeds`] (checked with
+/// [`SeedIndex::count`], before any position is located), so repeats and
+/// low-complexity runs cost neither seeds nor locate work.
 pub const MAX_HITS_PER_KMER: usize = 64;
 
 /// [`crate::AnchorPolicy::Auto`] anchors when `m * n` exceeds this.
@@ -86,28 +89,38 @@ pub fn default_kmer(mode: Mode, m: usize, n: usize) -> usize {
     k.min(m / d).min(n / d).max(1)
 }
 
-/// Seeds of `query` against the indexed text: the k-mers of `query` starting
-/// at `0, s, 2s, ...` with step `s = max(1, k / 2)` (so consecutive k-mers
-/// overlap by about half), each with every text position from
-/// [`SeedIndex::locate`], capped at [`MAX_HITS_PER_KMER`] per k-mer (the
-/// smallest positions). Sorted by `(qpos, tpos)`. Empty when `k == 0` or
-/// `k > query.len()`.
+/// Seeds of `query` against the indexed text.
+///
+/// - The k-mers of `query` start at `0, s, 2s, ...` with step
+///   `s = max(1, k / 2)`, so consecutive k-mers overlap by about half.
+/// - Skipped: k-mers containing `*` or the ambiguity code of the query's
+///   alphabet ([`detect_alphabet`]: `N` for DNA/RNA, `X` for protein), and
+///   repeats, i.e. k-mers with more than [`MAX_HITS_PER_KMER`] occurrences
+///   ([`SeedIndex::count`]; such a k-mer is dropped entirely, never
+///   truncated, so no part of the target is favoured).
+/// - Every other k-mer contributes one seed per [`SeedIndex::locate`] hit.
+///
+/// Sorted by `(qpos, tpos)`. Empty when `k == 0` or `k > query.len()`.
 pub fn seeds(index: &dyn SeedIndex, query: &[u8], k: usize) -> Vec<Seed> {
     let mut out = Vec::new();
     if k == 0 || k > query.len() {
         return out;
     }
+    let amb = match detect_alphabet(query) {
+        Alphabet::Dna | Alphabet::Rna => b'N',
+        Alphabet::Protein => b'X',
+    };
     let step = (k / 2).max(1);
     let mut q = 0;
     while q + k <= query.len() {
-        let mut hits = index.locate(&query[q..q + k]);
-        hits.sort_unstable();
-        hits.truncate(MAX_HITS_PER_KMER);
-        out.extend(hits.into_iter().map(|t| Seed {
-            qpos: q,
-            tpos: t,
-            len: k,
-        }));
+        let kmer = &query[q..q + k];
+        if !kmer.iter().any(|&c| c == amb || c == b'*') && index.count(kmer) <= MAX_HITS_PER_KMER {
+            out.extend(index.locate(kmer).into_iter().map(|t| Seed {
+                qpos: q,
+                tpos: t,
+                len: k,
+            }));
+        }
         q += step;
     }
     out
@@ -454,7 +467,8 @@ pub(crate) fn try_anchored(
     drop(index);
     let covered: usize = chain.iter().map(|s| s.len).sum();
     let shorter = m.min(n);
-    if covered * 100 < MIN_CHAIN_COVERAGE_PCT * shorter {
+    // u64: usize is 32 bits on wasm32.
+    if (covered as u64) * 100 < (MIN_CHAIN_COVERAGE_PCT as u64) * (shorter as u64) {
         return Ok(Anchored::Fallback { covered, shorter });
     }
 

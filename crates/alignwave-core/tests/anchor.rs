@@ -206,15 +206,18 @@ fn locate_matches_naive<I: SeedIndex>(alphabets: &[(&[u8], Alphabet)], seed: u64
                 } else {
                     g.seq(alpha, plen)
                 };
+                let want = naive(&text, &p);
                 assert_eq!(
                     idx.locate(&p),
-                    naive(&text, &p),
+                    want,
                     "{} len {len} pattern {}",
                     String::from_utf8_lossy(alpha),
                     String::from_utf8_lossy(&p)
                 );
+                assert_eq!(idx.count(&p), want.len(), "count");
             }
             assert!(idx.locate(b"").is_empty());
+            assert_eq!(idx.count(b""), 0);
         }
     }
 }
@@ -258,6 +261,10 @@ fn awry_locate_matches_naive() {
     let text = b"ACGTNNACGTXACGT";
     let idx = AwrySeed::build(text, Alphabet::Dna).unwrap();
     assert_eq!(idx.locate(b"ACGT"), vec![0, 6, 11]);
+    assert_eq!(idx.count(b"ACGT"), 3);
+    let long: Vec<u8> = b"ACGT".iter().cycle().take(400).copied().collect();
+    let idx = AwrySeed::build(&long, Alphabet::Dna).unwrap();
+    assert_eq!(idx.count(b"ACGTA"), naive(&long, b"ACGTA").len());
     assert!(idx.locate(b"TN").is_empty());
 }
 
@@ -276,12 +283,79 @@ fn seeds_step_half_k_and_cap() {
     assert_eq!(seeds(&idx, b"GG", 1).len(), 4);
     assert!(seeds(&idx, b"ACG", 4).is_empty());
     assert!(seeds(&idx, b"ACG", 0).is_empty());
-    // A k-mer with many hits is capped at the smallest positions.
+    // Repeat masking: a k-mer with more than MAX_HITS_PER_KMER
+    // occurrences is skipped entirely; one with exactly that many is kept.
     let poly = vec![b'A'; 500];
     let idx = FmIndexSeed::build(&poly, Alphabet::Dna).unwrap();
-    let s = seeds(&idx, b"AAAA", 4);
-    assert_eq!(s.len(), MAX_HITS_PER_KMER);
-    assert_eq!(s.last().unwrap().tpos, MAX_HITS_PER_KMER - 1);
+    assert_eq!(idx.count(b"AAAA"), 497);
+    assert!(seeds(&idx, b"AAAA", 4).is_empty());
+    let poly = vec![b'A'; MAX_HITS_PER_KMER + 3];
+    let idx = FmIndexSeed::build(&poly, Alphabet::Dna).unwrap();
+    assert_eq!(seeds(&idx, b"AAAA", 4).len(), MAX_HITS_PER_KMER);
+    // k-mers with the ambiguity code (N for DNA, X for protein) or `*` are
+    // skipped, even when they occur in the text.
+    let idx = FmIndexSeed::build(b"ACGTNACGT*", Alphabet::Dna).unwrap();
+    let q: Vec<usize> = seeds(&idx, b"ACGTNACGT*", 2)
+        .iter()
+        .map(|x| x.qpos)
+        .collect();
+    assert_eq!(q, vec![0, 0, 1, 1, 2, 2, 5, 5, 6, 6, 7, 7]);
+    let idx = FmIndexSeed::build(b"MKXNNW", Alphabet::Protein).unwrap();
+    let q: Vec<usize> = seeds(&idx, b"MKXNNW", 2).iter().map(|x| x.qpos).collect();
+    assert_eq!(q, vec![0, 3, 4], "N is asparagine in a protein");
+}
+
+/// Two ~200 kb DNA sequences sharing a 120 kb core (two co-linear halves),
+/// each with a 50 kb N run and a 20 kb poly-A run in different places.
+/// Seeding must not pay for the repeats, and the chain must still anchor
+/// the core.
+#[test]
+fn repeats_and_n_runs_are_masked_quickly() {
+    let mut g = Lcg(31);
+    let (c1, c2) = (g.seq(DNA, 60_000), g.seq(DNA, 60_000));
+    let (ns, pa) = (vec![b'N'; 50_000], vec![b'A'; 20_000]);
+    let mut a = c1.clone();
+    a.extend_from_slice(&ns);
+    a.extend_from_slice(&pa);
+    a.extend_from_slice(&c2);
+    a.extend(g.seq(DNA, 10_000));
+    let mut b = g.seq(DNA, 10_000);
+    b.extend_from_slice(&c1);
+    b.extend_from_slice(&pa);
+    b.extend_from_slice(&ns);
+    b.extend_from_slice(&c2);
+    assert_eq!((a.len(), b.len()), (200_000, 200_000));
+
+    let t = std::time::Instant::now();
+    let idx = FmIndexSeed::build(&b, Alphabet::Dna).unwrap();
+    let k = default_kmer(Mode::Global, a.len(), b.len());
+    let s = seeds(&idx, &a, k);
+    let chain = best_chain(&s);
+    let took = t.elapsed();
+    assert!(took.as_secs_f64() < 5.0, "seeding + chaining took {took:?}");
+
+    for x in &s {
+        let ka = &a[x.qpos..x.qpos + x.len];
+        assert!(!ka.contains(&b'N'), "N k-mer seeded");
+        assert_ne!(ka, &vec![b'A'; x.len][..], "poly-A k-mer seeded");
+    }
+    let covered: usize = chain.iter().map(|x| x.len).sum();
+    assert!(
+        covered >= 110_000,
+        "chain covers {covered} of the 120 kb core"
+    );
+    // Core 1 is at a 0.., b 10_000..; core 2 at a 130_000.., b 140_000..:
+    // both on diagonal tpos - qpos = 10_000. A few chance 8-mer hits in the
+    // random flanks may join the ends of the chain.
+    let on_core: usize = chain
+        .iter()
+        .filter(|x| x.tpos == x.qpos + 10_000)
+        .map(|x| x.len)
+        .sum();
+    assert!(
+        on_core * 100 >= covered * 99,
+        "{on_core} of {covered} on the core"
+    );
 }
 
 fn sd(qpos: usize, tpos: usize, len: usize) -> Seed {

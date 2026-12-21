@@ -20,6 +20,10 @@ pub trait SeedIndex: Send + Sync {
     /// Every start position of `pattern` in the text, ascending (overlapping
     /// occurrences included). An empty pattern has no occurrences.
     fn locate(&self, pattern: &[u8]) -> Vec<usize>;
+
+    /// Number of occurrences of `pattern`, `== locate(pattern).len()`, but
+    /// without locating them (cheap even for very repetitive patterns).
+    fn count(&self, pattern: &[u8]) -> usize;
 }
 
 /// FM-index from the `fm-index` crate (SA-IS construction, wavelet matrix
@@ -78,11 +82,27 @@ impl SeedIndex for FmIndexSeed {
         if pattern.is_empty() || pattern.iter().any(|&c| self.code[c as usize] == 0) {
             return Vec::new();
         }
-        let p: Vec<u8> = pattern.iter().map(|&c| self.code[c as usize]).collect();
-        let search = index.search(&p);
+        let search = index.search(self.encode(pattern));
         let mut hits: Vec<usize> = search.iter_matches().map(|m| m.locate()).collect();
         hits.sort_unstable();
         hits
+    }
+
+    fn count(&self, pattern: &[u8]) -> usize {
+        let Some(index) = &self.index else {
+            return 0;
+        };
+        if pattern.is_empty() || pattern.iter().any(|&c| self.code[c as usize] == 0) {
+            return 0;
+        }
+        index.search(self.encode(pattern)).count()
+    }
+}
+
+impl FmIndexSeed {
+    /// `pattern` in dense codes; every byte must occur in the text.
+    fn encode(&self, pattern: &[u8]) -> Vec<u8> {
+        pattern.iter().map(|&c| self.code[c as usize]).collect()
     }
 }
 
@@ -91,8 +111,6 @@ pub use awry_seed::AwrySeed;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "awry"))]
 mod awry_seed {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use awry::alphabet::SymbolAlphabet;
     use awry::fm_index::{FmBuildArgs, FmIndex};
 
@@ -107,7 +125,8 @@ mod awry_seed {
     ///
     /// awry builds from a FASTA file and knows only `ACGT` (+ `N`) or the 20
     /// amino acids (+ `X`), so:
-    /// - the text is written to a private temporary directory (removed
+    /// - the text is written to a private temporary directory
+    ///   (`tempfile::tempdir`, unpredictable name; removed
     ///   again before `build` returns), with every byte outside the core
     ///   alphabet replaced by the ambiguity code (`U` counts as `T` for
     ///   DNA/RNA), and padded with core symbols to at least 64 bytes
@@ -128,8 +147,6 @@ mod awry_seed {
         core: &'static [u8],
         rna_to_dna: bool,
     }
-
-    static BUILD_ID: AtomicU64 = AtomicU64::new(0);
 
     /// Texts are padded to at least this length for awry.
     const AWRY_MIN_TEXT: usize = 64;
@@ -156,13 +173,10 @@ mod awry_seed {
                     rna_to_dna,
                 });
             }
-            let dir = std::env::temp_dir().join(format!(
-                "alignwave-awry-{}-{}",
-                std::process::id(),
-                BUILD_ID.fetch_add(1, Ordering::Relaxed)
-            ));
             let err = |e: &dyn std::fmt::Display| AwError::Store(format!("awry seed index: {e}"));
-            std::fs::create_dir_all(&dir).map_err(|e| err(&e))?;
+            // An unpredictable, freshly created private directory.
+            let tmp = tempfile::tempdir().map_err(|e| err(&e))?;
+            let dir = tmp.path();
             let built = (|| {
                 let fa = dir.join("text.fa");
                 let mut s = b">t\n".to_vec();
@@ -188,7 +202,7 @@ mod awry_seed {
                 };
                 FmIndex::new(&args).map_err(|e| err(&e))
             })();
-            let _ = std::fs::remove_dir_all(&dir);
+            let _ = tmp.close();
             Ok(AwrySeed {
                 index: Some(built?),
                 text: text.to_vec(),
@@ -198,9 +212,39 @@ mod awry_seed {
         }
 
         fn locate(&self, pattern: &[u8]) -> Vec<usize> {
-            let Some(index) = &self.index else {
+            let (Some(index), Some(q)) = (&self.index, self.query(pattern)) else {
                 return Vec::new();
             };
+            let mut hits: Vec<usize> = index
+                .locate_string(&q)
+                .into_iter()
+                .map(|l| l.local_position())
+                .filter(|&p| self.text.get(p..p + pattern.len()) == Some(pattern))
+                .collect();
+            hits.sort_unstable();
+            hits.dedup();
+            hits
+        }
+
+        /// awry's `count_string`. A core-only pattern cannot match an
+        /// ambiguity code, so the normalised text has exactly the original
+        /// occurrences, except in the padding of a short text: there (text
+        /// shorter than 64) the count comes from [`SeedIndex::locate`].
+        fn count(&self, pattern: &[u8]) -> usize {
+            let (Some(index), Some(q)) = (&self.index, self.query(pattern)) else {
+                return 0;
+            };
+            if self.text.len() < AWRY_MIN_TEXT {
+                return self.locate(pattern).len();
+            }
+            index.count_string(&q) as usize
+        }
+    }
+
+    impl AwrySeed {
+        /// The pattern as awry sees it (`U` -> `T` for DNA/RNA), or `None`
+        /// when it is empty or has a byte outside the core alphabet.
+        fn query(&self, pattern: &[u8]) -> Option<String> {
             let q: Vec<u8> = pattern
                 .iter()
                 .map(|&c| {
@@ -212,18 +256,9 @@ mod awry_seed {
                 })
                 .collect();
             if q.is_empty() || q.iter().any(|c| !self.core.contains(c)) {
-                return Vec::new();
+                return None;
             }
-            let q = std::str::from_utf8(&q).expect("core alphabet is ASCII");
-            let mut hits: Vec<usize> = index
-                .locate_string(q)
-                .into_iter()
-                .map(|l| l.local_position())
-                .filter(|&p| self.text.get(p..p + pattern.len()) == Some(pattern))
-                .collect();
-            hits.sort_unstable();
-            hits.dedup();
-            hits
+            Some(String::from_utf8(q).expect("core alphabet is ASCII"))
         }
     }
 }

@@ -79,13 +79,16 @@ Memory use was not measured.
 ## Conclusion
 
 - `sview-fmindex` locates fastest here, but `fm-index` also builds for wasm32. The brief keeps
-  `fm-index` as the default unless it fails on wasm, and it does not. At these sizes the seed lookup
-  is not the bottleneck (the window DPs are), so the difference does not matter in practice.
+  `fm-index` as the default unless it fails on wasm, and it does not. How much the locate speed
+  matters for whole anchored runs was not measured.
 - `awry` cannot be the default because it does not build for wasm32. Its fixed per-build cost (file
   I/O and the suffix array partitions) dominates on protein-sized texts. It also has these limits:
   - It knows only `ACGT`/`N` and the 20 amino acids/`X`.
   - Its suffix array builder panicked on texts of 1–2 bases.
-  - It hung for more than 30 s building a 64-byte text made of 1 base and 63 `N`.
+  - It hung building a 64-byte text made of 1 base and 63 `N`. In release builds it was still
+    running when killed by 30 s and 60 s timeouts. In a debug test build (texts of 1–7 bases padded
+    with `N` to 64 bytes) it was still running after
+    4 minutes of CPU time, when I killed it.
 
   `AwrySeed` works around these limits:
   - It remaps bytes outside the core alphabet to the ambiguity code.
