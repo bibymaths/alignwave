@@ -293,7 +293,8 @@ Note: the Wikipedia NW case gives 0 in units, and the scale doesn't change 0. `L
 - Produces:
   - `pub trait SeedIndex: Send + Sync { fn build(text: &[u8], alpha: Alphabet) -> Result<Self> where Self: Sized; fn locate(&self, pattern: &[u8]) -> Vec<usize>; }`
   - `pub struct FmIndexSeed` (crate `fm-index`, available on all targets) and, under `cfg(not(target_arch = "wasm32"))` and feature `awry`, `pub struct AwrySeed`.
-  - `pub enum AnchorPolicy { Auto, Off, Force }`. Auto anchors when `m * n > 25_000_000`.
+  - `pub enum AnchorPolicy { Auto, Off, Force }`. Auto anchors only when `m * n > 50_000_000_000` (5e10 cells) and never in Local mode (or SemiGlobal, which has no anchored path); Local is anchored only with `Force`, because anchored Local is a heuristic that can miss the optimal local hit.
+  - Whenever seeding drops k-mers (repeat mask: more than 64 occurrences; ambiguous: contains the alphabet's ambiguity code or `*`), the result carries a `Warning` with code `"seed_kmers_filtered"` giving both counts.
   - `pub struct Seed { pub qpos: usize, pub tpos: usize, pub len: usize }` and `pub fn seeds(index: &dyn SeedIndex, query: &[u8], k: usize) -> Vec<Seed>`. Use non-overlapping k-mers of the query with step k/2.
   - `pub fn best_chain(seeds: &[Seed]) -> Vec<Seed>`, the highest total length co-linear chain (O(s log s)).
   - `pub fn anchored_align(a, b, opts, store, progress) -> Result<Option<PairwiseResult>>`. This runs DP in the windows between chained anchors (each window a separate tiled run, `run_id` suffix `w<k>`) and joins the paths. It returns `None` when the chain covers < 10 % of the shorter sequence, which triggers the full-DP fallback with warning `"anchoring_fallback"`.
@@ -315,7 +316,7 @@ Note: the Wikipedia NW case gives 0 in units, and the scale doesn't change 0. `L
 - Produces:
   - `pub struct Block { pub a_start: usize, pub b_start: usize, pub len: usize, pub identity: f64 }` and `pub fn conserved_blocks(r: &PairwiseResult, min_len: usize /*default 5*/, min_identity: f64 /*0.8*/) -> Vec<Block>`
   - `pub fn substitution_counts(r: &PairwiseResult) -> Vec<(u8, u8, usize)>`, counting aligned residue pairs, Diag only.
-  - `pub struct SupportRow { pub a_pos: usize, pub dp_score: f64, pub local_support: f64, pub in_strong_block: bool, pub gap_distance: usize }` and `pub fn residue_support(r: &PairwiseResult, window: usize /*default 5*/) -> Vec<SupportRow>`, mirroring the four panels in `SequenceAligner/alignment_tool/residue_profiles.py`. Read that file and keep its definitions.
+  - `pub struct SupportRow { pub a_pos: usize, pub dp_score: f64, pub local_support: f64, pub in_strong_block: bool, pub gap_distance: usize }` and `pub fn residue_support(r: &PairwiseResult, window: usize /*default 5*/) -> Vec<SupportRow>`, mirroring the four panels in `SequenceAligner/alignment_tool/residue_profiles.py`. Read that file and keep its definitions. `local_support` is exact: the H values in each residue's window are recomputed from the run's tiles along the path (re-running the forward pass into a memory store when the run kept no checkpoints). If the run exceeds 1e9 cells it falls back to the maximum over path cells in the window (a lower bound), and the result carries a `"local_support_approx"` warning; the field docs say so.
   - `pub fn compare_methods(results: &[PairwiseResult]) -> Vec<(String /*mode*/, AlignStats, f64 /*score*/)>`
 
 - [ ] **Step 1: Write failing tests:** with hand-built alignments, check block detection boundaries, substitution counts, and that gap_distance is 0 at a gap-adjacent residue.
