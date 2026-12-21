@@ -23,9 +23,10 @@ pub struct SupportRow {
     pub local_support: f64,
     /// Inside a `high_identity` or `conservative` gap-free block.
     pub in_strong_block: bool,
-    /// Distance in alignment columns from the residue's column to the nearest
-    /// gap column (a column with a gap in either row): 0 when the residue is
-    /// itself aligned to a gap, 1 for the residue next to a gap column. `usize::MAX` when the aligned region has no
+    /// Number of Diag columns strictly between the residue's column and the
+    /// nearest gap column (a column with a gap in either row): 0 when the
+    /// residue is itself aligned to a gap or sits directly next to a gap
+    /// column, 1 with one Diag column in between, and so on. `usize::MAX` when the aligned region has no
     /// gap column or the residue is outside it.
     pub gap_distance: usize,
     /// Python's `gap_proximity`: the number of gap columns within `window`
@@ -51,12 +52,17 @@ pub struct SupportRow {
 ///   that cell in every mode (Local starts at 0 at the path start,
 ///   SemiGlobal's free end gaps are not in the path).
 /// - `local_support` (lines 128-146): Python takes the max over the
-///   `(2w+1)^2` window of the matrix. Without the matrix the max is taken
-///   over the cells of the path in that window, so it is a lower bound of
-///   Python's value and at least `dp_score`. A residue in a gap column uses
+///   `(2w+1)^2` window of the stored DP matrix. The matrix is not kept here
+///   (the tiled engine only checkpoints tile borders), so the max is taken
+///   over the cells of the path in that window. This is a lower bound of
+///   Python's DP-matrix value, because off-path cells in the window can score
+///   higher, and it is at least `dp_score`. A residue in a gap column uses
 ///   the row window only, as Python does for a residue without a partner.
-/// - `in_strong_block` (lines 147-159): see [`super::conserved_blocks`]; runs
-///   of at least 5 columns with identity or similarity fraction `>= 0.8`.
+/// - `in_strong_block` (lines 147-159): Python's `high_identity` or
+///   `conservative` blocks with Python's own defaults (`fasta_utils.py:
+///   229-231`): runs of at least 5 columns with identity `>= 0.7` or
+///   similarity `>= 0.8`. [`super::conserved_blocks`] uses the plan's
+///   identity 0.8, so the two can differ.
 /// - `gap_proximity` (lines 160-170) is Python's count; `gap_distance` is the
 ///   distance to the nearest gap column.
 pub fn residue_support(
@@ -151,8 +157,8 @@ pub fn residue_support(
                 let before = p.checked_sub(1).map(|q| k - gap_cols[q]);
                 let after = gap_cols.get(p).map(|&g| g - k);
                 match (before, after) {
-                    (Some(x), Some(y)) => x.min(y),
-                    (Some(x), None) | (None, Some(x)) => x,
+                    (Some(x), Some(y)) => x.min(y) - 1,
+                    (Some(x), None) | (None, Some(x)) => x - 1,
                     (None, None) => usize::MAX,
                 }
             }

@@ -7,9 +7,11 @@ use crate::scoring::SubstMatrix;
 
 /// Minimum length of a strong block in [`super::residue_support`].
 pub(crate) const STRONG_MIN_LEN: usize = 5;
-/// Identity fraction of a `high_identity` strong block.
-pub(crate) const STRONG_IDENTITY: f64 = 0.8;
-/// Similarity fraction of a `conservative` strong block.
+/// Identity fraction of a `high_identity` strong block: the default of
+/// `identity_threshold` in `fasta_utils.py:230` (`contiguous_blocks`).
+pub(crate) const STRONG_IDENTITY: f64 = 0.7;
+/// Similarity fraction of a `conservative` strong block: the default of
+/// `similarity_threshold`, `fasta_utils.py:231`.
 pub(crate) const STRONG_SIMILARITY: f64 = 0.8;
 
 /// A conserved block: a gap-free run of alignment columns.
@@ -82,7 +84,7 @@ pub(crate) fn runs(cols: &[Column], m: Option<&SubstMatrix>) -> Vec<Run> {
 /// length`, `high_identity` when `frac_identity >= identity_threshold`). Only
 /// the `high_identity` class is returned here; the `conservative` class needs
 /// a matrix and is used by [`super::residue_support`] for its strong-block
-/// flag. Python's default identity threshold is 0.7; the plan's 0.8 is used.
+/// flag. The plan's 0.8 is used instead of Python's 0.7.
 pub fn conserved_blocks(r: &PairwiseResult, min_len: usize, min_identity: f64) -> Vec<Block> {
     runs(&columns(r), None)
         .into_iter()
@@ -98,9 +100,13 @@ pub fn conserved_blocks(r: &PairwiseResult, min_len: usize, min_identity: f64) -
 }
 
 /// `(a_start, len)` of every strong block: a run of at least
-/// [`STRONG_MIN_LEN`] columns that is `high_identity` (identity fraction
-/// `>= 0.8`) or `conservative` (similarity fraction `>= 0.8`), as in
-/// `residue_profiles.py:154-157`.
+/// [`STRONG_MIN_LEN`] columns (`min_block_length=5`, `fasta_utils.py:229`)
+/// that is `high_identity` (identity fraction `>= 0.7`) or `conservative`
+/// (similarity fraction `>= 0.8`), the classes `residue_profiles.py:154-157`
+/// accepts, classified as in `fasta_utils.py:_summarize_block` (lines
+/// 308-380) with Python's default thresholds. These differ from the
+/// [`conserved_blocks`] defaults (identity 0.8), so a residue can be in a
+/// strong block without being in a conserved block.
 pub(crate) fn strong_blocks(cols: &[Column], m: &SubstMatrix) -> Vec<(usize, usize)> {
     runs(cols, Some(m))
         .into_iter()

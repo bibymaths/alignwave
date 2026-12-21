@@ -181,9 +181,9 @@ fn gap_distance_zero_at_gap_adjacent_residue() {
     assert_eq!(rows.len(), 9);
     assert_eq!(rows[3].gap_distance, 0);
     assert_eq!(rows[4].gap_distance, 0);
-    assert_eq!(rows[2].gap_distance, 1);
-    assert_eq!(rows[5].gap_distance, 1);
-    assert_eq!(rows[0].gap_distance, 3);
+    assert_eq!(rows[2].gap_distance, 0);
+    assert_eq!(rows[5].gap_distance, 0);
+    assert_eq!(rows[0].gap_distance, 2);
     // Python's count of gap columns within +-5 columns
     assert_eq!(rows[0].gap_proximity, 2);
     assert!(rows[3].dp_score.is_nan());
@@ -347,4 +347,34 @@ fn compare_methods_all_modes_on_fixtures() {
         let _ = substitution_counts(r);
         let _ = residue_support(r, &blosum(), a.seq.len(), 5);
     }
+}
+
+/// R28: Diag columns strictly between the residue and the nearest gap column.
+#[test]
+fn gap_distance_counts_diag_columns_between() {
+    let r = hand(Mode::Global, "ACDEFGHIK", "ACD--GHIK", (0, 0));
+    let d: Vec<usize> = residue_support(&r, &blosum(), 9, 5)
+        .iter()
+        .map(|x| x.gap_distance)
+        .collect();
+    // in a gap, adjacent, one column between, two columns between
+    assert_eq!((d[3], d[2], d[1], d[0]), (0, 0, 1, 2));
+    assert_eq!(d[5..], [0, 1, 2, 3]);
+}
+
+/// R29: strong blocks use Python's thresholds (identity 0.7), conserved
+/// blocks the plan's 0.8.
+#[test]
+fn strong_block_uses_python_thresholds() {
+    // 10 columns, 7 identical (0.7), 3 A/W mismatches (BLOSUM62 -3).
+    let r = hand(Mode::Global, "AAAAAAAAAA", "AAAAAAAWWW", (0, 0));
+    assert!(conserved_blocks(&r, 5, 0.8).is_empty());
+    assert_eq!(conserved_blocks(&r, 5, 0.7).len(), 1);
+    let rows = residue_support(&r, &blosum(), 10, 5);
+    assert!(rows.iter().all(|x| x.in_strong_block));
+    // 6/10 identity and 6/10 similarity: neither class
+    let r = hand(Mode::Global, "AAAAAAAAAA", "AAAAAAWWWW", (0, 0));
+    assert!(residue_support(&r, &blosum(), 10, 5)
+        .iter()
+        .all(|x| !x.in_strong_block));
 }
