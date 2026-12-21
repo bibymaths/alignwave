@@ -1,5 +1,6 @@
 //! Core library for alignwave.
 
+pub mod align;
 pub mod alphabet;
 pub mod dp;
 pub mod error;
@@ -7,6 +8,7 @@ pub mod io;
 pub mod progress;
 pub mod scoring;
 
+pub use align::{align, hirschberg, AlignStats, AnchorPolicy, PairwiseOptions, PairwiseResult};
 pub use alphabet::{detect_alphabet, Alphabet};
 pub use dp::{
     fill_tile, fill_tile_scalar, initial_left, initial_top, left_for, recompute_tile, run_forward,
