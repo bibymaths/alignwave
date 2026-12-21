@@ -27,7 +27,7 @@ impl GapModel {
         }
         if o > e {
             return Err(AwError::InvalidInput(format!(
-                "gap open must be <= gap extend (open {open}, extend {extend})"
+                "gap open ({open}) must be at least as negative as gap extend ({extend})"
             )));
         }
         Ok(GapModel { open: o, extend: e })

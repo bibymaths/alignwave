@@ -138,7 +138,19 @@ fn gap_open_must_not_exceed_extend() {
     // open -1 (-4 units) > extend -4 (-16 units): rejected.
     match GapModel::new(-1.0, -4.0) {
         Err(AwError::InvalidInput(m)) => {
-            assert!(m.contains("gap open must be <= gap extend"), "{m}")
+            assert_eq!(
+                m,
+                "gap open (-1) must be at least as negative as gap extend (-4)"
+            )
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    match GapModel::new(-1.0, -2.0) {
+        Err(AwError::InvalidInput(m)) => {
+            assert_eq!(
+                m,
+                "gap open (-1) must be at least as negative as gap extend (-2)"
+            )
         }
         other => panic!("expected InvalidInput, got {other:?}"),
     }
