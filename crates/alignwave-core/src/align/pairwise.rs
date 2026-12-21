@@ -1,5 +1,6 @@
 //! [`align`]: one pair, any mode.
 
+use super::anchor::{check_anchorable, try_anchored, Anchored, WindowRun, AUTO_ANCHOR_CELLS};
 use super::hirschberg::{linear_global, LEAF_CELLS};
 use super::multi_local::{extra_hits, MAX_MULTI_HIT_CELLS};
 use super::stats::AlignStats;
@@ -11,6 +12,7 @@ use crate::dp::{
 use crate::progress::ProgressSink;
 use crate::{
     default_matrix, from_units, Alphabet, AwError, GapModel, Result, SeqRecord, SubstMatrix,
+    Warning,
 };
 
 /// Options for [`align`].
@@ -87,31 +89,22 @@ pub struct PairwiseResult {
     pub gaps: GapModel,
     /// The resolved kernel that ran (never `Auto`).
     pub kernel: KernelKind,
+    /// Notes about how the result was obtained: `"anchored_alignment"`,
+    /// `"anchoring_fallback"` or `"anchoring_unsupported_mode"`.
+    pub warnings: Vec<Warning>,
+    /// The tiled window DPs of an anchored alignment, in path order (empty
+    /// for a full DP). See [`super::anchored_align`].
+    pub windows: Vec<WindowRun>,
 }
 
-/// Align `a` with `b`.
-///
-/// - Empty sequences, bad gaps (`open <= extend <= 0` is required), a zero
-///   tile, `local_hits == 0`, `local_hits > 1` outside Local mode, or
-///   `local_hits > 1` with `m * n > MAX_MULTI_HIT_CELLS` are
-///   [`AwError::InvalidInput`]. [`AnchorPolicy::Force`] is
-///   [`AwError::Unsupported`]; `Auto` runs as `Off`.
-/// - The kernel is resolved once ([`KernelKind::resolve`]).
-/// - Mode::Lcs uses [`LcsScorer`] and gaps `{0, 0}` (`opts.gaps` is
-///   ignored; [`PairwiseResult::gaps`] records what ran). Other modes use
-///   [`ResidueScorer`] over `opts.matrix`.
-/// - Mode::Global with `playback == false` runs [`super::hirschberg`] in
-///   linear space (`store` is not touched, progress stage
-///   [`super::STAGE_HIRSCHBERG`]). Otherwise the tiled engine fills `store`
-///   (a [`crate::MemStore`] or [`crate::DirStore`], the caller's choice)
-///   with `opts.tile` and the traceback reads it back.
-pub fn align(
-    a: &SeqRecord,
-    b: &SeqRecord,
-    opts: &PairwiseOptions,
-    store: &dyn CheckpointStore,
-    progress: &dyn ProgressSink,
-) -> Result<PairwiseResult> {
+/// Options after validation: the gaps that will run and the resolved kernel.
+pub(crate) struct Prepared {
+    pub gaps: GapModel,
+    pub kernel: KernelKind,
+}
+
+/// Validate `a`, `b` and `opts` (see [`align`]) and resolve the kernel.
+pub(crate) fn prepare(a: &SeqRecord, b: &SeqRecord, opts: &PairwiseOptions) -> Result<Prepared> {
     for r in [a, b] {
         if r.seq.is_empty() {
             return Err(AwError::InvalidInput(format!(
@@ -119,9 +112,6 @@ pub fn align(
                 r.id
             )));
         }
-    }
-    if opts.anchoring == AnchorPolicy::Force {
-        return Err(AwError::Unsupported("anchoring not available yet".into()));
     }
     if opts.tile == 0 {
         return Err(AwError::InvalidInput("tile size must be >= 1".into()));
@@ -165,6 +155,79 @@ pub fn align(
         g
     };
     let kernel = opts.kernel.resolve()?;
+    Ok(Prepared { gaps, kernel })
+}
+
+/// Align `a` with `b`.
+///
+/// - Empty sequences, bad gaps (`open <= extend <= 0` is required), a zero
+///   tile, `local_hits == 0`, `local_hits > 1` outside Local mode, or
+///   `local_hits > 1` with `m * n > MAX_MULTI_HIT_CELLS` are
+///   [`AwError::InvalidInput`].
+/// - The kernel is resolved once ([`KernelKind::resolve`]).
+/// - Mode::Lcs uses [`LcsScorer`] and gaps `{0, 0}` (`opts.gaps` is
+///   ignored; [`PairwiseResult::gaps`] records what ran). Other modes use
+///   [`ResidueScorer`] over `opts.matrix`.
+///
+/// Anchoring ([`PairwiseOptions::anchoring`], see [`super::anchored_align`]):
+/// - `Off` never anchors.
+/// - `Auto` anchors when `m * n > 25_000_000`
+///   ([`super::AUTO_ANCHOR_CELLS`]). In SemiGlobal mode it runs the full DP
+///   instead, with warning `"anchoring_unsupported_mode"`.
+/// - `Force` always tries to anchor; SemiGlobal is
+///   [`AwError::Unsupported`].
+/// - When anchoring applies, `local_hits > 1` is [`AwError::InvalidInput`].
+/// - When the anchor chain is too sparse the full DP runs, with warning
+///   `"anchoring_fallback"` (also under `Force`).
+///
+/// Stores: `store_for(id)` supplies the [`CheckpointStore`] of one tiled DP
+/// run (a [`crate::MemStore`] or a [`crate::DirStore`] under
+/// `<out>/dp/<id>`, the caller's choice).
+/// - A full DP calls it once, with `id` = [`PairwiseResult::run_id`]. The
+///   exception is Mode::Global with `playback == false`: it runs
+///   [`super::hirschberg`] in linear space (progress stage
+///   [`super::STAGE_HIRSCHBERG`]) and never calls `store_for`.
+/// - An anchored run calls it once per tiled window, with
+///   `id = "<run_id>-w<k>"` (see [`super::WindowRun`]).
+pub fn align(
+    a: &SeqRecord,
+    b: &SeqRecord,
+    opts: &PairwiseOptions,
+    store_for: &dyn Fn(&str) -> Result<Box<dyn CheckpointStore>>,
+    progress: &dyn ProgressSink,
+) -> Result<PairwiseResult> {
+    let prep = prepare(a, b, opts)?;
+    let (m, n) = (a.seq.len(), b.seq.len());
+    let mut warnings = Vec::new();
+    let attempt = match opts.anchoring {
+        AnchorPolicy::Off => false,
+        AnchorPolicy::Auto => {
+            let big = (m as u128) * (n as u128) > AUTO_ANCHOR_CELLS;
+            if big && opts.mode == Mode::SemiGlobal {
+                warnings.push(Warning {
+                    code: "anchoring_unsupported_mode",
+                    message: format!(
+                        "anchoring is not supported in semiglobal mode; the full {m} x {n} \
+                         DP ran"
+                    ),
+                });
+                false
+            } else {
+                big
+            }
+        }
+        AnchorPolicy::Force => true,
+    };
+    if attempt {
+        check_anchorable(opts)?;
+        match try_anchored(a, b, opts, &prep, store_for, progress)? {
+            Anchored::Done(r) => return Ok(*r),
+            Anchored::Fallback { covered, shorter } => {
+                warnings.push(Anchored::fallback_warning(covered, shorter))
+            }
+        }
+    }
+    let Prepared { gaps, kernel } = prep;
 
     let rs;
     let ls;
@@ -176,6 +239,7 @@ pub fn align(
         &rs
     };
 
+    let id = run_id(opts.mode, a, b);
     let (score, path) = if opts.mode == Mode::Global && !opts.playback {
         linear_global(gaps, scorer, kernel, LEAF_CELLS, progress)
     } else {
@@ -190,8 +254,9 @@ pub fn align(
             n,
             tile: opts.tile,
         };
-        let s = run_forward(&p, grid, store, progress)?;
-        let path = traceback(&p, &s, store)?;
+        let store = store_for(&id)?;
+        let s = run_forward(&p, grid, store.as_ref(), progress)?;
+        let path = traceback(&p, &s, store.as_ref())?;
         (s.score, path)
     };
 
@@ -214,15 +279,22 @@ pub fn align(
         aligned_b,
         stats,
         hits,
-        run_id: format!(
-            "pair-{}-{}-{}",
-            mode_name(opts.mode),
-            sanitise(&a.id),
-            sanitise(&b.id)
-        ),
+        run_id: id,
         gaps,
         kernel,
+        warnings,
+        windows: Vec::new(),
     })
+}
+
+/// [`PairwiseResult::run_id`] of `a` vs `b` in `mode`.
+pub(crate) fn run_id(mode: Mode, a: &SeqRecord, b: &SeqRecord) -> String {
+    format!(
+        "pair-{}-{}-{}",
+        mode_name(mode),
+        sanitise(&a.id),
+        sanitise(&b.id)
+    )
 }
 
 fn mode_name(m: Mode) -> &'static str {

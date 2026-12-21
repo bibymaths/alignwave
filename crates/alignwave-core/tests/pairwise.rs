@@ -43,8 +43,16 @@ fn prefix(r: &SeqRecord, len: usize) -> SeqRecord {
     r
 }
 
+fn mem_stores() -> impl Fn(&str) -> Result<Box<dyn CheckpointStore>> {
+    |_: &str| Ok(Box::new(MemStore::new()) as Box<dyn CheckpointStore>)
+}
+
+fn no_store(id: &str) -> Result<Box<dyn CheckpointStore>> {
+    panic!("store_for must not be called (asked for {id})")
+}
+
 fn run(a: &SeqRecord, b: &SeqRecord, opts: &PairwiseOptions) -> PairwiseResult {
-    align(a, b, opts, &MemStore::new(), &NoProgress).unwrap()
+    align(a, b, opts, &mem_stores(), &NoProgress).unwrap()
 }
 
 fn opts(alpha: Alphabet, mode: Mode) -> PairwiseOptions {
@@ -313,7 +321,8 @@ fn no_playback_gives_identical_alignment() {
     let with = run(&a, &b, &o);
     o.playback = false;
     let rec = Recorder::default();
-    let without = align(&a, &b, &o, &MemStore::new(), &rec).unwrap();
+    // Linear space: no store is requested.
+    let without = align(&a, &b, &o, &no_store, &rec).unwrap();
     assert_eq!(with.score, without.score);
     assert_eq!(with.path, without.path);
     assert_eq!(with.aligned_a, without.aligned_a);
@@ -454,8 +463,14 @@ fn dirstore_matches_memstore() {
         let mut o = opts(Alphabet::Protein, mode);
         o.tile = 32;
         let dir = tempfile::tempdir().unwrap();
-        let ds = DirStore::new(dir.path().join("run")).unwrap();
-        let x = align(&a, &b, &o, &ds, &NoProgress).unwrap();
+        let asked = Mutex::new(Vec::new());
+        let dirs = |id: &str| -> Result<Box<dyn CheckpointStore>> {
+            asked.lock().unwrap().push(id.to_string());
+            Ok(Box::new(DirStore::new(dir.path().join(id))?))
+        };
+        let x = align(&a, &b, &o, &dirs, &NoProgress).unwrap();
+        assert_eq!(*asked.lock().unwrap(), vec![x.run_id.clone()], "{mode:?}");
+        assert!(dir.path().join(&x.run_id).is_dir());
         let y = run(&a, &b, &o);
         assert_eq!((x.score, &x.path), (y.score, &y.path), "{mode:?}");
     }
@@ -509,16 +524,20 @@ fn run_id_is_deterministic_and_sanitised() {
 
 #[test]
 fn anchoring_policies() {
+    // Small inputs: Auto does not anchor, so it is Off exactly. Force is
+    // covered in tests/anchor.rs.
     let (a, b) = (fixture("prot1"), fixture("prot2"));
     let mut o = opts(Alphabet::Protein, Mode::Global);
     let auto = run(&a, &b, &o);
     o.anchoring = AnchorPolicy::Off;
     let off = run(&a, &b, &o);
     assert_eq!((auto.score, &auto.path), (off.score, &off.path));
+    assert!(auto.warnings.is_empty() && auto.windows.is_empty());
+    let mut o = opts(Alphabet::Protein, Mode::SemiGlobal);
     o.anchoring = AnchorPolicy::Force;
-    let e = align(&a, &b, &o, &MemStore::new(), &NoProgress).unwrap_err();
+    let e = align(&a, &b, &o, &no_store, &NoProgress).unwrap_err();
     assert!(
-        matches!(&e, AwError::Unsupported(m) if m.contains("anchoring not available yet")),
+        matches!(&e, AwError::Unsupported(m) if m.contains("semiglobal")),
         "{e}"
     );
 }
@@ -532,7 +551,7 @@ fn empty_sequence_is_invalid_input() {
             x,
             y,
             &opts(Alphabet::Dna, Mode::Global),
-            &MemStore::new(),
+            &mem_stores(),
             &NoProgress,
         )
         .unwrap_err();
@@ -549,7 +568,7 @@ fn bad_options_are_invalid_input() {
     let bad = |f: &dyn Fn(&mut PairwiseOptions)| {
         let mut o = opts(Alphabet::Dna, Mode::Local);
         f(&mut o);
-        align(&a, &b, &o, &MemStore::new(), &NoProgress).unwrap_err()
+        align(&a, &b, &o, &mem_stores(), &NoProgress).unwrap_err()
     };
     for e in [
         bad(&|o| {
@@ -633,7 +652,7 @@ fn multi_hit_refuses_huge_matrices() {
     let b = rec("big_b", &vec![b'A'; 5001]);
     let mut o = opts(Alphabet::Dna, Mode::Local);
     o.local_hits = 2;
-    let e = align(&a, &b, &o, &MemStore::new(), &NoProgress).unwrap_err();
+    let e = align(&a, &b, &o, &mem_stores(), &NoProgress).unwrap_err();
     assert!(matches!(e, AwError::InvalidInput(_)), "{e}");
 }
 

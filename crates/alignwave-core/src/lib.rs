@@ -8,9 +8,12 @@ pub mod io;
 pub mod progress;
 pub mod scoring;
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "awry"))]
+pub use align::AwrySeed;
 pub use align::{
-    align, hirschberg, AlignStats, AnchorPolicy, PairwiseOptions, PairwiseResult,
-    MAX_MULTI_HIT_CELLS, STAGE_HIRSCHBERG,
+    align, anchored_align, best_chain, hirschberg, seeds, AlignStats, AnchorPolicy, FmIndexSeed,
+    PairwiseOptions, PairwiseResult, Seed, SeedIndex, WindowRun, MAX_MULTI_HIT_CELLS,
+    STAGE_HIRSCHBERG,
 };
 pub use alphabet::{detect_alphabet, Alphabet};
 pub use dp::{

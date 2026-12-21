@@ -6,35 +6,51 @@
 //!   `playback == false`; it returns exactly the tiled engine's path.
 //! - Multi-hit local search (Waterman–Eggert) runs when
 //!   [`PairwiseOptions::local_hits`] is above 1.
+//! - [`anchored_align`] seeds with an FM-index ([`FmIndexSeed`]), chains the
+//!   seeds ([`best_chain`]) and runs DP only between the anchors; [`align`]
+//!   uses it per [`AnchorPolicy`].
 
+mod anchor;
 mod hirschberg;
 mod multi_local;
 mod pairwise;
+mod seed_index;
 mod stats;
 
+pub use anchor::{
+    anchored_align, best_chain, default_kmer, seeds, Seed, WindowRun, AUTO_ANCHOR_CELLS,
+    MAX_HITS_PER_KMER, MIN_CHAIN_COVERAGE_PCT,
+};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use hirschberg::hirschberg_leaf;
 pub use hirschberg::{hirschberg, STAGE_HIRSCHBERG};
 pub use multi_local::MAX_MULTI_HIT_CELLS;
 pub use pairwise::{align, PairwiseOptions, PairwiseResult};
+#[cfg(all(not(target_arch = "wasm32"), feature = "awry"))]
+pub use seed_index::AwrySeed;
+pub use seed_index::{FmIndexSeed, SeedIndex};
 pub use stats::AlignStats;
 
-/// Whether [`align`] may anchor the DP on exact seed matches.
+/// Whether [`align`] may anchor the DP on exact seed matches (see
+/// [`anchored_align`]).
 ///
-/// Anchoring is not implemented yet (it arrives with the seed index), so
-/// for now:
-/// - `Auto` behaves exactly like `Off`: the full DP runs.
+/// - `Auto` anchors when `m * n > 25_000_000` ([`AUTO_ANCHOR_CELLS`]); in
+///   SemiGlobal mode it runs the full DP with warning
+///   `"anchoring_unsupported_mode"`.
 /// - `Off` never anchors.
-/// - `Force` is refused with
-///   [`crate::AwError::Unsupported`]`("anchoring not available yet")`.
+/// - `Force` always tries to anchor (SemiGlobal is
+///   [`crate::AwError::Unsupported`]).
+///
+/// When the anchor chain is too sparse, `Auto` and `Force` both fall back to
+/// the full DP with warning `"anchoring_fallback"`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum AnchorPolicy {
-    /// Anchor when it is expected to pay off (currently: never).
+    /// Anchor large inputs.
     #[default]
     Auto,
     /// Never anchor.
     Off,
-    /// Always anchor (currently an error).
+    /// Always try to anchor.
     Force,
 }
