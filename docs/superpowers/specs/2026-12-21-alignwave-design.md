@@ -12,7 +12,7 @@ alignwave replaces two C++ tools by the same author with a single Rust crate:
 
 Why: the C++ tools are hard to install (MPI, ASan symlink workarounds, CLion settings), split across two repos, and have no usable GUI. The goal is one tool that is **easy to use**, has **the same or better functionality**, and **makes the DP visible**: anyone can drop FASTA files into a browser page, run an alignment locally, watch the DP matrix fill and trace back, and save the results.
 
-The existing repos are inspiration and a source of components (algorithms, scoring tables, output formats, the Python analyses), not code to transliterate line by line.
+The existing repos are inspiration and a source of ideas, features, test FASTA files and output formats. There is no C++ to port line by line: wherever a well-maintained Rust crate does a job well (FM-index, scoring matrices, FASTA IO, parallelism, CLI, zip), alignwave uses it. **Everything listed in §4 ships in the first release.** Exact numerical parity with the C++ tools is **not** a goal; alignwave should be better, and the C++ tools serve only as a reference to compare against (§12).
 
 ## 2. Goals
 
@@ -50,13 +50,13 @@ Anti-goals (failure even if it "works"):
 - Header canonicalisation and uniqueness checks ported from SequenceMSAligner (`sanitize_header`, `canonicalize_fasta_header`, `validate_headers_unique`), but non-destructive: original headers are kept in metadata.
 
 ### 4.2 Scoring
-- Built-in matrices: EDNAFULL, BLOSUM62 (ported from `EDNAFULL.h`, `EBLOSUM62.h`). Upgrade: BLOSUM45/80, PAM250, and loading any NCBI-format matrix file.
-- Linear and affine gaps (Gotoh). Gap penalties stored as `i32` internally in scaled units; the MSA tool's fractional penalties (e.g. extend −0.5) are supported by scaling (see §10 call).
+- Built-in matrices: EDNAFULL and BLOSUM62 (the only two in the C++ repos), plus PAM40/120/200/250 and the other BLOSUM matrices, taken from `rust-bio` (`bio::scores`) where it has them and otherwise from the public NCBI matrix files bundled as data. Any NCBI-format matrix file can also be loaded with `--matrix path`.
+- Linear and affine gaps (Gotoh). Gap penalties stored as `i32` internally in scaled units; the MSA tool's fractional penalties (e.g. extend −0.5) are supported by scaling (see §15).
 
 ### 4.3 Pairwise (`alignwave align`)
 - `global`, `local`, `lcs`, `all` (replaces `--choice 1|2|3|4`).
 - Upgrades: semi-global / overlap (free end gaps), multiple local hits (non-overlapping, Waterman–Eggert style) as an option.
-- Long-input path: FM-index seeds → chain → DP in windows between anchors (port of `generate_raw_seeds`, `find_best_seed_chain`, `perform_sw_in_window`, `align_segment_globally`), with the same documented fallback to full DP when anchoring fails (e.g. distant proteins). FM-index on top of a Rust suffix-array crate (builder's choice) rather than the hand-rolled SA.
+- Long-input path: FM-index seeds → chain → DP in windows between anchors (port of `generate_raw_seeds`, `find_best_seed_chain`, `perform_sw_in_window`, `align_segment_globally`), with the same documented fallback to full DP when anchoring fails (e.g. distant proteins). The FM-index comes from a crate, not hand-rolled code, behind a small `SeedIndex` trait. Candidates: `fm-index` (ajalab; generic alphabets, pure Rust, most used, maintained), `awry` (bioinformatics-specific, SIMD and multithreaded search, DNA and protein), `sview-fmindex` (zero-copy, index saved and loaded as bytes). Default: `fm-index`, because it should build for both native and wasm32. The builder confirms it compiles to wasm32 and benchmarks it against `awry` natively. If `awry` is clearly faster natively, use it for the CLI and `fm-index` in the browser.
 - Linear-space alignment (Hirschberg) when the full matrix is not needed.
 - Statistics: length, identity, similarity, gaps, score; conserved blocks and substitution profiles ported from `alignment_tool/` into Rust.
 
@@ -100,7 +100,7 @@ Chosen approach (way 1 of 3; see §8).
 - The same tiled engine is used natively, so the CLI can also produce bundles with playback data for very large inputs.
 - Correctness requirement: tiled result must equal untiled result exactly (scores, traceback, tie-breaking) for every mode.
 
-Tie-breaking rule is defined once (port the C++ order: diagonal, then up, then left — to be confirmed against code during porting) and shared by all kernels.
+Tie-breaking (e.g. diagonal, then up, then left) is defined once, documented, and shared by every kernel and by the tiled and untiled paths.
 
 ## 7. Result bundle
 
@@ -163,7 +163,8 @@ Community files: README, LICENSE (MIT, exists), CHANGELOG, CONTRIBUTING, CODE_OF
 
 ## 12. Verification
 
-- **Parity with C++**: build both C++ tools at pinned commits, run them on the fixtures already in `SequenceAligner/files/` (DNA and protein, incl. P00533, P08581) plus generated cases, store outputs as golden files. Pairwise: scores and alignments must match exactly. MSA: given the same gap penalties, guide tree, builder and a fixed refinement seed, the MSA must match; because the C++ refinement seeds from `std::random_device`, parity for refinement is checked by disabling refinement in both or by patching a fixed seed into the reference build.
+- **Correctness against independent references, not the C++ tools**: pairwise scores and alignments checked against a textbook scalar implementation and against `rust-bio`'s pairwise aligner, plus hand-computed small cases. MSA quality measured by sum-of-pairs and column scores on benchmark sets (e.g. BAliBASE-style reference alignments, if licensing allows) and on the FASTA files in `SequenceAligner/files/` (DNA and protein, incl. P00533, P08581).
+- **Comparison with the C++ tools** (informative, not gating): run them on the same files and report score, runtime and memory side by side in the docs.
 - **Kernel equivalence**: every SIMD kernel equals scalar, property-tested on random sequences.
 - **Tiled = untiled** for all modes and tile sizes, including tiles not dividing the sequence length.
 - **Browser**: headless (Playwright) run of the release page on a fixture; bundle produced in browser is byte-identical in its data files to the CLI's for the same inputs and options.
@@ -181,6 +182,9 @@ GitHub Actions on tag:
 ## 14. Decided by the author
 
 - Port both repos into one crate named **alignwave**; repo `bibymaths/alignwave`.
+- Everything ships in the first release; no staged milestones for features.
+- No numerical parity requirement with the C++ tools; better is the target.
+- Use the best Rust libraries rather than porting C++; FM-index from a crate (`fm-index`, `awry` or `sview-fmindex`).
 - CLI + Rust library + Python (PyO3/maturin) + per-release HTML with embedded WASM and Web Workers.
 - Keep SIMD/AVX explicitly, using Rust target features.
 - No fixed playback limit, via a local Web Worker pool; approach 1 (checkpoint-and-recompute).
