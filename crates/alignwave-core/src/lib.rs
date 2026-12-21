@@ -6,6 +6,7 @@ pub mod analysis;
 pub mod dp;
 pub mod error;
 pub mod io;
+pub mod msa;
 pub mod progress;
 pub mod scoring;
 
@@ -29,6 +30,10 @@ pub use dp::{
 };
 pub use error::{AwError, Result, Warning};
 pub use io::{make_ids_unique, parse_fasta, read_fasta, SeqRecord};
+pub use msa::{
+    build_tree, distance_matrix, Msa, Profile, ProfileScorer, Tree, TreeMethod, TreeNode, GAP_SLOT,
+    PROFILE_SLOTS, STAGE_DISTANCES,
+};
 pub use progress::{NoProgress, ProgressEvent, ProgressSink};
 pub use scoring::{default_matrix, from_units, to_units, GapModel, SubstMatrix, SCALE};
 
