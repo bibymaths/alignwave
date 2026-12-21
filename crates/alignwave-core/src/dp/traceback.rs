@@ -125,6 +125,26 @@ impl TileView {
     }
 }
 
+/// A masked run's end cell must be in a computed tile and, in Global/Lcs,
+/// reachable from `(0, 0)` through computed cells.
+fn check_reachable(mode: Mode, s: &ForwardSummary, mask: &TileMask) -> Result<()> {
+    let (i, j) = s.end;
+    if i >= 1 && j >= 1 {
+        let (ti, tj) = ((i - 1) / s.grid.tile, (j - 1) / s.grid.tile);
+        if !mask.computed(ti, tj) {
+            return Err(AwError::InvalidInput(format!(
+                "tile mask skips tile ({ti},{tj}), which holds the end cell ({i},{j})"
+            )));
+        }
+    }
+    if matches!(mode, Mode::Global | Mode::Lcs) && s.score < super::NEG_INF / 2 {
+        return Err(AwError::InvalidInput(format!(
+            "tile mask cuts every path from (0,0) to the end cell ({i},{j})"
+        )));
+    }
+    Ok(())
+}
+
 /// Trace the optimal path back from `s.end`, recomputing each tile the walk
 /// enters from the boundaries in `store` with `s.kernel` (the kernel that
 /// wrote them; `p.kernel` is ignored).
@@ -156,11 +176,15 @@ pub fn traceback(p: &DpProblem, s: &ForwardSummary, store: &dyn CheckpointStore)
 /// [`super::NEG_INF`] to the walk (see [`super::mask`]). The walk asserts
 /// that it never enters a skipped tile: from an end cell with a finite score
 /// every move goes to a cell with a finite score, and skipped cells have
-/// none, so entering one is a bug (or a mask that cuts every path to the
-/// end cell, whose score is then [`super::NEG_INF`]).
+/// none, so entering one is a bug. Masks that cut every path to the end
+/// cell are rejected up front (below), not by the assertion.
 ///
 /// Errors: as [`traceback`], plus [`AwError::InvalidInput`] when the mask
-/// was made for a different grid shape.
+/// was made for a different grid shape, when the end cell lies in a skipped
+/// tile, or (Global/Lcs) when the mask cuts every path from `(0, 0)` to the
+/// end cell (its score is below `NEG_INF / 2`, i.e. it was derived only from
+/// skipped cells). These are checked before the walk starts, so the
+/// assertion is left for genuine bugs.
 pub fn traceback_masked(
     p: &DpProblem,
     s: &ForwardSummary,
@@ -180,6 +204,9 @@ pub fn traceback_masked(
             "end cell {end:?} outside the {}x{} DP",
             grid.m, grid.n
         )));
+    }
+    if let Some(mk) = mask {
+        check_reachable(p.mode, s, mk)?;
     }
 
     let (mut i, mut j) = end;

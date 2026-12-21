@@ -172,17 +172,28 @@ fn sp_score_hand_computed_3x5() {
 }
 
 #[test]
-fn sp_score_counts_end_gaps_and_skips_gap_gap() {
+fn sp_score_end_gaps_and_gap_gap_columns_carry_gap_state() {
     let m = SubstMatrix::simple(1.0, -1.0, b"ACGT").unwrap();
     // End gaps: "--AC" vs "GGAC": open -5, extend -1, +1, +1 = -4.
     assert_eq!(
         sp_score(&msa(&[b"--AC", b"GGAC"]), &m, gaps()),
         -4 * SCALE as i64
     );
-    // An all-gap pair column scores 0 and keeps the gap state.
+    // An all-gap pair column scores 0.
     assert_eq!(
         sp_score(&msa(&[b"A-C", b"A-C"]), &m, gaps()),
         2 * SCALE as i64
+    );
+    // ... and starts the gap state, as upstream: the residue-vs-gap column
+    // right after it costs extend (-1), not open (-5). +1, 0, -1, +1 = 1.
+    assert_eq!(
+        sp_score(&msa(&[b"A-CG", b"A--G"]), &m, gaps()),
+        SCALE as i64
+    );
+    // Without the gap-gap column the same gap opens: +1, -5, +1 = -3.
+    assert_eq!(
+        sp_score(&msa(&[b"ACG", b"A-G"]), &m, gaps()),
+        -3 * SCALE as i64
     );
     assert_eq!(sp_score(&msa(&[b"ACGT"]), &m, gaps()), 0);
 }
@@ -674,10 +685,7 @@ fn mask_of_the_wrong_shape_is_rejected() {
 }
 
 #[test]
-#[should_panic(expected = "traceback entered skipped tile")]
-fn traceback_asserts_it_never_enters_a_skipped_tile() {
-    // Band 5..=7 on an 8x8 grid of 4x4 tiles computes only tile (0,1), so
-    // the end cell (8,8) is unreachable and its tile (1,1) skipped.
+fn masked_traceback_rejects_masks_that_cut_every_path() {
     let a = b"ACGTACGT".to_vec();
     let m = dna_matrix();
     let sc = ResidueScorer::new(&a, &a, &m);
@@ -692,11 +700,108 @@ fn traceback_asserts_it_never_enters_a_skipped_tile() {
         n: 8,
         tile: 4,
     };
+    // Band 5..=7 on an 8x8 grid of 4x4 tiles computes only tile (0,1): the
+    // end cell (8,8) lies in skipped tile (1,1).
     let mask = TileMask::band(grid, 5, 7);
     assert_eq!(mask.computed_count(), 1);
     assert!(mask.computed(0, 1) && !mask.computed(1, 1));
     let store = MemStore::new();
     let s = run_forward_masked(&p, grid, &store, &NoProgress, Some(&mask)).unwrap();
     assert_eq!(s.score, NEG_INF);
-    let _ = traceback_masked(&p, &s, &store, Some(&mask));
+    let e = traceback_masked(&p, &s, &store, Some(&mask));
+    assert!(matches!(e, Err(AwError::InvalidInput(_))), "{e:?}");
+
+    // Control: a band holding both corner diagonals traces back fine.
+    let mask = TileMask::band(grid, -3, 3);
+    assert!(mask.computed(1, 1) && mask.computed(0, 0));
+    let s = run_forward_masked(&p, grid, &store, &NoProgress, Some(&mask)).unwrap();
+    assert!(s.score > NEG_INF / 2, "the full band connects the corners");
+    assert!(traceback_masked(&p, &s, &store, Some(&mask)).is_ok());
+}
+
+/// DP cells `(i, j)` visited by the two-row MSA `out` (rows `r0`, `r1`).
+fn msa_cells(out: &Msa, r0: usize, r1: usize) -> Vec<(i64, i64)> {
+    let (mut i, mut j) = (0i64, 0i64);
+    let mut cells = vec![(0, 0)];
+    for c in 0..out.len() {
+        let (x, y) = (out.rows[r0][c] != b'-', out.rows[r1][c] != b'-');
+        if !x && !y {
+            continue;
+        }
+        i += x as i64;
+        j += y as i64;
+        cells.push((i, j));
+    }
+    cells
+}
+
+#[test]
+fn fft_band_sign_is_pinned_at_merge_level() {
+    // a = P + C, b = C + Q: the shared block C sits on diagonal -150, and a
+    // band of the wrong sign (0..=200 after widening) could not hold it.
+    let mut next = lcg(21);
+    let (pp, cc, qq) = (
+        random_seq(PROT, 150, &mut next),
+        random_seq(PROT, 300, &mut next),
+        random_seq(PROT, 150, &mut next),
+    );
+    let a = [pp, cc.clone()].concat();
+    let b = [cc, qq].concat();
+    let d = fft_diagonal(
+        &residue_signal(&a, Alphabet::Protein),
+        &residue_signal(&b, Alphabet::Protein),
+    );
+    assert_eq!(d, -150);
+    let (lo, hi, widened) = fft_band(a.len(), b.len(), d);
+    assert_eq!((lo, hi, widened), (-200, 0, true));
+
+    let seqs = vec![rec("a", &a), rec("b", &b)];
+    let m = blosum();
+    let (fft, _) = run(Builder::FftBanded, &seqs, &m, gaps(), true);
+    let (prog, _) = run(Builder::Progressive, &seqs, &m, gaps(), true);
+    check_msa(&fft, &seqs);
+    // The banded merge finds the unbanded optimum ...
+    assert_eq!(sp_score(&fft, &m, gaps()), sp_score(&prog, &m, gaps()));
+    assert_eq!(fft, prog);
+    // ... and its path stays inside the band.
+    for (i, j) in msa_cells(&fft, 0, 1) {
+        assert!(
+            (lo..=hi).contains(&(j - i)),
+            "path cell ({i},{j}) on diagonal {} outside {lo}..={hi}",
+            j - i
+        );
+    }
+}
+
+#[test]
+fn every_builder_handles_empty_sequences() {
+    let m = blosum();
+    let p1 = fixture("prot1");
+    let p2 = fixture("prot2");
+    for seqs in [
+        vec![rec("a", &p1.seq), rec("e", b""), rec("b", &p2.seq)],
+        vec![rec("e1", b""), rec("e2", b"")],
+        vec![rec("e", b""), rec("a", &p1.seq)],
+    ] {
+        for b in ALL {
+            let (out, steps) = run(b, &seqs, &m, gaps(), true);
+            check_msa(&out, &seqs);
+            assert_eq!(steps.len(), seqs.len() - 1, "{b:?}");
+            let (off, _) = run(b, &seqs, &m, gaps(), false);
+            assert_eq!(off, out, "{b:?}");
+        }
+    }
+}
+
+#[test]
+fn every_builder_aligns_two_identical_sequences_without_gaps() {
+    let m = blosum();
+    let p = fixture("prot3");
+    let seqs = vec![rec("x", &p.seq), rec("y", &p.seq)];
+    for b in ALL {
+        let (out, steps) = run(b, &seqs, &m, gaps(), true);
+        check_msa(&out, &seqs);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(out.rows, vec![p.seq.clone(), p.seq.clone()], "{b:?}");
+    }
 }
