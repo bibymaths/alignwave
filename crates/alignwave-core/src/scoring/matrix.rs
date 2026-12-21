@@ -21,16 +21,15 @@ const BUILTINS: [(&str, &str); 10] = [
 /// A square substitution matrix; scores are in quarter units.
 ///
 /// Residue lookup is case-insensitive. `U` scores as `T` when the matrix has no
-/// `U` residue. Any other residue not in the matrix scores as the matrix's `*`
+/// `U` residue and is a nucleotide matrix (no `E F I L P Q`). Any other residue not in the matrix scores as the matrix's `*`
 /// row, else `N`, else `X`; if none exists it scores as the matrix minimum.
 #[derive(Debug, Clone)]
 pub struct SubstMatrix {
     pub name: String,
     idx: [u8; 256],
-    /// Number of real residues.
+    /// Number of indexable slots (row length of `table`): the real residues
+    /// plus a virtual minimum-score slot when the matrix has no fallback row.
     size: usize,
-    /// Row length of `table` (`size`, or `size + 1` with a virtual minimum slot).
-    stride: usize,
     table: Vec<i32>,
 }
 
@@ -161,8 +160,10 @@ impl SubstMatrix {
             idx[l as usize] = k as u8;
             idx[l.to_ascii_lowercase() as usize] = k as u8;
         }
-        // RNA alias: U scores as T when the matrix has no U.
-        if idx[b'U' as usize] == NONE && idx[b'T' as usize] != NONE {
+        // RNA alias: U scores as T only for nucleotide matrices (no U and none
+        // of the protein-only letters E F I L P Q).
+        let protein = b"EFILPQ".iter().any(|c| idx[*c as usize] != NONE);
+        if !protein && idx[b'U' as usize] == NONE && idx[b'T' as usize] != NONE {
             idx[b'U' as usize] = idx[b'T' as usize];
             idx[b'u' as usize] = idx[b'T' as usize];
         }
@@ -188,8 +189,7 @@ impl SubstMatrix {
         SubstMatrix {
             name: name.to_string(),
             idx,
-            size: n,
-            stride,
+            size: stride,
             table,
         }
     }
@@ -198,17 +198,17 @@ impl SubstMatrix {
     #[inline]
     pub fn score(&self, a: u8, b: u8) -> i32 {
         let (i, j) = (self.idx[a as usize] as usize, self.idx[b as usize] as usize);
-        self.table[i * self.stride + j]
+        self.table[i * self.size + j]
     }
 
     /// Row/column index of a residue (unknown residues map to the fallback
-    /// slot). The index may equal `size()` for the virtual minimum slot.
+    /// slot). Always `< size()` for every byte value.
     #[inline]
     pub fn index(&self, a: u8) -> u8 {
         self.idx[a as usize]
     }
 
-    /// Number of residues in the matrix.
+    /// Number of indexable slots, including the virtual unknown slot if any.
     pub fn size(&self) -> usize {
         self.size
     }

@@ -102,3 +102,34 @@ fn defaults() {
     assert_eq!(default_matrix(Alphabet::Rna), "EDNAFULL");
     assert_eq!(default_matrix(Alphabet::Protein), "BLOSUM62");
 }
+#[test]
+fn index_below_size_for_all_bytes() {
+    for m in [
+        SubstMatrix::simple(1.0, -1.0, b"ACGT").unwrap(),
+        SubstMatrix::builtin("BLOSUM62").unwrap(),
+        SubstMatrix::builtin("EDNAFULL").unwrap(),
+    ] {
+        for b in 0..=255u8 {
+            assert!((m.index(b) as usize) < m.size(), "{} byte {b}", m.name);
+            let _ = m.score(b, b);
+        }
+    }
+}
+#[test]
+fn u_not_aliased_on_protein_matrix() {
+    let m = SubstMatrix::builtin("BLOSUM62").unwrap();
+    assert_eq!(m.score(b'U', b'A'), m.score(b'*', b'A'));
+    assert_ne!(m.score(b'U', b'A'), m.score(b'T', b'A'));
+}
+#[test]
+fn blosum62_and_pam120_match_rust_bio() {
+    let aa = b"ARNDCQEGHILKMFPSTWYV";
+    let b62 = SubstMatrix::builtin("BLOSUM62").unwrap();
+    let p120 = SubstMatrix::builtin("PAM120").unwrap();
+    for a in aa {
+        for b in aa {
+            assert_eq!(b62.score(*a, *b), bio::scores::blosum62(*a, *b) * 4);
+            assert_eq!(p120.score(*a, *b), bio::scores::pam120(*a, *b) * 4);
+        }
+    }
+}
