@@ -201,6 +201,12 @@ impl SubstMatrix {
         self.table[i * self.size + j]
     }
 
+    /// Score by matrix indices (as returned by [`SubstMatrix::index`]).
+    #[inline]
+    pub fn score_idx(&self, x: u8, y: u8) -> i32 {
+        self.table[x as usize * self.size + y as usize]
+    }
+
     /// Row/column index of a residue (unknown residues map to the fallback
     /// slot). Always `< size()` for every byte value.
     #[inline]

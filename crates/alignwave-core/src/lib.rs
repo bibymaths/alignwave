@@ -1,12 +1,17 @@
 //! Core library for alignwave.
 
 pub mod alphabet;
+pub mod dp;
 pub mod error;
 pub mod io;
 pub mod progress;
 pub mod scoring;
 
 pub use alphabet::{detect_alphabet, Alphabet};
+pub use dp::{
+    fill_tile_scalar, initial_left, initial_top, Boundary, CellScorer, LcsScorer, Mode, Op,
+    ResidueScorer, TileCells, TileCoords, TileResult, NEG_INF,
+};
 pub use error::{AwError, Result, Warning};
 pub use io::{make_ids_unique, parse_fasta, read_fasta, SeqRecord};
 pub use progress::{NoProgress, ProgressEvent, ProgressSink};
