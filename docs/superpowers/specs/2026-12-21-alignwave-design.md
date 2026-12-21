@@ -71,8 +71,21 @@ Same pipeline as SequenceMSAligner, kept algorithmically intact:
 
 Every progressive merge is recorded as a step (which two nodes, profile lengths, score) so the browser can replay the merge DP for any step.
 
-### 4.5 Terminal output
+### 4.5 Terminal output and progress
 Coloured alignment blocks (green match / cyan mismatch / red gap, as in the C++ tools), line width configurable, `--no-color` and auto-detection when piped.
+
+Progress is reported with **`indicatif`**: a multi-progress display with one bar per stage (read inputs, gap-penalty search, distance matrix, guide tree, each builder, refinement rounds, tiled DP wavefront, traceback, plots, bundle write), showing counts, rate and ETA. Bars are hidden when stderr is not a terminal or with `--quiet`; `--log-json` emits the same progress events as JSON lines for scripts. The browser uses the same progress event stream from the WASM core.
+
+### 4.6 Static plots
+Plots are rendered with **`charton`** (declarative, SVG/PNG/PDF export, also builds for wasm), so the CLI, Python and browser produce identical figures. Each plot is written as **PDF and SVG** (PNG with `--png`). The plot set covers everything the current repos produce (`alignment_tool/plotting.py`, `plotter/plotDP.sh`) plus MSA plots:
+
+- DP score heatmap per mode (global, local, LCS) with the traceback path overlaid; for large matrices drawn from the tile LOD summaries.
+- Residue support panel (DP score, local support, strong block, gap proximity).
+- Conserved blocks comparison and alignment-method comparison across global/local/LCS.
+- Substitution profile heatmap.
+- MSA: percent-identity heatmap ordered by guide tree, guide tree (Newick) dendrogram, per-column conservation and gap fraction, gap-penalty grid-search surface (SP score over open × extend), builder comparison (SP score of each builder), refinement score per round.
+
+If `charton` cannot draw a plot type (e.g. dendrogram), the builder draws that one figure directly as SVG and converts it to PDF with a Rust SVG-to-PDF crate, keeping the same style.
 
 ## 5. SIMD
 
@@ -114,13 +127,18 @@ alignment/           # aligned FASTA, CLUSTAL, Stockholm; pairwise: plain + stat
 tree/                # Newick (MSA)
 matrices/            # percent identity, distances (TSV)
 dp/                  # tile boundaries + LOD summaries (binary, little-endian,
-                     # documented header), per pairwise run / per MSA merge step
-report/              # consensus report, summary.json, conserved blocks TSV
+                     # documented header), per pairwise run / per MSA merge step;
+                     # plus full DP and traceback matrices as TSV/binary for small runs
+                     # (same content the C++ tools wrote)
+plots/               # every figure of §4.6 as PDF + SVG (+ PNG with --png)
+report/              # consensus report, summary.json, stats TSVs, conserved blocks,
+                     # substitution profiles, submission XML (MSA)
 viewer.html          # the self-contained viewer, so the bundle opens on its own
 ```
 
 - CLI writes bundles (`--bundle out.awb`) and/or a plain output directory (`--outdir`).
 - Browser exports the same bundle and can import one.
+- The bundle holds every output the current C++ tools and `alignment_tool/` produce, in standard formats (FASTA, CLUSTAL, Stockholm, Newick, TSV, JSON), plus the plots and the playback data.
 - The binary DP format is versioned; readers reject unknown major versions.
 
 ## 8. Approaches considered (for the playback limit)
@@ -185,6 +203,9 @@ GitHub Actions on tag:
 - Everything ships in the first release; no staged milestones for features.
 - No numerical parity requirement with the C++ tools; better is the target.
 - Use the best Rust libraries rather than porting C++; FM-index from a crate (`fm-index`, `awry` or `sview-fmindex`).
+- `charton` for plots, exported as PDF (and SVG).
+- `indicatif` for progress monitoring.
+- The zipped bundle contains all current outputs, plots and standard formats.
 - CLI + Rust library + Python (PyO3/maturin) + per-release HTML with embedded WASM and Web Workers.
 - Keep SIMD/AVX explicitly, using Rust target features.
 - No fixed playback limit, via a local Web Worker pool; approach 1 (checkpoint-and-recompute).
@@ -206,4 +227,4 @@ GitHub Actions on tag:
 
 ## 16. Left to the builder
 
-Crate choices (clap, rayon, suffix array, zip, serde), the exact SIMD kernel layout, frontend framework, LOD summary format, tile size default after benchmarking, and the order of milestones.
+Remaining crate choices (clap, rayon, zip, serde, needletail or similar for FASTA), the exact SIMD kernel layout, frontend framework, LOD summary format, tile size default after benchmarking, and the order of milestones.
