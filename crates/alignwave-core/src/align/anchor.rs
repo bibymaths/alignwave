@@ -74,20 +74,48 @@ pub struct WindowRun {
 pub const MAX_HITS_PER_KMER: usize = 64;
 
 /// [`crate::AnchorPolicy::Auto`] anchors Global and Lcs inputs when
-/// `m * n` exceeds this (see [`auto_anchors`]).
+/// `m * n` exceeds this (see [`anchor_decision`]).
 pub const AUTO_ANCHOR_CELLS: u128 = 50_000_000_000;
 
-/// Whether `m * n > AUTO_ANCHOR_CELLS`, computed in `u128` so it cannot
-/// overflow for any `usize` inputs.
-pub(crate) fn auto_exceeds(m: usize, n: usize) -> bool {
-    (m as u128) * (n as u128) > AUTO_ANCHOR_CELLS
+/// What [`super::align`] does about anchoring, from [`anchor_decision`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnchorDecision {
+    /// Try to anchor (SemiGlobal under `Force` is then refused by
+    /// [`check_anchorable`]).
+    Anchor,
+    /// Run the full DP.
+    Full,
+    /// Run the full DP with warning `"anchoring_unsupported_mode"`.
+    FullUnsupportedWarning,
 }
 
-/// The [`crate::AnchorPolicy::Auto`] decision: anchor only when `mode` is
-/// Global or Lcs and [`auto_exceeds`]`(m, n)`. Local never anchors under
-/// `Auto` (only under `Force`); SemiGlobal cannot be anchored at all.
-pub(crate) fn auto_anchors(mode: Mode, m: usize, n: usize) -> bool {
-    matches!(mode, Mode::Global | Mode::Lcs) && auto_exceeds(m, n)
+/// The anchoring decision of [`super::align`], with `threshold` in place
+/// of [`AUTO_ANCHOR_CELLS`] (`m * n` is computed in `u128`, so it cannot
+/// overflow for any `usize` inputs):
+/// - `Off`: [`AnchorDecision::Full`].
+/// - `Force`: [`AnchorDecision::Anchor`], every mode.
+/// - `Auto` with `m * n <= threshold`: `Full`, every mode.
+/// - `Auto` with `m * n > threshold`: Global and Lcs `Anchor`, Local `Full`
+///   (Local anchors only under `Force`), SemiGlobal
+///   `FullUnsupportedWarning`.
+pub(crate) fn anchor_decision(
+    policy: crate::AnchorPolicy,
+    mode: Mode,
+    m: usize,
+    n: usize,
+    threshold: u128,
+) -> AnchorDecision {
+    use crate::AnchorPolicy;
+    match policy {
+        AnchorPolicy::Off => AnchorDecision::Full,
+        AnchorPolicy::Force => AnchorDecision::Anchor,
+        AnchorPolicy::Auto if (m as u128) * (n as u128) <= threshold => AnchorDecision::Full,
+        AnchorPolicy::Auto => match mode {
+            Mode::Global | Mode::Lcs => AnchorDecision::Anchor,
+            Mode::Local => AnchorDecision::Full,
+            Mode::SemiGlobal => AnchorDecision::FullUnsupportedWarning,
+        },
+    }
 }
 
 /// Anchoring is abandoned when the chain covers less than this percentage
@@ -682,40 +710,76 @@ pub(crate) fn try_anchored(
 
 #[cfg(test)]
 mod tests {
+    use super::AnchorDecision::{Anchor, Full, FullUnsupportedWarning};
     use super::*;
+    use crate::AnchorPolicy::{Auto, Force, Off};
 
-    /// At and just above the threshold, via an exact factorisation:
-    /// 50_000_000_000 = 200_000 * 250_000.
+    const MODES: [Mode; 4] = [Mode::Global, Mode::Local, Mode::SemiGlobal, Mode::Lcs];
+
+    fn auto(mode: Mode, m: usize, n: usize) -> AnchorDecision {
+        anchor_decision(Auto, mode, m, n, AUTO_ANCHOR_CELLS)
+    }
+
+    /// What `Auto` does above the threshold in each mode.
+    fn above(mode: Mode) -> AnchorDecision {
+        match mode {
+            Mode::Global | Mode::Lcs => Anchor,
+            Mode::Local => Full,
+            Mode::SemiGlobal => FullUnsupportedWarning,
+        }
+    }
+
+    /// At and just above the threshold, for all four modes, via an exact
+    /// factorisation: 50_000_000_000 = 200_000 * 250_000.
     #[test]
-    fn auto_anchors_threshold() {
+    fn auto_decision_at_the_threshold() {
         assert_eq!(AUTO_ANCHOR_CELLS, 50_000_000_000);
-        for mode in [Mode::Global, Mode::Lcs] {
-            assert!(!auto_anchors(mode, 200_000, 250_000), "{mode:?} at");
-            assert!(auto_anchors(mode, 200_000, 250_001), "{mode:?} above");
-            assert!(auto_anchors(mode, 250_001, 200_000), "{mode:?} above");
-            assert!(!auto_anchors(mode, 5_000, 6_000), "{mode:?} 30M");
-            assert!(!auto_anchors(mode, 0, usize::MAX), "{mode:?} empty");
+        for mode in MODES {
+            assert_eq!(auto(mode, 200_000, 250_000), Full, "{mode:?} at");
+            assert_eq!(auto(mode, 250_000, 200_000), Full, "{mode:?} at");
+            assert_eq!(auto(mode, 200_000, 250_001), above(mode), "{mode:?} above");
+            assert_eq!(auto(mode, 250_001, 200_000), above(mode), "{mode:?} above");
+            assert_eq!(auto(mode, 5_000, 6_000), Full, "{mode:?} 30M");
+            assert_eq!(auto(mode, 0, usize::MAX), Full, "{mode:?} empty");
         }
+        // Local just above: never anchored under Auto.
+        assert_eq!(auto(Mode::Local, 200_000, 250_001), Full);
     }
 
     #[test]
-    fn auto_never_anchors_local_or_semiglobal() {
-        for mode in [Mode::Local, Mode::SemiGlobal] {
-            assert!(!auto_anchors(mode, 200_000, 250_001), "{mode:?}");
-            assert!(!auto_anchors(mode, usize::MAX, usize::MAX), "{mode:?}");
+    fn off_and_force_ignore_size() {
+        for mode in MODES {
+            for (m, n) in [(1, 1), (200_000, 250_001), (usize::MAX, usize::MAX)] {
+                let d = |p| anchor_decision(p, mode, m, n, AUTO_ANCHOR_CELLS);
+                assert_eq!(d(Off), Full, "{mode:?}");
+                assert_eq!(d(Force), Anchor, "{mode:?}");
+            }
         }
-        // SemiGlobal above the threshold is the unsupported-mode case;
-        // Local is not.
-        assert!(auto_exceeds(200_000, 250_001));
-        assert!(!auto_exceeds(200_000, 250_000));
     }
 
+    /// `m * n` beyond `usize` (and `u64`) must not wrap. The smallest `n`
+    /// with `usize::MAX * n` above the threshold is derived from the
+    /// threshold, so this holds for any pointer width.
     #[test]
-    fn auto_anchors_no_overflow() {
-        // usize::MAX^2 overflows u64 (and usize) but not u128.
-        assert!(auto_anchors(Mode::Global, usize::MAX, usize::MAX));
-        assert!(auto_anchors(Mode::Lcs, usize::MAX, 2));
-        assert!(auto_exceeds(usize::MAX, usize::MAX));
-        assert!(!auto_anchors(Mode::Global, usize::MAX, 0));
+    fn auto_decision_no_overflow() {
+        let n_above = (AUTO_ANCHOR_CELLS / usize::MAX as u128 + 1) as usize;
+        let n_at = n_above - 1;
+        for mode in MODES {
+            assert_eq!(auto(mode, usize::MAX, usize::MAX), above(mode), "{mode:?}");
+            assert_eq!(auto(mode, usize::MAX, n_above), above(mode), "{mode:?}");
+            if (usize::MAX as u128) * (n_at as u128) <= AUTO_ANCHOR_CELLS {
+                assert_eq!(auto(mode, usize::MAX, n_at), Full, "{mode:?}");
+            }
+            assert_eq!(auto(mode, usize::MAX, 0), Full, "{mode:?}");
+        }
+    }
+
+    /// The threshold argument is what the test hook overrides.
+    #[test]
+    fn threshold_argument_is_used() {
+        for mode in MODES {
+            assert_eq!(anchor_decision(Auto, mode, 10, 10, 99), above(mode));
+            assert_eq!(anchor_decision(Auto, mode, 10, 10, 100), Full);
+        }
     }
 }

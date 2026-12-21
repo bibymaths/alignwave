@@ -19,10 +19,10 @@ mod support;
 pub use blocks::{conserved_blocks, Block};
 pub use compare::compare_methods;
 pub use substitution::substitution_counts;
+pub use support::{residue_support, SupportReport, SupportRow, LOCAL_SUPPORT_EXACT_CELLS};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub use support::residue_support_with_limit;
-pub use support::{residue_support, SupportReport, SupportRow, LOCAL_SUPPORT_EXACT_CELLS};
+pub use support::{residue_support_traced, residue_support_with_limit, SupportTrace};
 
 use crate::align::PairwiseResult;
 use crate::dp::Op;

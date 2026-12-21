@@ -40,8 +40,12 @@ Run:
 
 - Command: `cargo bench -p alignwave-core --features awry --bench fm` (the bench needs the `awry`
   feature and is native only)
-- Commit: library code at `6a4c6b9` (`6a4c6b9e9d88e4554ef510faa90761fa8cf9a5f5`); the harness
-  `benches/fm.rs` is the one added in the commit that added this run, with no library changes
+- Commit: run on a checkout of `6a4c6b9` (`6a4c6b9e9d88e4554ef510faa90761fa8cf9a5f5`) with three
+  uncommitted additions: `crates/alignwave-core/benches/fm.rs`, its `[[bench]]` entry and the
+  `sview-fmindex` dev-dependency in `crates/alignwave-core/Cargo.toml`, and the matching
+  `Cargo.lock` entries. Those files were committed unchanged in `aeee672` ("docs: benchmark
+  numbers only with recorded runs") and are unchanged since, so the run reproduces at `aeee672`
+  or later commits that leave them and the seed index code as they are.
 - Date: 2026-12-21
 - CPU: AMD EPYC 7451 24-Core Processor (one thread)
 - OS: Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic

@@ -810,6 +810,52 @@ fn large_inputs_auto_policy() {
     }
 }
 
+/// The Auto decision end to end, above a lowered threshold (test hook), so
+/// the inputs stay small: SemiGlobal runs the full DP with warning
+/// `"anchoring_unsupported_mode"`, Global and Lcs anchor, Local does not.
+/// At the threshold nothing anchors and nothing warns.
+#[test]
+fn auto_above_threshold_per_mode() {
+    use alignwave_core::align::align_with_auto_threshold;
+    let (a, b) = core_with_insertions(17, Some(60));
+    let cells = (a.seq.len() * b.seq.len()) as u128;
+    for mode in [Mode::Global, Mode::Local, Mode::SemiGlobal, Mode::Lcs] {
+        let o = opts(Alphabet::Dna, mode, AnchorPolicy::Auto);
+        let off = run(&a, &b, &opts(Alphabet::Dna, mode, AnchorPolicy::Off));
+
+        let rc = Recording::default();
+        let at =
+            align_with_auto_threshold(&a, &b, &o, &rc.store_for(), &NoProgress, cells).unwrap();
+        assert!(at.warnings.is_empty(), "{mode:?} at: {:?}", at.warnings);
+        assert_eq!((at.score, &at.path), (off.score, &off.path), "{mode:?} at");
+
+        let rc = Recording::default();
+        let r =
+            align_with_auto_threshold(&a, &b, &o, &rc.store_for(), &NoProgress, cells - 1).unwrap();
+        match mode {
+            Mode::SemiGlobal => {
+                let w = r
+                    .warnings
+                    .iter()
+                    .find(|w| w.code == "anchoring_unsupported_mode")
+                    .expect("unsupported-mode warning");
+                assert!(w.message.contains("semiglobal"), "{}", w.message);
+                assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+                assert_eq!((r.score, &r.path), (off.score, &off.path));
+                assert_eq!(rc.ids(), vec![r.run_id.clone()], "one full DP");
+            }
+            Mode::Local => {
+                assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+                assert_eq!((r.score, &r.path), (off.score, &off.path));
+            }
+            Mode::Global | Mode::Lcs => {
+                assert!(has_warning(&r, "anchored_alignment"), "{mode:?}");
+                assert!(!r.windows.is_empty(), "{mode:?}");
+            }
+        }
+    }
+}
+
 /// Local with Auto never anchors, whatever the size; Force does.
 #[test]
 fn local_anchors_only_with_force() {

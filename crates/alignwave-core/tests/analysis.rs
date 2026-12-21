@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use alignwave_core::analysis::{residue_support_traced, SupportTrace};
 use alignwave_core::dp::reference;
 use alignwave_core::*;
 
@@ -402,28 +403,10 @@ fn strong_block_uses_python_thresholds() {
 
 // ---------- exact local_support ----------
 
-/// A checkpoint store shared between the run and `residue_support`, counting
-/// `bottom` reads per tile (a tile recompute reads the bottom of the tile
-/// above once, so a tile recomputed twice shows up as two reads).
+/// A checkpoint store shared between the run and `residue_support`.
 #[derive(Default)]
 struct Counting {
     inner: MemStore,
-    bottoms: std::sync::Mutex<std::collections::HashMap<(usize, usize), usize>>,
-}
-
-impl Counting {
-    fn reset(&self) {
-        self.bottoms.lock().unwrap().clear();
-    }
-    fn max_bottom_reads(&self) -> usize {
-        self.bottoms
-            .lock()
-            .unwrap()
-            .values()
-            .copied()
-            .max()
-            .unwrap_or(0)
-    }
 }
 
 impl CheckpointStore for Counting {
@@ -431,7 +414,6 @@ impl CheckpointStore for Counting {
         self.inner.put(t, r)
     }
     fn bottom(&self, ti: usize, tj: usize) -> Result<Boundary> {
-        *self.bottoms.lock().unwrap().entry((ti, tj)).or_default() += 1;
         self.inner.bottom(ti, tj)
     }
     fn right(&self, ti: usize, tj: usize) -> Result<Boundary> {
@@ -542,6 +524,14 @@ fn assert_rows_match(rows: &[SupportRow], want: &[f64], what: &str) {
     }
 }
 
+/// Every recomputed tile is recomputed exactly once (tile row 0 included).
+fn assert_once_per_tile(tr: &SupportTrace, what: &str) {
+    let mut seen = std::collections::HashSet::new();
+    for t in &tr.tiles {
+        assert!(seen.insert(*t), "{what}: tile {t:?} recomputed twice");
+    }
+}
+
 /// Random small pairs in every mode, with the run's store (playback on,
 /// several tile sizes so windows cross tiles) and with no store (playback
 /// off: Hirschberg for Global, a re-run forward pass otherwise).
@@ -570,21 +560,26 @@ fn local_support_exact_with_and_without_store() {
             o.playback = true;
             let (r, store) = run_keep(&a, &b, &o);
             let want = brute_local_support(&r, m, n, &full_h(&r, &a.seq, &b.seq, &o), w);
-            store.reset();
-            let rep = residue_support(&r, &a.seq, &b.seq, &o, Some(&*store), w).unwrap();
+            let (rep, tr) =
+                residue_support_traced(&r, &a.seq, &b.seq, &o, Some(&*store), w).unwrap();
             assert!(rep.warnings.is_empty(), "{what}: {:?}", rep.warnings);
             assert_rows_match(&rep.rows, &want, &format!("{what} store"));
             assert!(
-                store.max_bottom_reads() <= 1,
-                "{what}: a tile was recomputed more than once"
+                tr.used_store || r.path.ops.is_empty(),
+                "{what}: store not used"
             );
+            assert_once_per_tile(&tr, &what);
+            let plain = residue_support(&r, &a.seq, &b.seq, &o, Some(&*store), w).unwrap();
+            assert_rows_match(&plain.rows, &want, &format!("{what} untraced"));
 
             o.playback = false;
             let r2 = run(&a, &b, &o);
             assert_eq!((r2.score, &r2.path), (r.score, &r.path), "{what}");
-            let rep = residue_support(&r2, &a.seq, &b.seq, &o, None, w).unwrap();
+            let (rep, tr) = residue_support_traced(&r2, &a.seq, &b.seq, &o, None, w).unwrap();
             assert!(rep.warnings.is_empty(), "{what}");
             assert_rows_match(&rep.rows, &want, &format!("{what} no store"));
+            assert!(!tr.used_store, "{what}");
+            assert_once_per_tile(&tr, &what);
         }
     }
 }
@@ -630,8 +625,19 @@ fn local_support_exact_for_anchored_results() {
                 assert!(rep.warnings.is_empty(), "{what}");
                 assert_rows_match(&rep.rows, &want, &what);
                 if playback {
-                    let rep = residue_support(&r, &a.seq, &b.seq, &o, Some(&*store), w).unwrap();
+                    let (rep, tr) =
+                        residue_support_traced(&r, &a.seq, &b.seq, &o, Some(&*store), w).unwrap();
                     assert_rows_match(&rep.rows, &want, &format!("{what} window store"));
+                    assert!(!tr.used_store, "{what}: window store used");
+                    // Anchored is also recognised by its windows alone.
+                    let mut bare = r.clone();
+                    bare.warnings.retain(|x| x.code != "anchored_alignment");
+                    assert!(!bare.windows.is_empty());
+                    let (rep, tr) =
+                        residue_support_traced(&bare, &a.seq, &b.seq, &o, Some(&*store), w)
+                            .unwrap();
+                    assert_rows_match(&rep.rows, &want, &format!("{what} windows only"));
+                    assert!(!tr.used_store, "{what}: window store used (no warning)");
                 }
             }
         }
@@ -757,4 +763,61 @@ fn residue_support_rejects_mismatched_sequences() {
     let o = PairwiseOptions::defaults(Alphabet::Protein, Mode::Global);
     let e = residue_support(&r, b"ACD", b"ACDEF", &o, None, 2).unwrap_err();
     assert!(matches!(e, AwError::InvalidInput(_)), "{e}");
+}
+
+/// A store from a run with another tile size does not match the grid: it is
+/// not used, the forward pass is re-run and the values stay exact.
+#[test]
+fn local_support_ignores_store_of_another_grid() {
+    let mut next = lcg(13);
+    let a = rec("a", &random_seq(b"ARNDCQEGHILKMFPSTWYV", 37, &mut next));
+    let b = rec("b", &random_seq(b"ARNDCQEGHILKMFPSTWYV", 29, &mut next));
+    for mode in [Mode::Global, Mode::Local, Mode::SemiGlobal, Mode::Lcs] {
+        let mut o = PairwiseOptions::defaults(Alphabet::Protein, mode);
+        o.anchoring = AnchorPolicy::Off;
+        for (run_tile, asked_tile) in [(5, 8), (8, 5), (16, 3), (4, 256)] {
+            o.tile = run_tile;
+            let (r, store) = run_keep(&a, &b, &o);
+            let want = brute_local_support(&r, 37, 29, &full_h(&r, &a.seq, &b.seq, &o), 2);
+            let mut asked = o.clone();
+            asked.tile = asked_tile;
+            let (rep, tr) =
+                residue_support_traced(&r, &a.seq, &b.seq, &asked, Some(&*store), 2).unwrap();
+            let what = format!("{mode:?} run tile {run_tile}, asked {asked_tile}");
+            assert!(!tr.used_store, "{what}: mismatched store used");
+            assert_rows_match(&rep.rows, &want, &what);
+            // The matching grid uses the store.
+            let (_, tr) = residue_support_traced(&r, &a.seq, &b.seq, &o, Some(&*store), 2).unwrap();
+            assert!(
+                tr.used_store || r.path.ops.is_empty(),
+                "{what}: matching store unused"
+            );
+        }
+    }
+}
+
+/// A recorded kernel that cannot run here: without a store the re-run uses
+/// the best available kernel (all are bit-exact); with the run's store the
+/// recorded kernel is required, so it is an error.
+#[test]
+fn local_support_kernel_fallback_only_without_store() {
+    let Some(missing) = [KernelKind::Avx2, KernelKind::Neon, KernelKind::Simd128]
+        .into_iter()
+        .find(|k| !k.is_available())
+    else {
+        return; // every kernel runs here
+    };
+    let mut next = lcg(17);
+    let a = rec("a", &random_seq(b"ACGT", 30, &mut next));
+    let b = rec("b", &random_seq(b"ACGT", 26, &mut next));
+    let mut o = PairwiseOptions::defaults(Alphabet::Dna, Mode::Local);
+    o.anchoring = AnchorPolicy::Off;
+    o.tile = 7;
+    let (mut r, store) = run_keep(&a, &b, &o);
+    let want = brute_local_support(&r, 30, 26, &full_h(&r, &a.seq, &b.seq, &o), 3);
+    r.kernel = missing;
+    let rep = residue_support(&r, &a.seq, &b.seq, &o, None, 3).unwrap();
+    assert_rows_match(&rep.rows, &want, "fallback kernel");
+    let e = residue_support(&r, &a.seq, &b.seq, &o, Some(&*store), 3).unwrap_err();
+    assert!(matches!(e, AwError::Unsupported(_)), "{e}");
 }

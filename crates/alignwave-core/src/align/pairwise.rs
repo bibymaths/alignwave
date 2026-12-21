@@ -1,7 +1,8 @@
 //! [`align`]: one pair, any mode.
 
 use super::anchor::{
-    auto_anchors, auto_exceeds, check_anchorable, try_anchored, Anchored, WindowRun,
+    anchor_decision, check_anchorable, try_anchored, AnchorDecision, Anchored, WindowRun,
+    AUTO_ANCHOR_CELLS,
 };
 use super::hirschberg::{linear_global, LEAF_CELLS};
 use super::multi_local::{extra_hits, MAX_MULTI_HIT_CELLS};
@@ -207,26 +208,47 @@ pub fn align(
     store_for: &dyn Fn(&str) -> Result<Box<dyn CheckpointStore>>,
     progress: &dyn ProgressSink,
 ) -> Result<PairwiseResult> {
+    align_impl(a, b, opts, store_for, progress, AUTO_ANCHOR_CELLS)
+}
+
+/// [`align`] with `auto_threshold` in place of [`super::AUTO_ANCHOR_CELLS`],
+/// so tests can drive the `Auto` decision with small inputs.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn align_with_auto_threshold(
+    a: &SeqRecord,
+    b: &SeqRecord,
+    opts: &PairwiseOptions,
+    store_for: &dyn Fn(&str) -> Result<Box<dyn CheckpointStore>>,
+    progress: &dyn ProgressSink,
+    auto_threshold: u128,
+) -> Result<PairwiseResult> {
+    align_impl(a, b, opts, store_for, progress, auto_threshold)
+}
+
+fn align_impl(
+    a: &SeqRecord,
+    b: &SeqRecord,
+    opts: &PairwiseOptions,
+    store_for: &dyn Fn(&str) -> Result<Box<dyn CheckpointStore>>,
+    progress: &dyn ProgressSink,
+    auto_threshold: u128,
+) -> Result<PairwiseResult> {
     let prep = prepare(a, b, opts)?;
     let (m, n) = (a.seq.len(), b.seq.len());
     let mut warnings = Vec::new();
-    let attempt = match opts.anchoring {
-        AnchorPolicy::Off => false,
-        AnchorPolicy::Auto => {
-            if opts.mode == Mode::SemiGlobal && auto_exceeds(m, n) {
-                warnings.push(Warning {
-                    code: "anchoring_unsupported_mode",
-                    message: format!(
-                        "anchoring is not supported in semiglobal mode; the full {m} x {n} \
-                         DP ran"
-                    ),
-                });
-                false
-            } else {
-                auto_anchors(opts.mode, m, n)
-            }
+    let attempt = match anchor_decision(opts.anchoring, opts.mode, m, n, auto_threshold) {
+        AnchorDecision::Anchor => true,
+        AnchorDecision::Full => false,
+        AnchorDecision::FullUnsupportedWarning => {
+            warnings.push(Warning {
+                code: "anchoring_unsupported_mode",
+                message: format!(
+                    "anchoring is not supported in semiglobal mode; the full {m} x {n} DP ran"
+                ),
+            });
+            false
         }
-        AnchorPolicy::Force => true,
     };
     if attempt {
         check_anchorable(opts)?;

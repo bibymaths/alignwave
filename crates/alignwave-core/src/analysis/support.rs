@@ -7,8 +7,8 @@ use super::columns;
 use crate::align::{PairwiseOptions, PairwiseResult};
 use crate::dp::types::gap_cost;
 use crate::dp::{
-    recompute_tile, run_forward, CellScorer, CheckpointStore, DpProblem, ForwardSummary, LcsScorer,
-    MemStore, Mode, Op, ResidueScorer, TileGrid,
+    recompute_tile, run_forward, CellScorer, CheckpointStore, DpProblem, ForwardSummary,
+    KernelKind, LcsScorer, MemStore, Mode, Op, ResidueScorer, TileGrid,
 };
 use crate::progress::NoProgress;
 use crate::scoring::{from_units, GapModel, SCALE};
@@ -93,13 +93,23 @@ pub struct SupportReport {
 ///   - With `store` (a run with `playback == true` that was not anchored),
 ///     the tiles intersecting the windows are recomputed from the stored
 ///     boundaries ([`recompute_tile`]) with the kernel the run recorded
-///     (`r.kernel`).
+///     (`r.kernel`; an error if it cannot run here).
 ///   - Without one (`playback == false`, Global's linear-space Hirschberg
 ///     run, or any anchored result), the full DP of `r.mode` is re-run into
 ///     a [`MemStore`] with the same options and the tiles are recomputed
-///     from that. For an anchored result this is the full unanchored DP, the
-///     matrix Python would have had, and a `store` passed for it (a window's
-///     store) is ignored.
+///     from that, with `r.kernel`, or the best kernel available here if
+///     `r.kernel` is not (all kernels are bit-exact). For an anchored
+///     result this is the full unanchored DP, the matrix Python would have
+///     had.
+///   - A `store` is not used, and the forward pass is re-run instead, when
+///     `r` is anchored (warning `"anchored_alignment"` or non-empty
+///     [`PairwiseResult::windows`]; a window's store does not cover the
+///     full matrix), or when the store does not match the grid
+///     `TileGrid { m, n, tile: opts.tile }` (its first or last tile is
+///     missing or has boundaries of the wrong length).
+///   - Re-forward memory: the [`MemStore`] holds every tile's boundaries,
+///     about `O(m * n / tile)` cells (H/E/F of each tile's bottom row and
+///     right column), plus the map from tiles to the windows they serve.
 ///   - Each tile is recomputed at most once per call and only one
 ///     recomputed tile is held at a time.
 ///   - When `m * n > LOCAL_SUPPORT_EXACT_CELLS` (1e9) nothing is recomputed:
@@ -117,8 +127,8 @@ pub struct SupportReport {
 ///   distance to the nearest gap column.
 ///
 /// Errors: [`AwError::InvalidInput`] when `r`'s path does not fit in
-/// `a.len() x b.len()`; engine and store errors from the recompute (for
-/// example a `store` whose grid does not match `opts.tile`) unchanged.
+/// `a.len() x b.len()`; engine and store errors from the recompute
+/// unchanged.
 pub fn residue_support(
     r: &PairwiseResult,
     a: &[u8],
@@ -127,7 +137,16 @@ pub fn residue_support(
     store: Option<&dyn CheckpointStore>,
     window: usize,
 ) -> Result<SupportReport> {
-    support(r, a, b, opts, store, window, LOCAL_SUPPORT_EXACT_CELLS)
+    support(
+        r,
+        a,
+        b,
+        opts,
+        store,
+        window,
+        LOCAL_SUPPORT_EXACT_CELLS,
+        &mut Trace::default(),
+    )
 }
 
 /// [`residue_support`] with `limit` in place of
@@ -143,7 +162,57 @@ pub fn residue_support_with_limit(
     window: usize,
     limit: u128,
 ) -> Result<SupportReport> {
-    support(r, a, b, opts, store, window, limit)
+    support(r, a, b, opts, store, window, limit, &mut Trace::default())
+}
+
+/// How [`residue_support`] got its H values, for tests.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SupportTrace {
+    /// Every `recompute_tile` call, in order.
+    pub tiles: Vec<(usize, usize)>,
+    /// Whether the caller's store was used (otherwise the forward pass was
+    /// re-run, or nothing was recomputed).
+    pub used_store: bool,
+}
+
+/// [`residue_support`] plus a [`SupportTrace`].
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn residue_support_traced(
+    r: &PairwiseResult,
+    a: &[u8],
+    b: &[u8],
+    opts: &PairwiseOptions,
+    store: Option<&dyn CheckpointStore>,
+    window: usize,
+) -> Result<(SupportReport, SupportTrace)> {
+    let mut t = Trace::default();
+    let rep = support(
+        r,
+        a,
+        b,
+        opts,
+        store,
+        window,
+        LOCAL_SUPPORT_EXACT_CELLS,
+        &mut t,
+    )?;
+    Ok((
+        rep,
+        SupportTrace {
+            tiles: t.tiles,
+            used_store: t.used_store,
+        },
+    ))
+}
+
+/// Internal record behind [`SupportTrace`].
+#[derive(Default)]
+struct Trace {
+    tiles: Vec<(usize, usize)>,
+    used_store: bool,
 }
 
 /// The window of one residue: inclusive DP-cell ranges `rows x cols`,
@@ -155,6 +224,7 @@ struct Query {
     full_row: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn support(
     r: &PairwiseResult,
     a: &[u8],
@@ -163,8 +233,10 @@ fn support(
     store: Option<&dyn CheckpointStore>,
     window: usize,
     limit: u128,
+    trace: &mut Trace,
 ) -> Result<SupportReport> {
-    if r.path.end.0 > a.len() || r.path.end.1 > b.len() || r.path.start > r.path.end {
+    let (start, end) = (r.path.start, r.path.end);
+    if end.0 > a.len() || end.1 > b.len() || start.0 > end.0 || start.1 > end.1 {
         return Err(AwError::InvalidInput(format!(
             "the result's path ends at {:?}, outside the {} x {} sequences given",
             r.path.end,
@@ -270,11 +342,14 @@ fn support(
                 }
             }
         };
-        let (a, b) = (k.saturating_sub(w), (k + w + 1).min(cols.len()));
+        let (a, b) = (
+            k.saturating_sub(w),
+            k.saturating_add(w).saturating_add(1).min(cols.len()),
+        );
         row.gap_proximity = gap_prefix[b] - gap_prefix[a];
     }
     if exact {
-        let best = window_maxima(r, a, b, opts, store, &queries)?;
+        let best = window_maxima(r, a, b, opts, store, &queries, trace)?;
         for (q, h) in queries.iter().zip(best) {
             rows[q.a_pos].local_support = from_units(i64::from(h));
         }
@@ -325,11 +400,32 @@ fn edge_h(mode: Mode, gaps: GapModel, k: usize) -> i32 {
     }
 }
 
+/// Whether `store` can serve `r`'s full DP on `grid`: `r` is not anchored
+/// (no `"anchored_alignment"` warning and no windows), and the store's first
+/// and last tiles exist with boundaries of the lengths `grid` gives them.
+/// Tile `(0, 0)` has height `min(tile, m)` and width `min(tile, n)`, so a
+/// store filled with another tile size fails the check unless both sizes
+/// cover the whole matrix in one tile, which is the same layout; the last
+/// tile catches a store of a smaller DP.
+fn usable_store(r: &PairwiseResult, store: &dyn CheckpointStore, grid: TileGrid) -> bool {
+    let anchored =
+        !r.windows.is_empty() || r.warnings.iter().any(|w| w.code == "anchored_alignment");
+    if anchored {
+        return false;
+    }
+    let fits = |ti: usize, tj: usize| {
+        let t = grid.coords(ti, tj);
+        matches!(store.bottom(ti, tj), Ok(b) if b.h.len() == t.width() + 1)
+            && matches!(store.right(ti, tj), Ok(rb) if rb.h.len() == t.height())
+    };
+    fits(0, 0) && fits(grid.tiles_r() - 1, grid.tiles_c() - 1)
+}
+
 /// Exact max of H over each query's window (internal units).
 ///
 /// Row 0 and column 0 come from [`edge_h`]. Interior cells come from
-/// recomputed tiles: `store` when given and `r` is not anchored, otherwise
-/// a forward pass re-run into a [`MemStore`]. Tiles are visited in
+/// recomputed tiles: `store` when [`usable_store`] accepts it, otherwise a
+/// forward pass re-run into a [`MemStore`]. Tiles are visited in
 /// `(ti, tj)` order, each recomputed once and dropped before the next.
 /// Full-row windows use per-row maxima, so their cost per tile does not
 /// depend on the tile width.
@@ -340,6 +436,7 @@ fn window_maxima(
     opts: &PairwiseOptions,
     store: Option<&dyn CheckpointStore>,
     qs: &[Query],
+    trace: &mut Trace,
 ) -> Result<Vec<i32>> {
     let (m, n) = (a.len(), b.len());
     let mut best: Vec<i32> = qs
@@ -409,25 +506,34 @@ fn window_maxima(
         rs = ResidueScorer::new(a, b, &opts.matrix);
         &rs
     };
+    let store = store.filter(|s| usable_store(r, *s, grid));
+    // A run's store is recomputed with the kernel that wrote it; a re-run
+    // may use any kernel (all are bit-exact).
+    let kernel = match store {
+        Some(_) => r.kernel.resolve()?,
+        None => r.kernel.resolve().or_else(|_| KernelKind::Auto.resolve())?,
+    };
     let p = DpProblem {
         mode: r.mode,
         gaps: r.gaps,
         scorer,
-        kernel: r.kernel.resolve()?,
+        kernel,
     };
-    let anchored = r.warnings.iter().any(|w| w.code == "anchored_alignment");
     let own;
     let (store, summary): (&dyn CheckpointStore, ForwardSummary) = match store {
-        Some(s) if !anchored => (
-            s,
-            ForwardSummary {
-                score: 0, // not read by recompute_tile
-                end: r.path.end,
-                grid,
-                kernel: p.kernel,
-            },
-        ),
-        _ => {
+        Some(s) => {
+            trace.used_store = true;
+            (
+                s,
+                ForwardSummary {
+                    score: 0, // not read by recompute_tile
+                    end: r.path.end,
+                    grid,
+                    kernel,
+                },
+            )
+        }
+        None => {
             own = MemStore::new();
             let s = run_forward(&p, grid, &own, &NoProgress)?;
             (&own, s)
@@ -445,6 +551,7 @@ fn window_maxima(
                 .collect()
         };
         for tj in tjs {
+            trace.tiles.push((ti, tj));
             let cells = recompute_tile(&p, &summary, store, ti, tj)?;
             let c = cells.coords;
             let width = c.width();
