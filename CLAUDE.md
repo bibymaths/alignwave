@@ -45,7 +45,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo test -p alignwave-core --test <name>        # e.g. fasta, scoring, kernel_scalar, engine_forward
 RUSTFLAGS="-C target-feature=+simd128" cargo build -p alignwave-wasm --target wasm32-unknown-unknown   # wasm only, as in CI: building core alongside would unify features and pull in rayon
-cargo check -p alignwave-core --target aarch64-unknown-linux-gnu --all-targets   # NEON compile check (runs on macos-14 CI)
+cargo check -p alignwave-core --target aarch64-unknown-linux-gnu --all-targets   # NEON compile check (the tests run on the macos-15 arm64 CI runner)
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner RUSTFLAGS="-C target-feature=+simd128" \
   cargo test -p alignwave-core --target wasm32-unknown-unknown --no-default-features --features std,wasm --test kernel_simd   # simd128 kernel in Node; needs wasm-bindgen-cli at the Cargo.lock version
 ```
