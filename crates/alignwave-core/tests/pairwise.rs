@@ -636,3 +636,142 @@ fn multi_hit_refuses_huge_matrices() {
     let e = align(&a, &b, &o, &MemStore::new(), &NoProgress).unwrap_err();
     assert!(matches!(e, AwError::InvalidInput(_)), "{e}");
 }
+
+// ---------- degenerate inputs through align() ----------
+
+const MODES: [Mode; 4] = [Mode::Global, Mode::Local, Mode::SemiGlobal, Mode::Lcs];
+
+fn assert_empty_stats(s: &AlignStats) {
+    assert_eq!(s.length, 0);
+    assert_eq!(
+        (s.identities, s.similarities, s.gaps, s.gap_opens),
+        (0, 0, 0, 0)
+    );
+    assert_eq!((s.identity_pct, s.similarity_pct), (0.0, 0.0));
+}
+
+#[test]
+fn local_nothing_positive() {
+    let (a, b) = (rec("w", b"W"), rec("c", b"C"));
+    for hits in [1, 3] {
+        let mut o = opts(Alphabet::Protein, Mode::Local);
+        o.local_hits = hits;
+        let r = run(&a, &b, &o);
+        assert_eq!(r.score, 0.0, "hits={hits}");
+        assert!(r.path.ops.is_empty(), "hits={hits}");
+        assert_eq!(r.path.start, r.path.end, "hits={hits}");
+        assert_eq!(r.path.end, (0, 0), "hits={hits}");
+        assert!(r.aligned_a.is_empty() && r.aligned_b.is_empty());
+        assert_empty_stats(&r.stats);
+        assert!(r.hits.is_empty(), "hits={hits}");
+    }
+}
+
+#[test]
+fn lcs_no_common_residue() {
+    let (a, b) = (rec("a", b"AAA"), rec("b", b"CC"));
+    let r = run(&a, &b, &opts(Alphabet::Dna, Mode::Lcs));
+    assert_eq!(r.score, 0.0);
+    assert!(
+        r.path.ops.iter().all(|&op| op != Op::Diag),
+        "{:?}",
+        r.path.ops
+    );
+    assert_eq!(r.path.ops.iter().filter(|&&op| op == Op::Up).count(), 3);
+    assert_eq!(r.path.ops.iter().filter(|&&op| op == Op::Left).count(), 2);
+    assert_eq!((r.path.start, r.path.end), ((0, 0), (3, 2)));
+    let ls = LcsScorer::new(&a.seq, &b.seq);
+    let (score, ops, start, end) =
+        reference::full_dp(Mode::Lcs, GapModel { open: 0, extend: 0 }, &ls);
+    assert_eq!(score, 0);
+    assert_eq!((r.path.start, r.path.end, &r.path.ops), (start, end, &ops));
+    assert_eq!(
+        (r.stats.length, r.stats.gaps, r.stats.identities),
+        (5, 5, 0)
+    );
+}
+
+#[test]
+fn one_by_one_every_mode() {
+    let m = SubstMatrix::builtin("EDNAFULL").unwrap();
+    let g = GapModel::new(-5.0, -1.0).unwrap();
+    for (x, y) in [(b"A", b"A"), (b"A", b"C")] {
+        let (a, b) = (rec("a", x), rec("b", y));
+        let is_match = x == y;
+        for mode in MODES {
+            let ctx = format!("{mode:?} {x:?} {y:?}");
+            let mut runs = vec![run(&a, &b, &opts(Alphabet::Dna, mode))];
+            if mode == Mode::Global {
+                let mut o = opts(Alphabet::Dna, mode);
+                o.playback = false;
+                runs.push(run(&a, &b, &o));
+            }
+            let (rscore, rops, rstart, rend) = if mode == Mode::Lcs {
+                let ls = LcsScorer::new(x, y);
+                reference::full_dp(mode, GapModel { open: 0, extend: 0 }, &ls)
+            } else {
+                let rs = ResidueScorer::new(x, y, &m);
+                reference::full_dp(mode, g, &rs)
+            };
+            for r in &runs {
+                assert_eq!(r.score * SCALE as f64, rscore as f64, "{ctx}");
+                assert_eq!(
+                    (r.path.start, r.path.end, &r.path.ops),
+                    (rstart, rend, &rops),
+                    "{ctx}"
+                );
+                match (mode, is_match) {
+                    (_, true) => {
+                        assert_eq!(r.path.ops, vec![Op::Diag], "{ctx}");
+                        assert_eq!(r.score, if mode == Mode::Lcs { 1.0 } else { 5.0 }, "{ctx}");
+                        assert_eq!(r.stats.identity_pct, 100.0, "{ctx}");
+                    }
+                    // A/C = -4 beats two gaps (-10).
+                    (Mode::Global, false) => {
+                        assert_eq!(r.path.ops, vec![Op::Diag], "{ctx}");
+                        assert_eq!(r.score, -4.0, "{ctx}");
+                        assert_eq!((r.stats.identities, r.stats.similarities), (0, 0), "{ctx}");
+                    }
+                    (Mode::Local | Mode::SemiGlobal, false) => {
+                        assert_eq!(r.score, 0.0, "{ctx}");
+                        assert!(r.path.ops.is_empty(), "{ctx}");
+                        assert_empty_stats(&r.stats);
+                    }
+                    (Mode::Lcs, false) => {
+                        assert_eq!(r.score, 0.0, "{ctx}");
+                        assert_eq!(r.path.ops.len(), 2, "{ctx}");
+                        assert!(!r.path.ops.contains(&Op::Diag), "{ctx}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn identical_sequences_score_is_sum_of_self_scores() {
+    for (name, alpha) in [("prot2", Alphabet::Protein), ("dna2", Alphabet::Dna)] {
+        let a = fixture(name);
+        for mode in MODES {
+            let o = opts(alpha, mode);
+            let r = run(&a, &a, &o);
+            let ctx = format!("{name} {mode:?}");
+            assert!(r.path.ops.iter().all(|&op| op == Op::Diag), "{ctx}");
+            assert_eq!(r.path.ops.len(), a.seq.len(), "{ctx}");
+            assert_eq!(r.stats.identity_pct, 100.0, "{ctx}");
+            let want = if mode == Mode::Lcs {
+                a.seq.len() as f64
+            } else {
+                let units: i64 = a.seq.iter().map(|&c| o.matrix.score(c, c) as i64).sum();
+                from_units(units)
+            };
+            assert_eq!(r.score, want, "{ctx}");
+        }
+    }
+}
+
+#[test]
+fn stage_and_limit_constants_at_crate_root() {
+    assert_eq!(alignwave_core::STAGE_HIRSCHBERG, "dp.hirschberg");
+    assert_eq!(alignwave_core::MAX_MULTI_HIT_CELLS, 25_000_000);
+}
