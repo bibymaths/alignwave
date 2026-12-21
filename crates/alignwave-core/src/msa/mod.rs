@@ -9,21 +9,33 @@
 //!   builders merging profiles along the tree ([`Builder`], [`MergeStep`]).
 //! - [`sp_score`] and [`best_of`]: sum-of-pairs score and the choice
 //!   between builder results.
+//! - [`refine`]: iterative refinement by random bipartition.
+//! - [`gap_search`]: the gap-penalty grid search ([`GapGrid`]).
+//! - [`consensus`] and [`conservation`]: per-column summaries.
+//! - [`run_msa`]: the whole pipeline ([`MsaOptions`], [`MsaResult`]).
 
+mod consensus;
 mod distance;
+mod driver;
 mod fft_banded;
+mod gapsearch;
 mod library;
 mod profile;
 mod progressive;
+mod refine;
 mod sp;
 mod steps;
 mod tree;
 
+pub use consensus::{consensus, conservation};
 pub use distance::{distance_matrix, STAGE_DISTANCES};
+pub use driver::{run_msa, MsaOptions, MsaResult, STAGE_CONSENSUS, STAGE_TREE};
 pub use fft_banded::{fft_band, fft_diagonal, residue_signal, FFT_HALF_WIDTH};
+pub use gapsearch::{gap_search, GapGrid, STAGE_GAP_SEARCH};
 pub use library::STAGE_LIBRARY_PAIRS;
 pub use profile::{Profile, ProfileScorer, GAP_SLOT, PROFILE_SLOTS};
 pub use progressive::{build, build_all, merge_msas, MSA_TILE};
+pub use refine::{refine, REFINE_WORKERS, STAGE_REFINE};
 pub use sp::sp_score;
 pub use steps::{best_of, Builder, MergeStep};
 pub use tree::{build_tree, Tree, TreeMethod, TreeNode};
