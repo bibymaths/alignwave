@@ -1,0 +1,28 @@
+---
+source: crates/alignwave-core/tests/formats.rs
+expression: "s(&|w| write_submission_xml(&info, w))"
+---
+<execution>
+  <commandLine>alignwave msa in.fa -o out</commandLine>
+  <userParameters class="linked-hash-map">
+    <entry><string>program</string><string>msalign-compatible-tool</string></entry>
+    <entry><string>version</string><string>1.0</string></entry>
+    <entry><string>guidetreeout</string><boolean>true</boolean></entry>
+    <entry><string>dismatout</string><boolean>true</boolean></entry>
+    <entry><string>dealign</string><boolean>false</boolean></entry>
+    <entry><string>mbed</string><boolean>true</boolean></entry>
+    <entry><string>mbediteration</string><boolean>true</boolean></entry>
+    <entry><string>iterations</string><int>3</int></entry>
+    <entry><string>outfmt</string><string>clustal_num</string></entry>
+    <entry><string>order</string><string>aligned</string></entry>
+    <entry><string>stype</string><string>protein</string></entry>
+    <entry><string>sequence</string><string>in.fa</string></entry>
+  </userParameters>
+  <outputLocation>file:out/result.awb</outputLocation>
+  <errorLocation>file:out/result.awb</errorLocation>
+  <toolId>msalign-compatible-tool</toolId>
+  <jobId>job-1</jobId>
+  <jobTitle></jobTitle>
+  <emailNotification>false</emailNotification>
+  <executionContext>local</executionContext>
+</execution>

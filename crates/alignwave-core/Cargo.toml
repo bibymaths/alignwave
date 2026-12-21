@@ -24,6 +24,7 @@ flate2 = "1"
 # docs/fmindex-choice.md.
 fm-index = "0.3.1"
 rustfft = { version = "6", default-features = false }
+serde_json = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 awry = { version = "0.3.1", optional = true }
@@ -39,6 +40,8 @@ alignwave-core = { path = ".", default-features = false, features = ["testing"] 
 # `tests/kernel_simd.rs` is built, under wasm-bindgen-test.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tempfile = "3"
+# Golden-file snapshots in tests/formats.rs (committed under tests/snapshots).
+insta = "1"
 # 1-thread pools in tests/msa_tree.rs (thread-count independence).
 rayon = "1"
 bio = "2"

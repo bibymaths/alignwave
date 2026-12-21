@@ -2,6 +2,7 @@
 //! tiled engine and (for tests) a full-matrix reference.
 
 pub mod engine;
+pub mod full;
 pub mod grid;
 pub mod kernel;
 pub mod mask;
@@ -17,6 +18,7 @@ pub mod reference;
 pub use engine::{
     left_for, recompute_tile, run_forward, run_forward_masked, top_for, DpProblem, ForwardSummary,
 };
+pub use full::{assemble_h, FullMatrix, FULL_MATRIX_MAX_CELLS};
 pub use grid::TileGrid;
 pub use kernel::{fill_tile, fill_tile_scalar, KernelKind};
 pub use mask::TileMask;

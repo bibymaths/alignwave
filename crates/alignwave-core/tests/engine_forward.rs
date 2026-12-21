@@ -327,8 +327,8 @@ fn dir_store_round_trip_matches_mem_store() {
             n: b.len(),
             tile: 37,
         };
-        assert!(run.join("t_0_0.bin").is_file());
-        assert!(run.join("t_5_4.bin").is_file());
+        assert!(run.join("t_0_0.awdp").is_file());
+        assert!(run.join("t_5_4.awdp").is_file());
         let mem = MemStore::new();
         let p = problem(mode, g, &s);
         let s_mem = run_forward(&p, grid, &mem, &NoProgress).unwrap();
@@ -386,19 +386,19 @@ fn corrupt_tile_file_is_store_error() {
         &NoProgress,
     )
     .unwrap();
-    let path = run.join("t_1_1.bin");
+    let path = run.join("t_1_1.awdp");
     // truncated
     let bytes = std::fs::read(&path).unwrap();
     std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
     match dir.bottom(1, 1) {
-        Err(AwError::Store(msg)) => assert!(msg.contains("t_1_1.bin"), "{msg}"),
+        Err(AwError::Store(msg)) => assert!(msg.contains("t_1_1.awdp"), "{msg}"),
         other => panic!("expected Store error, got {other:?}"),
     }
     // garbage
     std::fs::write(&path, b"not a tile").unwrap();
     assert!(matches!(dir.right(1, 1), Err(AwError::Store(_))));
     // a valid file for another tile under the wrong name
-    std::fs::copy(run.join("t_0_0.bin"), &path).unwrap();
+    std::fs::copy(run.join("t_0_0.awdp"), &path).unwrap();
     assert!(matches!(dir.best(1, 1), Err(AwError::Store(_))));
 }
 
@@ -476,7 +476,7 @@ fn dir_store_put_leaves_no_tmp_files() {
     let dir = DirStore::new(run.clone()).unwrap();
     let (t, r) = tiny_tile();
     dir.put(t, &r).unwrap();
-    assert_eq!(names(&run), vec!["t_0_0.bin".to_string()]);
+    assert_eq!(names(&run), vec!["t_0_0.awdp".to_string()]);
     assert_eq!(dir.best(0, 0).unwrap(), (7, 1, 1));
 }
 
@@ -487,14 +487,14 @@ fn dir_store_failed_write_leaves_no_tmp_or_partial_tile() {
     let dir = DirStore::new(run.clone()).unwrap();
     // A directory squats on the tile's final name, so the rename fails
     // deterministically (also as root) after the .tmp file was written.
-    let squat = run.join("t_0_0.bin");
+    let squat = run.join("t_0_0.awdp");
     std::fs::create_dir(&squat).unwrap();
     let (t, r) = tiny_tile();
     match dir.put(t, &r) {
-        Err(AwError::Store(msg)) => assert!(msg.contains("t_0_0.bin"), "{msg}"),
+        Err(AwError::Store(msg)) => assert!(msg.contains("t_0_0.awdp"), "{msg}"),
         other => panic!("expected Store error, got {other:?}"),
     }
-    assert_eq!(names(&run), vec!["t_0_0.bin".to_string()]);
+    assert_eq!(names(&run), vec!["t_0_0.awdp".to_string()]);
     assert!(squat.is_dir(), "no tile file may replace the squatter");
     assert_eq!(std::fs::read_dir(&squat).unwrap().count(), 0);
 }
@@ -506,13 +506,13 @@ fn dir_store_failed_tmp_create_writes_no_tile() {
     let dir = DirStore::new(run.clone()).unwrap();
     // A directory squats on the temp name, so creating the temp file fails
     // (also as root). Nothing may be written under the final tile name.
-    std::fs::create_dir(run.join("t_0_0.bin.tmp")).unwrap();
+    std::fs::create_dir(run.join("t_0_0.awdp.tmp")).unwrap();
     let (t, r) = tiny_tile();
     match dir.put(t, &r) {
-        Err(AwError::Store(msg)) => assert!(msg.contains("t_0_0.bin"), "{msg}"),
+        Err(AwError::Store(msg)) => assert!(msg.contains("t_0_0.awdp"), "{msg}"),
         other => panic!("expected Store error, got {other:?}"),
     }
-    assert!(!run.join("t_0_0.bin").exists());
+    assert!(!run.join("t_0_0.awdp").exists());
 }
 
 /// A store whose `put` fails on one tile, and that records every put.

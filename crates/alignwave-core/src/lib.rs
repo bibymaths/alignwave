@@ -25,8 +25,9 @@ pub use analysis::{
 pub use dp::{
     fill_tile, fill_tile_scalar, initial_left, initial_top, left_for, recompute_tile, run_forward,
     run_forward_masked, top_for, traceback, traceback_masked, Boundary, CellScorer,
-    CheckpointStore, DirStore, DpProblem, ForwardSummary, KernelKind, LcsScorer, MemStore, Mode,
-    Op, Path, ResidueScorer, TileCells, TileCoords, TileGrid, TileMask, TileResult, NEG_INF,
+    CheckpointStore, DirStore, DpProblem, ForwardSummary, FullMatrix, KernelKind, LcsScorer,
+    MemStore, Mode, Op, Path, ResidueScorer, TileCells, TileCoords, TileGrid, TileMask, TileResult,
+    NEG_INF,
 };
 pub use error::{AwError, Result, Warning};
 pub use io::{make_ids_unique, parse_fasta, read_fasta, SeqRecord};

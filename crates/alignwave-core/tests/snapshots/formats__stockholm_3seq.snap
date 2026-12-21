@@ -1,0 +1,11 @@
+---
+source: crates/alignwave-core/tests/formats.rs
+expression: out
+---
+# STOCKHOLM 1.0
+
+seq1          MKV-LAAGIVALLLAAGCSA
+seq2          MKVILAAGLVALL-AAGCTA
+seq3          MRV-LSAGIVGLLLAAG-SA
+#=GC seq_cons MKV-LAAGIVALLLAAGCSA
+//

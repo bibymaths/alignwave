@@ -1,0 +1,20 @@
+---
+source: crates/alignwave-core/tests/formats.rs
+expression: "s(&|w| write_clustal(&long_msa(), w, 60))"
+---
+CLUSTAL multiple sequence alignment by alignwave
+
+a                AEHLPSWAEHLPSWAEHLPSWAEHLPSWAEHLPSWAEHLPSWAEHLPSWAEHLPSWAEHL
+b                AFKPPT-EEINSSYDHHMRWWCGLLQVAAFKPPT-EEINSSYDHHMRWWCGLLQVAAFKP
+c                AGMSPVCHEKQWS-FLHNTAWDIPLRYEAGMSPVCHEKQWS-FLHNTAWDIPLRYEAGMS
+                 *   *   *   *   *   *   *   *   *   *   *   *   *   *   *   
+
+a                PSWAEHLPSWAEHLPSWAEHLPSWAEHLPSWAEHLPSWAEHLPSWAEHLPSWAEHLPSWA
+b                PT-EEINSSYDHHMRWWCGLLQVAAFKPPT-EEINSSYDHHMRWWCGLLQVAAFKPPT-E
+c                PVCHEKQWS-FLHNTAWDIPLRYEAGMSPVCHEKQWS-FLHNTAWDIPLRYEAGMSPVCH
+                 *   *   *   *   *   *   *   *   *   *   *   *   *   *   *   
+
+a                EHLPSWAEHL
+b                EINSSYDHHM
+c                EKQWS-FLHN
+                 *   *   *

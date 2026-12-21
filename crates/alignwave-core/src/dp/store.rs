@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::types::{Boundary, TileCoords, TileResult};
+use crate::io::dpbin::{read_tile_with_meta, write_tile, TileMeta};
 use crate::{AwError, Result};
 
 /// Per-tile checkpoint storage. Every failure is [`AwError::Store`].
@@ -20,6 +21,13 @@ pub trait CheckpointStore: Send + Sync {
     fn lod(&self, ti: usize, tj: usize) -> Result<Vec<i32>>;
     /// Best cell of tile `(ti, tj)` as `(score, i, j)` in global coordinates.
     fn best(&self, ti: usize, tj: usize) -> Result<(i32, usize, usize)>;
+    /// Tell the store which mode and gaps the following tiles belong to.
+    /// The forward pass calls this once before its first [`put`]; stores
+    /// that record run parameters ([`DirStore`], in the dpbin header) keep
+    /// them, others ignore it.
+    ///
+    /// [`put`]: CheckpointStore::put
+    fn set_meta(&self, _meta: TileMeta) {}
 }
 
 fn not_found(ti: usize, tj: usize) -> AwError {
@@ -63,11 +71,16 @@ impl CheckpointStore for MemStore {
     }
 }
 
-/// On-disk store: one file `t_<ti>_<tj>.bin` per tile in the run directory
-/// `root` (callers pass `<out>/dp/<run_id>`).
-#[derive(Debug, Clone)]
+/// On-disk store: one dpbin file `t_<ti>_<tj>.awdp` per tile (see
+/// [`crate::io::dpbin`]) in the run directory `root` (callers pass
+/// `<out>/dp/<run_id>`). The header records the mode and gaps given to
+/// [`CheckpointStore::set_meta`] (the forward pass does this), by default
+/// [`TileMeta::default`]. Tiles written before dpbin existed are not
+/// readable (they are a [`AwError::Store`] "bad magic").
+#[derive(Debug)]
 pub struct DirStore {
     root: PathBuf,
+    meta: Mutex<TileMeta>,
 }
 
 impl DirStore {
@@ -79,7 +92,10 @@ impl DirStore {
                 root.display()
             ))
         })?;
-        Ok(DirStore { root })
+        Ok(DirStore {
+            root,
+            meta: Mutex::new(TileMeta::default()),
+        })
     }
 
     /// The run directory.
@@ -88,7 +104,7 @@ impl DirStore {
     }
 
     fn path(&self, ti: usize, tj: usize) -> PathBuf {
-        self.root.join(format!("t_{ti}_{tj}.bin"))
+        self.root.join(format!("t_{ti}_{tj}.awdp"))
     }
 
     fn load(&self, ti: usize, tj: usize) -> Result<TileResult> {
@@ -108,8 +124,10 @@ impl DirStore {
                 )))
             }
         };
-        let (t, r) = codec::decode(&bytes)
-            .map_err(|msg| AwError::Store(format!("{}: {msg}", path.display())))?;
+        let (_, t, r) = read_tile_with_meta(&mut &bytes[..]).map_err(|e| match e {
+            AwError::Store(msg) => AwError::Store(format!("{}: {msg}", path.display())),
+            other => other,
+        })?;
         if (t.ti, t.tj) != (ti, tj) {
             return Err(AwError::Store(format!(
                 "{}: holds tile ({},{}), expected ({ti},{tj})",
@@ -130,18 +148,22 @@ impl CheckpointStore for DirStore {
         let mut tmp_name = path.as_os_str().to_owned();
         tmp_name.push(".tmp");
         let tmp = PathBuf::from(tmp_name);
-        let write = || -> std::io::Result<()> {
-            use std::io::Write;
+        let meta = *self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let write = || -> Result<()> {
             let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&codec::encode(t, r))?;
+            write_tile(&mut f, &meta, &t, r)?;
             f.sync_all()?;
-            std::fs::rename(&tmp, &path)
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
         };
         write().map_err(|e| {
             // Best effort; never mask the original error.
             let _ = std::fs::remove_file(&tmp);
             AwError::Store(format!("cannot write {}: {e}", path.display()))
         })
+    }
+    fn set_meta(&self, meta: TileMeta) {
+        *self.meta.lock().unwrap_or_else(|e| e.into_inner()) = meta;
     }
     fn bottom(&self, ti: usize, tj: usize) -> Result<Boundary> {
         self.load(ti, tj).map(|r| r.bottom)
@@ -154,130 +176,5 @@ impl CheckpointStore for DirStore {
     }
     fn best(&self, ti: usize, tj: usize) -> Result<(i32, usize, usize)> {
         self.load(ti, tj).map(|r| r.best)
-    }
-}
-
-/// Provisional tile encoding (Task 14 replaces it with the versioned dpbin
-/// format). Little-endian:
-///
-/// ```text
-/// b"AWT0"
-/// ti tj r0 r1 c0 c1            u64 x 6
-/// best.score i32, best.i u64, best.j u64
-/// bottom: len u64, h[len] e[len] f[len] i32
-/// right:  len u64, h[len] e[len] f[len] i32
-/// lod:    len u64, lod[len] i32
-/// ```
-mod codec {
-    use super::{Boundary, TileCoords, TileResult};
-
-    const MAGIC: &[u8; 4] = b"AWT0";
-
-    pub fn encode(t: TileCoords, r: &TileResult) -> Vec<u8> {
-        let mut out =
-            Vec::with_capacity(64 + 12 * (r.bottom.len() + r.right.len()) + 4 * r.lod.len());
-        out.extend_from_slice(MAGIC);
-        for v in [t.ti, t.tj, t.r0, t.r1, t.c0, t.c1] {
-            out.extend_from_slice(&(v as u64).to_le_bytes());
-        }
-        out.extend_from_slice(&r.best.0.to_le_bytes());
-        out.extend_from_slice(&(r.best.1 as u64).to_le_bytes());
-        out.extend_from_slice(&(r.best.2 as u64).to_le_bytes());
-        for b in [&r.bottom, &r.right] {
-            out.extend_from_slice(&(b.len() as u64).to_le_bytes());
-            for v in [&b.h, &b.e, &b.f] {
-                v.iter()
-                    .for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
-            }
-        }
-        out.extend_from_slice(&(r.lod.len() as u64).to_le_bytes());
-        r.lod
-            .iter()
-            .for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
-        out
-    }
-
-    struct Reader<'a> {
-        buf: &'a [u8],
-    }
-
-    impl Reader<'_> {
-        fn take(&mut self, n: usize) -> Result<&[u8], String> {
-            if self.buf.len() < n {
-                return Err("truncated tile file".into());
-            }
-            let (a, b) = self.buf.split_at(n);
-            self.buf = b;
-            Ok(a)
-        }
-        fn u64(&mut self) -> Result<u64, String> {
-            Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-        }
-        fn usize(&mut self) -> Result<usize, String> {
-            usize::try_from(self.u64()?).map_err(|_| "value out of range".to_string())
-        }
-        fn i32(&mut self) -> Result<i32, String> {
-            Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-        }
-        fn i32s(&mut self, len: usize) -> Result<Vec<i32>, String> {
-            let bytes = len
-                .checked_mul(4)
-                .ok_or_else(|| "length out of range".to_string())?;
-            let raw = self.take(bytes)?;
-            Ok(raw
-                .chunks_exact(4)
-                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
-                .collect())
-        }
-        fn boundary(&mut self) -> Result<Boundary, String> {
-            let len = self.usize()?;
-            Ok(Boundary {
-                h: self.i32s(len)?,
-                e: self.i32s(len)?,
-                f: self.i32s(len)?,
-            })
-        }
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<(TileCoords, TileResult), String> {
-        let mut rd = Reader { buf: bytes };
-        if rd.take(4)? != MAGIC {
-            return Err("not a tile file (bad magic)".into());
-        }
-        let t = TileCoords {
-            ti: rd.usize()?,
-            tj: rd.usize()?,
-            r0: rd.usize()?,
-            r1: rd.usize()?,
-            c0: rd.usize()?,
-            c1: rd.usize()?,
-        };
-        if t.r1 <= t.r0 || t.c1 <= t.c0 {
-            return Err(format!("bad tile coordinates {t:?}"));
-        }
-        let best = (rd.i32()?, rd.usize()?, rd.usize()?);
-        let bottom = rd.boundary()?;
-        let right = rd.boundary()?;
-        let lod_len = rd.usize()?;
-        let lod = rd.i32s(lod_len)?;
-        if !rd.buf.is_empty() {
-            return Err(format!("{} trailing bytes", rd.buf.len()));
-        }
-        if bottom.len() != t.width() + 1 || right.len() != t.height() {
-            return Err(format!(
-                "boundary lengths {}/{} do not match tile {t:?}",
-                bottom.len(),
-                right.len()
-            ));
-        }
-        Ok((
-            t,
-            TileResult {
-                bottom,
-                right,
-                best,
-                lod,
-            },
-        ))
     }
 }

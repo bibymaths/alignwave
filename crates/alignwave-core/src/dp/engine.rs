@@ -14,6 +14,7 @@ use super::tiebreak::better_end;
 use super::types::{
     initial_left, initial_top, Boundary, Mode, TileCells, TileCoords, TileResult, NEG_INF,
 };
+use crate::io::dpbin::TileMeta;
 use crate::progress::{ProgressEvent, ProgressSink};
 use crate::{AwError, GapModel, Result};
 
@@ -322,6 +323,10 @@ fn forward(
     }
     check_scorer(p, grid)?;
     check_mask(mask, grid)?;
+    store.set_meta(TileMeta {
+        mode: p.mode,
+        gaps: p.gaps,
+    });
 
     progress.event(ProgressEvent::StageStart {
         id: STAGE_FORWARD.into(),

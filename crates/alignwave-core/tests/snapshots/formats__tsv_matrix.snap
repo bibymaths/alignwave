@@ -1,0 +1,8 @@
+---
+source: crates/alignwave-core/tests/formats.rs
+expression: out
+---
+	seq1	seq2	seq3
+seq1	0	0.25	0.3333333333333333
+seq2	0.25	0	12.5
+seq3	0.3333333333333333	12.5	0
