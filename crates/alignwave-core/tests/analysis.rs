@@ -821,3 +821,49 @@ fn local_support_kernel_fallback_only_without_store() {
     let e = residue_support(&r, &a.seq, &b.seq, &o, Some(&*store), 3).unwrap_err();
     assert!(matches!(e, AwError::Unsupported(_)), "{e}");
 }
+
+/// Ruling R32: a store whose reads fail is an error, not a silent re-run.
+#[test]
+fn local_support_store_read_errors_propagate() {
+    struct Failing;
+    impl CheckpointStore for Failing {
+        fn put(&self, _: TileCoords, _: &TileResult) -> Result<()> {
+            Ok(())
+        }
+        fn bottom(&self, ti: usize, tj: usize) -> Result<Boundary> {
+            Err(AwError::Store(format!(
+                "disk gone reading bottom ({ti},{tj})"
+            )))
+        }
+        fn right(&self, ti: usize, tj: usize) -> Result<Boundary> {
+            Err(AwError::Store(format!(
+                "disk gone reading right ({ti},{tj})"
+            )))
+        }
+        fn lod(&self, _: usize, _: usize) -> Result<Vec<i32>> {
+            Err(AwError::Store("disk gone".into()))
+        }
+        fn best(&self, _: usize, _: usize) -> Result<(i32, usize, usize)> {
+            Err(AwError::Store("disk gone".into()))
+        }
+    }
+    let mut next = lcg(19);
+    let a = rec("a", &random_seq(b"ACGT", 30, &mut next));
+    let b = rec("b", &random_seq(b"ACGT", 25, &mut next));
+    for mode in [Mode::Global, Mode::Local, Mode::SemiGlobal, Mode::Lcs] {
+        let mut o = PairwiseOptions::defaults(Alphabet::Dna, mode);
+        o.anchoring = AnchorPolicy::Off;
+        o.tile = 8;
+        let r = run(&a, &b, &o);
+        if r.path.ops.is_empty() {
+            continue;
+        }
+        let e = residue_support(&r, &a.seq, &b.seq, &o, Some(&Failing), 2).unwrap_err();
+        assert!(
+            matches!(&e, AwError::Store(m) if m.contains("disk gone")),
+            "{mode:?}: {e}"
+        );
+        // Without a store the same result is fine.
+        assert!(residue_support(&r, &a.seq, &b.seq, &o, None, 2).is_ok());
+    }
+}

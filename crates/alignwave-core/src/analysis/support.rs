@@ -104,9 +104,10 @@ pub struct SupportReport {
 ///   - A `store` is not used, and the forward pass is re-run instead, when
 ///     `r` is anchored (warning `"anchored_alignment"` or non-empty
 ///     [`PairwiseResult::windows`]; a window's store does not cover the
-///     full matrix), or when the store does not match the grid
-///     `TileGrid { m, n, tile: opts.tile }` (its first or last tile is
-///     missing or has boundaries of the wrong length).
+///     full matrix), or when the store reads fine but does not match the
+///     grid `TileGrid { m, n, tile: opts.tile }` (its first or last tile
+///     has boundaries of the wrong length). A store read error is returned
+///     as `Err`, never replaced by a re-forward.
 ///   - Re-forward memory: the [`MemStore`] holds every tile's boundaries,
 ///     about `O(m * n / tile)` cells (H/E/F of each tile's bottom row and
 ///     right column), plus the map from tiles to the windows they serve.
@@ -127,8 +128,8 @@ pub struct SupportReport {
 ///   distance to the nearest gap column.
 ///
 /// Errors: [`AwError::InvalidInput`] when `r`'s path does not fit in
-/// `a.len() x b.len()`; engine and store errors from the recompute
-/// unchanged.
+/// `a.len() x b.len()`; store errors (from the grid check or the
+/// recompute) and engine errors unchanged.
 pub fn residue_support(
     r: &PairwiseResult,
     a: &[u8],
@@ -400,25 +401,32 @@ fn edge_h(mode: Mode, gaps: GapModel, k: usize) -> i32 {
     }
 }
 
-/// Whether `store` can serve `r`'s full DP on `grid`: `r` is not anchored
-/// (no `"anchored_alignment"` warning and no windows), and the store's first
-/// and last tiles exist with boundaries of the lengths `grid` gives them.
-/// Tile `(0, 0)` has height `min(tile, m)` and width `min(tile, n)`, so a
-/// store filled with another tile size fails the check unless both sizes
-/// cover the whole matrix in one tile, which is the same layout; the last
-/// tile catches a store of a smaller DP.
-fn usable_store(r: &PairwiseResult, store: &dyn CheckpointStore, grid: TileGrid) -> bool {
+/// Whether `store` can serve `r`'s full DP on `grid` (ruling R32: a read
+/// error is returned, never turned into a re-forward).
+///
+/// - `Ok(false)` without reading the store when `r` is anchored (an
+///   `"anchored_alignment"` warning or non-empty windows).
+/// - Tile `(0, 0)` is read first. Any read error is `Err`. Boundaries of
+///   other lengths than `grid` gives it (`min(tile, m)` rows,
+///   `min(tile, n)` columns) mean a store of another grid: `Ok(false)`. A
+///   different tile size always shows here unless both sizes cover the
+///   matrix in one tile, which is the same layout.
+/// - Then the last tile: a read error is `Err` (with a matching tile
+///   `(0, 0)` the layouts agree, so the tile should exist); other lengths
+///   mean a store of a larger DP: `Ok(false)`.
+fn usable_store(r: &PairwiseResult, store: &dyn CheckpointStore, grid: TileGrid) -> Result<bool> {
     let anchored =
         !r.windows.is_empty() || r.warnings.iter().any(|w| w.code == "anchored_alignment");
     if anchored {
-        return false;
+        return Ok(false);
     }
-    let fits = |ti: usize, tj: usize| {
+    let fits = |ti: usize, tj: usize| -> Result<bool> {
         let t = grid.coords(ti, tj);
-        matches!(store.bottom(ti, tj), Ok(b) if b.h.len() == t.width() + 1)
-            && matches!(store.right(ti, tj), Ok(rb) if rb.h.len() == t.height())
+        let bottom = store.bottom(ti, tj)?;
+        let right = store.right(ti, tj)?;
+        Ok(bottom.h.len() == t.width() + 1 && right.h.len() == t.height())
     };
-    fits(0, 0) && fits(grid.tiles_r() - 1, grid.tiles_c() - 1)
+    Ok(fits(0, 0)? && fits(grid.tiles_r() - 1, grid.tiles_c() - 1)?)
 }
 
 /// Exact max of H over each query's window (internal units).
@@ -506,7 +514,10 @@ fn window_maxima(
         rs = ResidueScorer::new(a, b, &opts.matrix);
         &rs
     };
-    let store = store.filter(|s| usable_store(r, *s, grid));
+    let store = match store {
+        Some(s) if usable_store(r, s, grid)? => Some(s),
+        _ => None,
+    };
     // A run's store is recomputed with the kernel that wrote it; a re-run
     // may use any kernel (all are bit-exact).
     let kernel = match store {
