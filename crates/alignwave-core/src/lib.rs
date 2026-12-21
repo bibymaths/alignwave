@@ -7,6 +7,7 @@ pub mod dp;
 pub mod error;
 pub mod io;
 pub mod msa;
+pub mod plots;
 pub mod progress;
 pub mod scoring;
 

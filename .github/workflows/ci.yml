@@ -41,6 +41,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+      # The release-only plot test (10 000 x 10 000 DP heatmap render time,
+      # ignored in debug builds).
+      - name: release plot tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --release -p alignwave-core --test plots
 
   wasm:
     runs-on: ubuntu-latest
@@ -69,11 +74,13 @@ jobs:
             exit 1
           fi
           cargo install wasm-bindgen-cli --version "$v" --locked
-      # The simd128 kernel equivalence tests, under wasm-bindgen-test in
-      # Node. Core alone without `native`, so rayon is not pulled in.
-      - name: simd128 kernel tests
+      # The simd128 kernel equivalence tests and the plot smoke test, under
+      # wasm-bindgen-test in Node. Core alone without `native`, so rayon is
+      # not pulled in.
+      - name: simd128 kernel and plot tests
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
         run: >
           cargo test -p alignwave-core --target wasm32-unknown-unknown
           --no-default-features --features std,wasm --test kernel_simd
+          --test plots_wasm

@@ -14,6 +14,9 @@ pub enum AwError {
     InvalidInput(String),
     Store(String),
     Unsupported(String),
+    /// A plot could not be rendered (charton, SVG parsing, PDF or PNG
+    /// conversion failed).
+    Plot(String),
 }
 
 pub type Result<T> = std::result::Result<T, AwError>;
@@ -26,6 +29,7 @@ impl fmt::Display for AwError {
             AwError::InvalidInput(m) => write!(f, "invalid input: {m}"),
             AwError::Store(m) => write!(f, "store error: {m}"),
             AwError::Unsupported(m) => write!(f, "unsupported: {m}"),
+            AwError::Plot(m) => write!(f, "plot error: {m}"),
         }
     }
 }
