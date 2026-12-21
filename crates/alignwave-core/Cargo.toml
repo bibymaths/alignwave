@@ -41,6 +41,9 @@ tempfile = "3"
 bio = "2"
 proptest = "1"
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+# Reference index in benches/fm.rs only (docs/fmindex-choice.md); not used by
+# the library.
+sview-fmindex = "=0.1.2"
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
@@ -48,3 +51,10 @@ wasm-bindgen-test = "0.3"
 [[bench]]
 name = "kernels"
 harness = false
+
+# Seed index comparison for docs/fmindex-choice.md (native only: awry does
+# not build for wasm32).
+[[bench]]
+name = "fm"
+harness = false
+required-features = ["awry"]

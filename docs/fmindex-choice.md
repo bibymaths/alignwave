@@ -6,11 +6,10 @@ Date: 2026-12-21. Decision: **`fm-index` 0.3.1** is the all-targets default (`Fm
 
 ## Setup
 
-- CPU: AMD EPYC 7451. OS kernel Linux 7.0.0-48-generic.
-- Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1.
 - Crate versions: `fm-index` 0.3.1 (with `vers-vecs` 1.10.2), `sview-fmindex` 0.1.2, `awry` 0.3.1
   (with `libsufr` 0.6.2), `criterion` 0.5.1.
-- The scratch crates lived outside the repo, in the session scratchpad, not in this repository.
+- The wasm32 build check in section 1 used one scratch crate per index crate, outside the repo.
+  The benchmark in section 2 is in the repo: `crates/alignwave-core/benches/fm.rs`.
 
 ## 1. Build check for `wasm32-unknown-unknown`
 
@@ -37,42 +36,61 @@ off by default, so neither the default builds nor CI are affected.
 
 ## 2. Benchmark: build + locate
 
-Release build, criterion 0.5 (`cargo bench --bench fm`). All three indexes were first checked against
-naive search: 300 10-mer patterns on a 200 kb random DNA text, 0 mismatches.
+Run:
 
-Each crate was set up as follows:
+- Command: `cargo bench -p alignwave-core --features awry --bench fm` (the bench needs the `awry`
+  feature and is native only)
+- Commit: library code at `6a4c6b9` (`6a4c6b9e9d88e4554ef510faa90761fa8cf9a5f5`); the harness
+  `benches/fm.rs` is the one added in the commit that added this run, with no library changes
+- Date: 2026-12-21
+- CPU: AMD EPYC 7451 24-Core Processor (one thread)
+- OS: Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic
+- Compiler: rustc 1.100.1 (20ddd0171 2026-11-25), release profile (bench defaults)
+- Harness: criterion 0.5.1
+- Load: no other benchmark or build running; 1-minute load average 3.64 at the start, 6.13 at
+  the end
 
-- `fm-index`: `FMIndexWithLocate<u8>`, suffix array sampling level 2. The text is remapped to a dense
-  alphabet `1..=sigma` with a `0` terminator, as `FmIndexSeed` does.
-- `sview-fmindex`: `FmIndexBuilder<u32, Block3<u64>>` for DNA and `Block5<u64>` for protein,
-  `EncodingTable::from_symbols_with_wildcard`. Each locate call includes `FmIndex::load` from the blob.
-- `awry`: `FmIndex::new` with default arguments (suffix array compression 8, default lookup table).
-  Build time includes writing the FASTA input and the intermediate suffix array file to a temporary
-  directory, because awry only builds from a file.
+Each crate is set up as follows:
+
+- `fm-index`: through `FmIndexSeed`, the shipped wrapper: `FMIndexWithLocate<u8>`, suffix array
+  sampling level 2, the text remapped to a dense alphabet `1..=sigma` with a `0` terminator.
+- `awry`: through `AwrySeed`, the shipped wrapper: `FmIndex::new` with default arguments (suffix
+  array compression 8, default lookup table). Build time includes writing the FASTA input and the
+  intermediate suffix array file to a temporary directory, because awry only builds from a file.
+  Locate includes `AwrySeed`'s check of every hit against the text.
+- `sview-fmindex` (not used by the library, a dev-dependency of the bench only):
+  `FmIndexBuilder<u32, Block3<u64>>` for DNA and `Block5<u64>` for protein,
+  `EncodingTable::from_symbols_with_wildcard`. Each locate call includes `FmIndex::load` from the
+  blob.
+
+The bench asserts that the three indexes find the same total number of hits for the DNA patterns.
+`FmIndexSeed` and `AwrySeed` are also checked against naive search in `tests/anchor.rs`.
+
+Each cell is criterion's point estimate followed by its 95% confidence interval, copied from the
+`time:` lines of the run's output.
 
 ### 5 Mb random DNA
 
 The text is 5,000,000 bases from a 64-bit LCG with seed 42. Locate runs 10,000 20-mers taken from the
-text. There were 10 samples per benchmark. Each cell is the criterion estimate followed by
-[lower bound, upper bound].
+text. 10 samples per benchmark, measurement time 20 s, warm-up 1 s.
 
 | Crate | build | locate (10k 20-mers) |
 |---|---|---|
-| `fm-index` | 1.300 s [1.249, 1.353] | 52.58 ms [52.52, 52.70] |
-| `sview-fmindex` | 1.101 s [1.097, 1.106] | 7.34 ms [7.33, 7.35] |
-| `awry` | 1.127 s [1.097, 1.159] | 32.27 ms [31.94, 32.57] |
+| `fm-index` | 1.2549 s [1.2508, 1.2588] | 54.671 ms [54.653, 54.720] |
+| `awry` | 1.1795 s [1.1406, 1.2240] | 33.321 ms [33.087, 33.517] |
+| `sview-fmindex` | 1.0486 s [1.0419, 1.0547] | 7.6618 ms [7.6405, 7.6815] |
 
 ### P00533 vs P08581
 
 The index is built on P08581 (1390 aa). Locate runs the k-mers of P00533 (1210 aa) the way `seeds()`
 does: k = min(8, m/12, n/12) = 8 and step k/2 = 4, which gives 301 k-mers. Each sample covers both
-build and all locates. There were 20 samples per benchmark.
+build and all locates. 20 samples per benchmark, criterion's default measurement and warm-up times.
 
 | Crate | build + locate |
 |---|---|
-| `fm-index` | 487.9 µs [487.6, 488.3] |
-| `sview-fmindex` | 164.8 µs [164.6, 164.9] |
-| `awry` | 83.5 ms [80.6, 87.3] |
+| `fm-index` | 508.56 µs [508.33, 508.85] |
+| `awry` | 89.246 ms [83.878, 95.658] |
+| `sview-fmindex` | 162.68 µs [162.55, 162.82] |
 
 Memory use was not measured.
 
@@ -85,10 +103,9 @@ Memory use was not measured.
   I/O and the suffix array partitions) dominates on protein-sized texts. It also has these limits:
   - It knows only `ACGT`/`N` and the 20 amino acids/`X`.
   - Its suffix array builder panicked on texts of 1–2 bases.
-  - It hung building a 64-byte text made of 1 base and 63 `N`. In release builds it was still
-    running when killed by 30 s and 60 s timeouts. In a debug test build (texts of 1–7 bases padded
-    with `N` to 64 bytes) it was still running after
-    4 minutes of CPU time, when I killed it.
+  - It hung building a 64-byte text made of 1 base and 63 `N`, and texts of 1–7 bases padded with
+    `N` to 64 bytes: in release and debug builds the build never finished and was killed. These
+    checks were made in a scratch crate and are not reproduced by a committed harness.
 
   `AwrySeed` works around these limits:
   - It remaps bytes outside the core alphabet to the ambiguity code.
