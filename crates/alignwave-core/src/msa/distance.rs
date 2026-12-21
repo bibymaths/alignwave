@@ -20,8 +20,9 @@ pub const STAGE_DISTANCES: &str = "distances";
 /// so upstream's "compared" is the alignment length.
 ///
 /// Each pair runs [`align()`] in [`Mode::Global`] with `playback = false`
-/// (linear-space Hirschberg, no checkpoint stores), anchoring `Auto` and the
-/// `Auto` kernel. An empty sequence is not aligned: its alignment is all
+/// (linear-space Hirschberg, no checkpoint stores), anchoring `Off` (so
+/// every pair is a full Hirschberg run, never anchored) and the `Auto`
+/// kernel. An empty sequence is not aligned: its alignment is all
 /// gaps, so the distance is 1 against a non-empty sequence and 0 against an
 /// empty one.
 ///
@@ -52,7 +53,7 @@ pub fn distance_matrix(
         tile: 256,
         kernel: KernelKind::Auto,
         playback: false,
-        anchoring: AnchorPolicy::Auto,
+        anchoring: AnchorPolicy::Off,
         local_hits: 1,
     };
     let pairs: Vec<(usize, usize)> = (0..n)
@@ -97,8 +98,8 @@ fn pair_distance(a: &SeqRecord, b: &SeqRecord, opts: &PairwiseOptions) -> Result
             1.0
         });
     }
-    // Hirschberg (Global, playback off) never asks for a store; an anchored
-    // run without playback does not either.
+    // Hirschberg (Global, playback off, anchoring off) never asks for a
+    // store.
     let store_for = |_: &str| -> Result<Box<dyn CheckpointStore>> { Ok(Box::new(MemStore::new())) };
     let r = align(a, b, opts, &store_for, &NoProgress)?;
     let s = r.stats;

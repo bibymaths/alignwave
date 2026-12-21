@@ -113,7 +113,18 @@ pub struct ProfileScorer<'a> {
 /// Row counts of a profile column (`frequency * nseq`, exact for any
 /// realistic `nseq`).
 fn counts(col: &[f32; PROFILE_SLOTS], nseq: usize) -> [i64; PROFILE_SLOTS] {
-    col.map(|f| (f as f64 * nseq as f64).round() as i64)
+    let c = col.map(|f| (f as f64 * nseq as f64).round() as i64);
+    debug_assert!(
+        col.iter()
+            .all(|&f| (f as f64 * nseq as f64 - (f as f64 * nseq as f64).round()).abs() < 1e-3),
+        "profile frequencies are not multiples of 1/nseq"
+    );
+    debug_assert_eq!(
+        c.iter().sum::<i64>(),
+        nseq as i64,
+        "profile column counts do not sum to nseq"
+    );
+    c
 }
 
 impl<'a> ProfileScorer<'a> {

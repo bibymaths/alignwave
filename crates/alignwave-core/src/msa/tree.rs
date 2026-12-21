@@ -37,8 +37,10 @@ impl Tree {
         self.nodes.len() - 1
     }
 
-    /// Internal nodes in post order (children before parents): the merge
-    /// order of progressive alignment.
+    /// Internal nodes with children before parents, in merge order (the
+    /// order [`build_tree`] created them, i.e. ascending node index). This is
+    /// a valid order for progressive alignment but not necessarily a DFS
+    /// post-order of the tree.
     pub fn merge_order(&self) -> Vec<usize> {
         (0..self.nodes.len())
             .filter(|&k| self.nodes[k].children.is_some())
@@ -108,7 +110,8 @@ fn push_label(out: &mut String, id: &str) {
 ///
 /// Returns a `Result` (the brief's signature returns `Tree`):
 /// `InvalidInput("msa needs at least 2 sequences")` with fewer than 2 taxa;
-/// [`AwError::InvalidInput`] for a non-square matrix or a non-finite entry.
+/// [`AwError::InvalidInput`] for a non-square matrix or a non-finite or
+/// negative entry (any entry, both triangles are checked).
 /// Only the upper triangle `d[i][j]`, `i < j`, is read.
 ///
 /// - [`TreeMethod::Upgma`]: repeatedly merges the closest pair of clusters
@@ -150,6 +153,11 @@ pub fn build_tree(d: &[Vec<f64>], method: TreeMethod) -> Result<Tree> {
         if let Some(j) = row.iter().position(|x| !x.is_finite()) {
             return Err(AwError::InvalidInput(format!(
                 "distance matrix entry ({i}, {j}) is not finite"
+            )));
+        }
+        if let Some(j) = row.iter().position(|&x| x < 0.0) {
+            return Err(AwError::InvalidInput(format!(
+                "distance matrix entry ({i}, {j}) is negative"
             )));
         }
     }

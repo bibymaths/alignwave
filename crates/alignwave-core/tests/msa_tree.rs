@@ -400,8 +400,8 @@ fn upgma_ties_merge_lowest_pair() {
     assert_eq!(t.nodes[6].children, Some((4, 5)));
 }
 
-/// The 5-taxon neighbour-joining example (taxa a..e = 0..4) used in the
-/// standard presentations of Saitou & Nei (1987); its tree is
+/// The 5-taxon neighbour-joining example (taxa a..e = 0..4): the standard
+/// textbook/Wikipedia example of the Saitou & Nei (1987) method; its tree is
 /// `((a:2,b:3):3,c:4,(d:2,e:1):2)`.
 const NJ_D: [[f64; 5]; 5] = [
     [0.0, 5.0, 9.0, 9.0, 8.0],
@@ -427,6 +427,15 @@ fn nj_saitou_nei_five_taxa() {
     assert_eq!(t.nodes[2].branch_len, 4.0);
     assert_eq!(t.nodes[3].branch_len, 2.0);
     assert_eq!(t.nodes[4].branch_len, 1.0);
+    // Internal edges: u = (a,b) to its parent is 3; the (d,e) edge of
+    // length 2 is split at the root into 1 + 1.
+    assert_eq!(t.nodes[5].branch_len, 3.0);
+    assert_eq!(t.nodes[6].children, Some((5, 2)));
+    assert_eq!(t.nodes[7].children, Some((3, 4)));
+    assert_eq!(t.nodes[8].children, Some((6, 7)));
+    assert_eq!(t.nodes[6].branch_len, 1.0);
+    assert_eq!(t.nodes[7].branch_len, 1.0);
+    assert_eq!(t.nodes[8].branch_len, 0.0);
     for n in &t.nodes {
         assert!(n.branch_len >= 0.0);
     }
@@ -503,4 +512,42 @@ fn trees_are_deterministic() {
         let b = build_tree(&d, method).unwrap();
         assert_eq!(a, b);
     }
+}
+
+#[test]
+fn build_tree_rejects_negative_distances() {
+    let d = vec![vec![0.0, -1.0], vec![-1.0, 0.0]];
+    for method in [TreeMethod::Upgma, TreeMethod::Nj] {
+        let m = invalid_input(build_tree(&d, method).unwrap_err());
+        assert!(m.contains("negative"), "{m}");
+    }
+    // A negative entry in the lower triangle only is rejected too.
+    let d = vec![vec![0.0, 1.0], vec![-1.0, 0.0]];
+    invalid_input(build_tree(&d, TreeMethod::Upgma).unwrap_err());
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn distance_matrix_is_independent_of_thread_count() {
+    let m = SubstMatrix::builtin("BLOSUM62").unwrap();
+    let g = GapModel::new(-5.0, -1.0).unwrap();
+    let s: Vec<SeqRecord> = [
+        &b"MKTAYIAKQRQISFVKSHFSRQ"[..],
+        b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ",
+        b"MKVLAAGIVGALLWQRSHFSRQLEE",
+        b"GLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQ",
+        b"MSHHWGYGKHNGPEHWHKDFPIAKGERQSPVDIDT",
+        b"KTAYIAKQRQISFV",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, q)| rec(&format!("s{i}"), q))
+    .collect();
+    let default = distance_matrix(&s, &m, g, &NoProgress).unwrap();
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| distance_matrix(&s, &m, g, &NoProgress).unwrap());
+    assert_eq!(one, default);
 }
