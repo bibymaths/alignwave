@@ -1,5 +1,8 @@
 # Output formats
 
+The files alignwave writes, alone or inside a result bundle (`.awb`, below).
+The [docs index](index.md) links the rest of the documentation.
+
 All writers live in `alignwave_core::io` and also build for wasm32. Text
 formats are UTF-8 with `\n` line ends. Reported scores are internal units / 4.
 
@@ -144,6 +147,16 @@ The layout of spec §7 (`docs/superpowers/specs/2026-12-21-alignwave-design.md`)
 written by `alignwave_core::bundle`. A bundle is a zip archive; `--outdir`
 writes the same tree unzipped (`write_outdir`), from the same file list, so
 both always hold the same paths and bytes.
+
+`viewer.html` and the manifest's `git_hash` come from the build of the
+writer, not from the run. The release CLI binaries and the release wheels
+write the web app page and the commit they were built from, and the browser
+app writes its own page. A writer built without the web app writes a stub page saying "web build
+missing". This happens with `cargo install alignwave-cli` from crates.io
+unless `ALIGNWAVE_WEB_DIST` is set (see [cli.md](cli.md)), and with a wheel
+built from the sdist. A writer built outside a git checkout records
+`git_hash: "unknown"` (the sdist, a crates.io build). Both bundles are
+otherwise complete and open like any other.
 
 Archive rules:
 
