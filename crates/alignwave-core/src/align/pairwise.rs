@@ -8,9 +8,10 @@ use super::hirschberg::{linear_global, LEAF_CELLS};
 use super::multi_local::{extra_hits, MAX_MULTI_HIT_CELLS};
 use super::stats::AlignStats;
 use super::AnchorPolicy;
+use crate::dp::types::LOD_MAX;
 use crate::dp::{
-    run_forward, traceback, CellScorer, CheckpointStore, DpProblem, KernelKind, LcsScorer, Mode,
-    Path, ResidueScorer, TileGrid,
+    run_forward, traceback, CellScorer, CheckpointStore, DpProblem, KernelKind, LcsScorer,
+    MemStore, Mode, Path, ResidueScorer, TileGrid,
 };
 use crate::progress::ProgressSink;
 use crate::{
@@ -32,9 +33,10 @@ pub struct PairwiseOptions {
     /// Requested kernel; resolved once per [`align`] call.
     pub kernel: KernelKind,
     /// Keep checkpoints (the tiled engine with `store`). `false` in
-    /// [`Mode::Global`] runs [`super::hirschberg`] in linear space instead,
-    /// with the identical alignment. Other modes always use the tiled
-    /// engine.
+    /// [`Mode::Global`] runs the tiled engine with a private in-memory store
+    /// when it fits [`NO_PLAYBACK_STORE_BUDGET`], and [`super::hirschberg`]
+    /// in linear space above it, both with the identical alignment. Other
+    /// modes always use the tiled engine with `store`.
     pub playback: bool,
     pub anchoring: AnchorPolicy,
     /// Number of local hits (default 1). Above 1 only in [`Mode::Local`];
@@ -68,6 +70,25 @@ impl PairwiseOptions {
 }
 
 const LCS_GAPS: GapModel = GapModel { open: 0, extend: 0 };
+
+/// In-memory checkpoint bytes a [`Mode::Global`] run without playback may
+/// hold (1 GiB): up to this [`mem_store_estimate`], [`align`] runs the
+/// parallel tiled engine with a private [`MemStore`]; above it the
+/// linear-space [`super::hirschberg`] path. Both give the same score and
+/// path.
+pub const NO_PLAYBACK_STORE_BUDGET: u64 = 1 << 30;
+
+/// Bytes a [`MemStore`] holds after a forward pass over `grid`: per tile
+/// its bottom row and right column (`2 * tile + 1` cells of H, E and F, 12
+/// bytes each), its LOD grid (at most 16 x 16 `i32`) and 128 bytes of map
+/// and vector overhead.
+pub fn mem_store_estimate(grid: TileGrid) -> u64 {
+    let t = grid.tile as u64;
+    let per_tile = (2 * t + 1) * 12 + (LOD_MAX * LOD_MAX * 4) as u64 + 128;
+    (grid.tiles_r() as u64)
+        .saturating_mul(grid.tiles_c() as u64)
+        .saturating_mul(per_tile)
+}
 
 /// Result of [`align`].
 #[derive(Debug, Clone)]
@@ -208,9 +229,12 @@ pub fn prepare(a: &SeqRecord, b: &SeqRecord, opts: &PairwiseOptions) -> Result<P
 /// run (a [`crate::MemStore`] or a [`crate::DirStore`] under
 /// `<out>/dp/<id>`, the caller's choice).
 /// - A full DP calls it once, with `id` = [`PairwiseResult::run_id`]. The
-///   exception is Mode::Global with `playback == false`: it runs
-///   [`super::hirschberg`] in linear space (progress stage
-///   [`super::STAGE_HIRSCHBERG`]) and never calls `store_for`.
+///   exception is Mode::Global with `playback == false`, which never calls
+///   `store_for`: when [`mem_store_estimate`] of its grid is at most
+///   [`NO_PLAYBACK_STORE_BUDGET`] it runs the tiled engine (in parallel)
+///   with a private [`MemStore`], otherwise [`super::hirschberg`] in linear
+///   space (progress stage [`super::STAGE_HIRSCHBERG`]). The alignment is
+///   the same either way.
 /// - An anchored run with playback calls it once per tiled window, with
 ///   `id = "<run_id>-w<k>"` (see [`super::WindowRun`]); without playback it
 ///   never calls it.
@@ -295,7 +319,14 @@ fn align_impl(
     };
 
     let id = run_id(opts.mode, a, b);
-    let (score, path) = if opts.mode == Mode::Global && !opts.playback {
+    let grid = TileGrid {
+        m,
+        n,
+        tile: opts.tile,
+    };
+    let global_no_playback = opts.mode == Mode::Global && !opts.playback;
+    let (score, path) = if global_no_playback && mem_store_estimate(grid) > NO_PLAYBACK_STORE_BUDGET
+    {
         linear_global(gaps, scorer, kernel, LEAF_CELLS, progress)
     } else {
         let p = DpProblem {
@@ -304,12 +335,13 @@ fn align_impl(
             scorer,
             kernel,
         };
-        let grid = TileGrid {
-            m,
-            n,
-            tile: opts.tile,
+        // Global without playback: a private in-memory store (it fits
+        // the budget), never `store_for`.
+        let store: Box<dyn CheckpointStore> = if global_no_playback {
+            Box::new(MemStore::new())
+        } else {
+            store_for(&id)?
         };
-        let store = store_for(&id)?;
         let s = run_forward(&p, grid, store.as_ref(), progress)?;
         let path = traceback(&p, &s, store.as_ref())?;
         (s.score, path)

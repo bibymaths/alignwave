@@ -11,7 +11,7 @@
 //!   uses it per [`AnchorPolicy`].
 
 mod anchor;
-mod hirschberg;
+pub(crate) mod hirschberg;
 mod multi_local;
 mod pairwise;
 mod seed_index;
@@ -30,8 +30,8 @@ pub use multi_local::MAX_MULTI_HIT_CELLS;
 #[doc(hidden)]
 pub use pairwise::align_with_auto_threshold;
 pub use pairwise::{
-    align, check_full_range, prepare, run_id as pairwise_run_id, PairwiseOptions, PairwiseResult,
-    Prepared,
+    align, check_full_range, mem_store_estimate, prepare, run_id as pairwise_run_id,
+    PairwiseOptions, PairwiseResult, Prepared, NO_PLAYBACK_STORE_BUDGET,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "awry"))]
 pub use seed_index::AwrySeed;

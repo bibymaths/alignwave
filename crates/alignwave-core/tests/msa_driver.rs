@@ -1014,3 +1014,102 @@ fn finish_msa_rejects_missing_builders() {
         Err(AwError::InvalidInput(_))
     ));
 }
+
+// ---------- linear-space merges (I1) ----------
+
+/// The grid of `gap_search` (whose points' merges now run the linear-space
+/// global DP) equals, at every `stride`-th point, the SP scores of the
+/// tiled engine's progressive MSA (`build` with playback and a MemStore,
+/// the path every merge took before); `run_msa` without playback (linear
+/// merges) equals `run_msa` with playback (tiled merges) in every field.
+fn check_linear_equals_tiled(seqs: &[SeqRecord], alpha: Alphabet, stride: usize) {
+    let mut o = MsaOptions::new(alpha).unwrap();
+    let m = o.matrix.clone();
+    let dp = MsaDp::default();
+    let (g, grid) = gap_search(seqs, alpha, &m, None, dp, &NoProgress).unwrap();
+    let rg = grid.ref_gaps;
+    let ne = grid.extend.len();
+    let mem = |_: &str| -> Result<Box<dyn CheckpointStore>> { Ok(Box::new(MemStore::new())) };
+    let mut checked = 0;
+    for k in (0..grid.open.len() * ne).step_by(stride) {
+        let (oi, ei) = (k / ne, k % ne);
+        if grid.sp_ref[oi][ei] == i64::MIN {
+            continue;
+        }
+        let pg = GapModel::new(grid.open[oi], grid.extend[ei]).unwrap();
+        let d = distance_matrix(seqs, &m, pg, &NoProgress).unwrap();
+        let tree = build_tree(&d, TreeMethod::Upgma).unwrap();
+        let (tiled, _) = build(
+            Builder::Progressive,
+            seqs,
+            &tree,
+            &m,
+            pg,
+            dp,
+            &mem,
+            true,
+            &NoProgress,
+        )
+        .unwrap();
+        assert_eq!(
+            grid.sp_ref[oi][ei],
+            sp_score(&tiled, &m, rg),
+            "point {pg:?}"
+        );
+        assert_eq!(
+            grid.sp_self[oi][ei],
+            sp_score(&tiled, &m, pg),
+            "point {pg:?}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0);
+    o.gaps = Some(g);
+    o.refine_rounds = 1;
+    o.playback = false;
+    let linear = run_msa(seqs.to_vec(), &o, &mem, &NoProgress).unwrap();
+    o.playback = true;
+    let tiled = run_msa(seqs.to_vec(), &o, &mem, &NoProgress).unwrap();
+    assert_eq!(linear, tiled);
+}
+
+#[test]
+fn linear_merges_equal_tiled_small_dna() {
+    check_linear_equals_tiled(&family(DNA, 4, 200, 77), Alphabet::Dna, 1);
+}
+
+#[test]
+fn linear_merges_equal_tiled_prot1_2() {
+    let seqs: Vec<SeqRecord> = ["prot1", "prot2"].iter().map(|n| fixture(n)).collect();
+    check_linear_equals_tiled(&seqs, Alphabet::Protein, 13);
+}
+
+/// Every grid point of prot1–4: release only, like the other full prot1–4
+/// grid test.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "full prot1-4 grid: release only")]
+fn linear_merges_equal_tiled_prot1_4() {
+    let seqs: Vec<SeqRecord> = ["prot1", "prot2", "prot3", "prot4"]
+        .iter()
+        .map(|n| fixture(n))
+        .collect();
+    check_linear_equals_tiled(&seqs, Alphabet::Protein, 1);
+}
+
+#[test]
+fn gap_search_parallelism_is_capped_by_the_memory_budget() {
+    use alignwave_core::msa::{
+        gap_search_parallelism, point_memory_estimate, GAP_SEARCH_MEMORY_BUDGET,
+    };
+    assert_eq!(GAP_SEARCH_MEMORY_BUDGET, 8 << 30);
+    let seqs = family(DNA, 4, 1000, 3);
+    let residues: u64 = seqs.iter().map(|s| s.seq.len() as u64).sum();
+    assert_eq!(point_memory_estimate(&seqs), residues * 1024 + (16 << 20));
+    // Small inputs: every thread.
+    assert_eq!(gap_search_parallelism(96, point_memory_estimate(&seqs)), 96);
+    // 1 GiB per point: 8 at once.
+    assert_eq!(gap_search_parallelism(96, 1 << 30), 8);
+    // Beyond the budget: still one.
+    assert_eq!(gap_search_parallelism(96, 64 << 30), 1);
+    assert_eq!(gap_search_parallelism(0, 1), 1);
+}

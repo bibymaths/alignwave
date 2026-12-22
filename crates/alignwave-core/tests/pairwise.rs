@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use alignwave_core::align::hirschberg_leaf;
+use alignwave_core::align::{mem_store_estimate, NO_PLAYBACK_STORE_BUDGET};
 use alignwave_core::dp::reference;
 use alignwave_core::*;
 use bio::alignment::pairwise::Aligner;
@@ -320,24 +321,80 @@ fn no_playback_gives_identical_alignment() {
     let mut o = opts(Alphabet::Protein, Mode::Global);
     let with = run(&a, &b, &o);
     o.playback = false;
-    let rec = Recorder::default();
-    // Linear space: no store is requested.
-    let without = align(&a, &b, &o, &no_store, &rec).unwrap();
-    assert_eq!(with.score, without.score);
-    assert_eq!(with.path, without.path);
-    assert_eq!(with.aligned_a, without.aligned_a);
-    assert_eq!(with.aligned_b, without.aligned_b);
-    assert_eq!(with.stats, without.stats);
-    let ev = rec.0.lock().unwrap();
-    assert!(ev
-        .iter()
-        .any(|e| matches!(e, ProgressEvent::StageStart { id, .. } if id == "dp.hirschberg")));
-    assert!(ev
-        .iter()
-        .any(|e| matches!(e, ProgressEvent::StageEnd { id } if id == "dp.hirschberg")));
-    assert!(!ev
-        .iter()
-        .any(|e| matches!(e, ProgressEvent::StageStart { id, .. } if id == "dp.forward")));
+    let started = |ev: &[ProgressEvent], stage: &str| {
+        ev.iter()
+            .any(|e| matches!(e, ProgressEvent::StageStart { id, .. } if id == stage))
+    };
+    // Within the budget (I3): the parallel tiled engine with a private
+    // MemStore; no store is requested from the caller.
+    let grid = TileGrid {
+        m: a.seq.len(),
+        n: b.seq.len(),
+        tile: o.tile,
+    };
+    assert!(mem_store_estimate(grid) <= NO_PLAYBACK_STORE_BUDGET);
+    let recorder = Recorder::default();
+    let tiled = align(&a, &b, &o, &no_store, &recorder).unwrap();
+    {
+        let ev = recorder.0.lock().unwrap();
+        assert!(started(&ev, "dp.forward"));
+        assert!(!started(&ev, "dp.hirschberg"));
+    }
+    // Above the budget (tile 1 here: about 1.2 KB of store per cell):
+    // linear-space Hirschberg.
+    let big = (a.seq.len().max(1100), b.seq.len().max(1100));
+    let (la, lb) = (
+        rec("la", &random_seq(b"ACDEFGHIKLMNPQRSTVWY", big.0, 5)),
+        rec("lb", &random_seq(b"ACDEFGHIKLMNPQRSTVWY", big.1, 6)),
+    );
+    let o1 = PairwiseOptions {
+        tile: 1,
+        ..o.clone()
+    };
+    let g1 = TileGrid {
+        m: big.0,
+        n: big.1,
+        tile: 1,
+    };
+    assert!(mem_store_estimate(g1) > NO_PLAYBACK_STORE_BUDGET);
+    let recorder = Recorder::default();
+    let linear = align(&la, &lb, &o1, &no_store, &recorder).unwrap();
+    {
+        let ev = recorder.0.lock().unwrap();
+        assert!(started(&ev, "dp.hirschberg"));
+        assert!(!started(&ev, "dp.forward"));
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, ProgressEvent::StageEnd { id } if id == "dp.hirschberg")));
+    }
+    // The reference: playback at tile 256 (tiled == untiled exactly).
+    let with_big = run(
+        &la,
+        &lb,
+        &PairwiseOptions {
+            playback: true,
+            ..o.clone()
+        },
+    );
+    for (x, y) in [(&with, &tiled), (&with_big, &linear)] {
+        assert_eq!(x.score, y.score);
+        assert_eq!(x.path, y.path);
+        assert_eq!(x.aligned_a, y.aligned_a);
+        assert_eq!(x.aligned_b, y.aligned_b);
+        assert_eq!(x.stats, y.stats);
+    }
+}
+
+#[test]
+fn mem_store_estimate_counts_boundaries_lod_and_overhead() {
+    let g = TileGrid {
+        m: 51_000,
+        n: 66_000,
+        tile: 256,
+    };
+    // 200 x 258 tiles of (513 * 12 + 1024 + 128) bytes: about 375 MB.
+    assert_eq!(mem_store_estimate(g), 200 * 258 * (513 * 12 + 1024 + 128));
+    assert_eq!(NO_PLAYBACK_STORE_BUDGET, 1 << 30);
 }
 
 // ---------- align(): modes, stores, options ----------

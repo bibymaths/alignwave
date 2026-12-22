@@ -189,15 +189,24 @@ pub fn input_files(files: &[&InputFile]) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// Install the global rayon pool for `--threads N`.
+/// Start the global rayon pool now, before any parallel work, so a pool
+/// that cannot start (thread or address-space limits) is a runtime error
+/// (exit 1) instead of a panic (exit 101) inside the first `par_iter`:
+/// `--threads N` threads, else rayon's default. (rayon's global pool can be
+/// set up once only, so there is no fallback to fewer threads here; the
+/// message suggests `--threads`.)
 pub fn install_threads(n: Option<u64>) -> CliResult<()> {
+    let mut b = rayon::ThreadPoolBuilder::new();
     if let Some(n) = n {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(n as usize)
-            .build_global()
-            .map_err(|e| CliError::Runtime(format!("cannot start {n} threads: {e}")))?;
+        b = b.num_threads(n as usize);
     }
-    Ok(())
+    b.build_global().map_err(|e| match n {
+        Some(n) => CliError::Runtime(format!("cannot start {n} threads: {e}")),
+        None => CliError::Runtime(format!(
+            "cannot start the thread pool ({} threads): {e}; try a smaller --threads",
+            std::thread::available_parallelism().map_or(1, |p| p.get())
+        )),
+    })
 }
 
 /// Checkpoint stores of one run: a [`DirStore`] per requested run id in a

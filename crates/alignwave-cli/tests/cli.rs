@@ -803,3 +803,37 @@ fn serve_404_405_and_head() {
     );
     assert!(body.is_empty(), "HEAD returned a body");
 }
+
+/// M1: a thread pool that cannot start is exit 1 with a message, not a
+/// rayon panic (exit 101). `ulimit -u 1` leaves no room for any thread.
+#[cfg(target_os = "linux")]
+#[test]
+fn thread_pool_that_cannot_start_is_a_clean_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = pair(tmp.path());
+    let bin = assert_cmd::cargo::cargo_bin("alignwave");
+    for extra in [&[][..], &["--threads", "4"][..]] {
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(r#"ulimit -u 1 && exec "$0" "$@""#)
+            .arg(&bin)
+            .args(["align", "global"])
+            .arg(&a)
+            .arg(&b)
+            .args(["--quiet", "--bundle"])
+            .arg(tmp.path().join("t.awb"))
+            .args(extra)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() == Some(0) {
+            // Root or a runner without RLIMIT_NPROC enforcement: nothing
+            // to check here.
+            eprintln!("ulimit -u had no effect; skipped");
+            return;
+        }
+        assert_eq!(out.status.code(), Some(1), "{extra:?}: {err}");
+        assert!(err.starts_with("error: cannot start"), "{extra:?}: {err}");
+        assert!(!err.contains("panicked"), "{err}");
+    }
+}

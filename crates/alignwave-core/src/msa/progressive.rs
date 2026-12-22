@@ -5,6 +5,7 @@ use super::fft_banded::{merge_band, signal_alphabet};
 use super::library::{MergeScorer, PairLibrary, RowBonus};
 use super::steps::merge_run_id;
 use super::{Builder, MergeStep, Msa, Tree, GAP, NEED_TWO};
+use crate::align::hirschberg::{linear_global, LEAF_CELLS};
 use crate::alphabet::Alphabet;
 use crate::dp::{
     run_forward_masked, traceback_masked, CheckpointStore, DpProblem, KernelKind, MemStore, Mode,
@@ -216,9 +217,11 @@ fn check_tree(tree: &Tree, n: usize) -> Result<()> {
 ///
 /// Stores (the pairwise rule): with `playback`, `store_for(run_id)` is called
 /// once per merge, in merge order, and supplies that merge's checkpoint
-/// store. Without it `store_for` is never called; each merge uses a private
-/// [`MemStore`] that is dropped after the merge. Playback does not change the
-/// result.
+/// store. Without it `store_for` is never called: an unbanded merge
+/// (Progressive, Library) runs the linear-space global DP of
+/// [`crate::hirschberg`] (`O(n log m)` memory, the tiled engine's exact
+/// score and path), and a banded (FFT) merge uses a private [`MemStore`]
+/// that is dropped after the merge. Playback does not change the result.
 ///
 /// Progress: stage [`Builder::stage`] with one `Advance { n: 1 }` per merge
 /// (the engine runs report nothing). [`Builder::Library`] first reports
@@ -243,12 +246,29 @@ pub fn build(
     progress: &dyn ProgressSink,
 ) -> Result<(Msa, Vec<MergeStep>)> {
     let mut sb = StepwiseBuild::new(builder, seqs, tree, m, g, dp, progress)?;
+    // The linear-space path needs a resolved kernel (the engine resolves
+    // `Auto` itself).
+    let kernel = dp.kernel.resolve()?;
     progress.event(ProgressEvent::StageStart {
         id: builder.stage().into(),
         label: format!("MSA merges ({})", builder.name()),
         total: sb.merges() as u64,
     });
     while let Some(task) = sb.next_task()? {
+        let scorer = task.scorer(m, g)?;
+        let mask = task.mask(dp.tile);
+        if !playback && mask.is_none() {
+            // No checkpoints wanted and no band: the linear-space path,
+            // which gives the tiled engine's exact score and path (R17)
+            // in O(n log m) memory instead of a whole-merge MemStore.
+            let (score, path) = linear_global(g, &scorer, kernel, LEAF_CELLS, &NoProgress);
+            sb.complete(task, path, score)?;
+            progress.event(ProgressEvent::Advance {
+                id: builder.stage().into(),
+                n: 1,
+            });
+            continue;
+        }
         let private;
         let owned;
         let store: &dyn CheckpointStore = if playback {
@@ -258,14 +278,12 @@ pub fn build(
             private = MemStore::new();
             &private
         };
-        let scorer = task.scorer(m, g)?;
         let p = DpProblem {
             mode: Mode::Global,
             gaps: g,
             scorer: &scorer,
             kernel: dp.kernel,
         };
-        let mask = task.mask(dp.tile);
         let s = run_forward_masked(&p, task.grid(dp.tile), store, &NoProgress, mask.as_ref())?;
         let path = traceback_masked(&p, &s, store, mask.as_ref())?;
         sb.complete(task, path, s.score)?;

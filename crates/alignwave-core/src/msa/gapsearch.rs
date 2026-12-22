@@ -11,6 +11,35 @@ use crate::{
 /// Progress stage id of [`gap_search`].
 pub const STAGE_GAP_SEARCH: &str = "msa.gap_search";
 
+/// Memory the grid points of one [`gap_search`] may hold at once (8 GiB):
+/// with feature `native` the number of points run in parallel is capped
+/// at this budget over [`point_memory_estimate`].
+pub const GAP_SEARCH_MEMORY_BUDGET: u64 = 8 << 30;
+
+/// Bytes one grid point of [`gap_search`] is expected to hold at its peak:
+/// `1 KiB` per input residue plus 16 MiB.
+///
+/// A point keeps no tile store: its distances and its progressive merges
+/// run the linear-space global DP, and every merge's profile scorer holds
+/// about 500 bytes per profile column on each side (32 slots of `i64`
+/// pair sums for one side, 32 `f32` frequencies plus a sparse column list
+/// for the other), with `O(n log m)` DP rows on top. 1 KiB per residue
+/// covers that with margin; docs/benchmarks.md records measured peaks.
+pub fn point_memory_estimate(seqs: &[SeqRecord]) -> u64 {
+    let residues: u64 = seqs.iter().map(|s| s.seq.len() as u64).sum();
+    residues.saturating_mul(1024).saturating_add(16 << 20)
+}
+
+/// Points of [`gap_search`] run at once with feature `native`: the rayon
+/// pool's thread count, capped at [`GAP_SEARCH_MEMORY_BUDGET`] over
+/// `per_point` bytes, at least 1.
+pub fn gap_search_parallelism(threads: usize, per_point: u64) -> usize {
+    let fit = (GAP_SEARCH_MEMORY_BUDGET / per_point.max(1)).max(1);
+    threads
+        .max(1)
+        .min(usize::try_from(fit).unwrap_or(usize::MAX))
+}
+
 /// The scored grid of a [`gap_search`].
 ///
 /// Both score tables are `open.len() x extend.len()`, quarter units, and
@@ -140,9 +169,10 @@ fn score_point(
 /// Every other point runs upstream's steps (lines 3264–3333):
 /// [`distance_matrix`] under the point's gaps, a [`TreeMethod::Upgma`]
 /// tree (upstream always uses
-/// UPGMA here) and the [`Builder::Progressive`] MSA ([`build`] with `dp`,
-/// private stores, no playback; unbanded, so the tile does not change the
-/// result). Each candidate MSA gets two [`sp_score`]s (exact, deviation 7):
+/// UPGMA here) and the [`Builder::Progressive`] MSA ([`build`] with `dp`
+/// and no playback: unbanded merges without playback run the linear-space
+/// global DP, which gives the tiled engine's exact path, so the tile does
+/// not change the result). Each candidate MSA gets two [`sp_score`]s (exact, deviation 7):
 /// `sp_ref` under the reference gap model and `sp_self` under the point's
 /// own gaps. Scores are compared raw, without normalisation, as upstream
 /// does.
@@ -171,9 +201,12 @@ fn score_point(
 /// values are used as alignwave's `open` and `extend` directly, so the
 /// chosen model is valid input for every alignwave entry point.
 ///
-/// With feature `native` the points run in parallel (rayon); each point is
-/// independent and deterministic, so the result does not depend on the
-/// thread count.
+/// With feature `native` the points run in parallel (rayon), at most
+/// [`gap_search_parallelism`] at once (the rayon threads, capped by
+/// [`GAP_SEARCH_MEMORY_BUDGET`] over [`point_memory_estimate`]); each point
+/// is independent and deterministic, so the result does not depend on the
+/// thread count. A point holds no tile store (see above), so its memory
+/// grows with the input length, not with the DP's `m x n`.
 ///
 /// Progress: stage [`STAGE_GAP_SEARCH`] with total = number of points and one
 /// `Advance { n: 1 }` per point (skipped points included).
@@ -222,7 +255,18 @@ pub fn gap_search(
     #[cfg(feature = "native")]
     let scores: Vec<Result<(i64, i64)>> = {
         use rayon::prelude::*;
-        points.par_iter().map(one).collect()
+        let threads = rayon::current_num_threads();
+        let par = gap_search_parallelism(threads, point_memory_estimate(seqs));
+        if par >= threads {
+            points.par_iter().map(one).collect()
+        } else {
+            // A smaller pool bounds the points held at once; if it cannot
+            // start, run the points one after the other.
+            match rayon::ThreadPoolBuilder::new().num_threads(par).build() {
+                Ok(pool) => pool.install(|| points.par_iter().map(one).collect()),
+                Err(_) => points.iter().map(one).collect(),
+            }
+        }
     };
     #[cfg(not(feature = "native"))]
     let scores: Vec<Result<(i64, i64)>> = points.iter().map(one).collect();

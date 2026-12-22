@@ -34,7 +34,10 @@ pub use driver::{
     STAGE_TREE,
 };
 pub use fft_banded::{fft_band, fft_diagonal, fft_half_width, residue_signal, FFT_HALF_WIDTH};
-pub use gapsearch::{gap_search, reference_gaps, GapGrid, STAGE_GAP_SEARCH};
+pub use gapsearch::{
+    gap_search, gap_search_parallelism, point_memory_estimate, reference_gaps, GapGrid,
+    GAP_SEARCH_MEMORY_BUDGET, STAGE_GAP_SEARCH,
+};
 pub use library::{
     library_memory_estimate, library_memory_expected, library_memory_worst_case,
     library_recommended, merge_store_bytes, MergeScorer, RowBonus, LIBRARY_DEFAULT_MAX_BYTES,
