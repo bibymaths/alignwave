@@ -217,7 +217,7 @@ Run:
 - Command: `bench/compare_cpp.sh` (from the repository root)
 - alignwave commit: `c5fd1ee59ce1795c52840f036cbf459c1d771942` (clean tree), `alignwave` built with `cargo build --release`
 - SequenceAligner: ref `main` = `ea13aeac1bab784446eef47b0726e37411da6866`; CMake Release (cmake -S . -B build -DCMAKE_BUILD_TYPE=Release; cmake --build build)
-- SequenceMSAligner: ref `main` = `c56be4d412015a5a757ac110d9f73289ffd975e6`; CMake configure failed (CMake Error at CMakeLists.txt:37 (find_program):); built with `g++ -std=c++17 -O3 -funroll-loops -mavx2 -mfma -march=native -mtune=native -fopenmp src/main.cpp`, the compile flags its CMakeLists.txt sets for Release on x86_64 (it links OpenMP only)
+- SequenceMSAligner: ref `main` = `c56be4d412015a5a757ac110d9f73289ffd975e6`; CMake configure failed (Could not find CLANG_FORMAT_EXE using the following names: clang-format); built with `g++ -std=c++17 -O3 -funroll-loops -mavx2 -mfma -march=native -mtune=native -fopenmp src/main.cpp`, the compile flags its CMakeLists.txt sets for Release on x86_64 (it links OpenMP only)
 - Date: 2026-12-22T15:03:31Z to 2026-12-22T15:42:52Z
 - CPU: AMD EPYC 7451 24-Core Processor; 2 socket(s) × 24 cores × 2 threads = 96 logical CPUs (503 GiB RAM)
 - OS: Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic

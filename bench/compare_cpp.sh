@@ -186,7 +186,9 @@ if cmake -S "$msa_dir" -B "$msa_dir/build" -DCMAKE_BUILD_TYPE=Release >>"$log" 2
   msa_bin="$msa_dir/build/msalign"
   msa_build="CMake Release (cmake -S . -B build -DCMAKE_BUILD_TYPE=Release; cmake --build build)"
 else
-  why="$(grep -m1 -E 'Could not find|CMake Error' "$log" | sed 's/^[[:space:]]*//' || true)"
+  # The line naming the missing program (e.g. clang-format), else the first CMake error.
+  why="$(grep -m1 'Could not find' "$log" | sed 's/^[[:space:]]*//' || true)"
+  [ -n "$why" ] || why="$(grep -m1 'CMake Error' "$log" | sed 's/^[[:space:]]*//' || true)"
   mkdir -p "$msa_dir/build"
   flags="-std=c++17 -O3 -funroll-loops -mavx2 -mfma -march=native -mtune=native -fopenmp"
   if g++ $flags "$msa_dir/src/main.cpp" -o "$msa_dir/build/msalign" >>"$log" 2>&1; then

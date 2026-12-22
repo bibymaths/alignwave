@@ -152,7 +152,10 @@ bench/compare_cpp.sh            # the C++ comparison of docs/benchmarks.md
 ```
 
 Releases: `.github/workflows/release.yml` builds everything on a `v*` tag
-and publishes it. A push to a `feat/**` branch whose head commit message
+and publishes it in order: crates.io, then PyPI (after the owner's approval
+in the `pypi` environment), then the GitHub release. A failed step stops the
+ones after it. Before tagging, replace "unreleased" in the CHANGELOG heading
+with the date; a tag run fails otherwise. A push to a `feat/**` branch whose head commit message
 contains `[release-dry-run]` builds and checks the same artifacts and
 publishes nothing. `pages.yml` deploys the app to GitHub Pages on `v*` tags.
 

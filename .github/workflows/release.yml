@@ -91,6 +91,11 @@ jobs:
             on && /^## \[/ { exit }
             on { print }
           ' CHANGELOG.md > release-notes/notes.md
+          # On a tag the heading must carry the release date, not "unreleased".
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && grep -Eiq "^## \[${{ steps.version.outputs.version }}\].*unreleased" CHANGELOG.md; then
+            echo "CHANGELOG.md: the [${{ steps.version.outputs.version }}] heading still says unreleased; set the date before tagging" >&2
+            exit 1
+          fi
           if [ ! -s release-notes/notes.md ]; then
             echo "CHANGELOG.md has no section for [${{ steps.version.outputs.version }}]" >&2
             exit 1
@@ -292,7 +297,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: crates
-          path: target/package/*.crate
+          path: target/package/tmp-crate/*.crate
           if-no-files-found: error
 
   # The release page artifact as a user gets it: downloaded, opened from
@@ -341,7 +346,9 @@ jobs:
         working-directory: web
         run: npx playwright test -c playwright.release.config.ts
 
-  # ---- publishing: on a v* tag only, after every build and check above ----
+  # ---- publishing: on a v* tag only, after every build and check above,
+  # in sequence: crates.io, then PyPI, then the GitHub release. A failure
+  # stops the steps after it (each one is irreversible). ----
 
   publish-crates:
     needs: [web, cli, wheels, sdist, crates, html-smoke]
@@ -363,7 +370,7 @@ jobs:
   # release.yml and environment pypi (keep both names). The pypi
   # environment has a required reviewer and allows only v* tags.
   publish-pypi:
-    needs: [web, cli, wheels, sdist, crates, html-smoke]
+    needs: [web, cli, wheels, sdist, crates, html-smoke, publish-crates]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: pypi
@@ -385,7 +392,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
 
   github-release:
-    needs: [web, cli, wheels, sdist, crates, html-smoke]
+    needs: [web, cli, wheels, sdist, crates, html-smoke, publish-crates, publish-pypi]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
