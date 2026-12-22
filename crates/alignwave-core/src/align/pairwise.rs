@@ -245,7 +245,30 @@ pub fn align(
     store_for: &dyn Fn(&str) -> Result<Box<dyn CheckpointStore>>,
     progress: &dyn ProgressSink,
 ) -> Result<PairwiseResult> {
-    align_impl(a, b, opts, store_for, progress, AUTO_ANCHOR_CELLS)
+    align_impl(
+        a,
+        b,
+        opts,
+        store_for,
+        progress,
+        AUTO_ANCHOR_CELLS,
+        NO_PLAYBACK_STORE_BUDGET,
+    )
+}
+
+/// [`align`] with a zero in-memory store budget: Mode::Global without
+/// playback always runs linear-space Hirschberg. The MSA's pairwise
+/// distances and library pairs use it, since they run many pairs at once
+/// (in parallel, and inside parallel gap-search points), where a store per
+/// pair would multiply.
+pub(crate) fn align_linear(
+    a: &SeqRecord,
+    b: &SeqRecord,
+    opts: &PairwiseOptions,
+    store_for: &dyn Fn(&str) -> Result<Box<dyn CheckpointStore>>,
+    progress: &dyn ProgressSink,
+) -> Result<PairwiseResult> {
+    align_impl(a, b, opts, store_for, progress, AUTO_ANCHOR_CELLS, 0)
 }
 
 /// [`align`] with `auto_threshold` in place of [`super::AUTO_ANCHOR_CELLS`],
@@ -260,7 +283,15 @@ pub fn align_with_auto_threshold(
     progress: &dyn ProgressSink,
     auto_threshold: u128,
 ) -> Result<PairwiseResult> {
-    align_impl(a, b, opts, store_for, progress, auto_threshold)
+    align_impl(
+        a,
+        b,
+        opts,
+        store_for,
+        progress,
+        auto_threshold,
+        NO_PLAYBACK_STORE_BUDGET,
+    )
 }
 
 fn align_impl(
@@ -270,6 +301,7 @@ fn align_impl(
     store_for: &dyn Fn(&str) -> Result<Box<dyn CheckpointStore>>,
     progress: &dyn ProgressSink,
     auto_threshold: u128,
+    store_budget: u64,
 ) -> Result<PairwiseResult> {
     let prep = prepare(a, b, opts)?;
     let (m, n) = (a.seq.len(), b.seq.len());
@@ -325,8 +357,7 @@ fn align_impl(
         tile: opts.tile,
     };
     let global_no_playback = opts.mode == Mode::Global && !opts.playback;
-    let (score, path) = if global_no_playback && mem_store_estimate(grid) > NO_PLAYBACK_STORE_BUDGET
-    {
+    let (score, path) = if global_no_playback && mem_store_estimate(grid) > store_budget {
         linear_global(gaps, scorer, kernel, LEAF_CELLS, progress)
     } else {
         let p = DpProblem {

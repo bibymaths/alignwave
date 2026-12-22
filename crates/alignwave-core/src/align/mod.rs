@@ -13,7 +13,7 @@
 mod anchor;
 pub(crate) mod hirschberg;
 mod multi_local;
-mod pairwise;
+pub(crate) mod pairwise;
 mod seed_index;
 mod stats;
 

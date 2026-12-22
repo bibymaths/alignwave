@@ -2,8 +2,8 @@
 
 use super::NEED_TWO;
 use crate::{
-    align, AnchorPolicy, AwError, CheckpointStore, GapModel, KernelKind, MemStore, Mode,
-    NoProgress, PairwiseOptions, ProgressEvent, ProgressSink, Result, SeqRecord, SubstMatrix,
+    AnchorPolicy, AwError, CheckpointStore, GapModel, KernelKind, MemStore, Mode, NoProgress,
+    PairwiseOptions, ProgressEvent, ProgressSink, Result, SeqRecord, SubstMatrix,
 };
 
 /// Progress stage id of [`distance_matrix`].
@@ -19,7 +19,7 @@ pub const STAGE_DISTANCES: &str = "distances";
 /// `D = 1 − identity`. A pairwise global alignment has no gap-gap columns,
 /// so upstream's "compared" is the alignment length.
 ///
-/// Each pair runs [`align()`] in [`Mode::Global`] with `playback = false`
+/// Each pair runs [`align()`]'s DP in [`Mode::Global`] with `playback = false`
 /// (linear-space Hirschberg, no checkpoint stores), anchoring `Off` (so
 /// every pair is a full Hirschberg run, never anchored) and the `Auto`
 /// kernel. An empty sequence is not aligned: its alignment is all
@@ -101,7 +101,7 @@ fn pair_distance(a: &SeqRecord, b: &SeqRecord, opts: &PairwiseOptions) -> Result
     // Hirschberg (Global, playback off, anchoring off) never asks for a
     // store.
     let store_for = |_: &str| -> Result<Box<dyn CheckpointStore>> { Ok(Box::new(MemStore::new())) };
-    let r = align(a, b, opts, &store_for, &NoProgress)?;
+    let r = crate::align::pairwise::align_linear(a, b, opts, &store_for, &NoProgress)?;
     let s = r.stats;
     Ok(if s.length == 0 {
         0.0

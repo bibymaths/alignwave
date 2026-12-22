@@ -37,7 +37,7 @@ use super::profile::div_round;
 use super::{Msa, ProfileScorer, GAP};
 use crate::progress::{NoProgress, ProgressEvent, ProgressSink};
 use crate::{
-    align, AnchorPolicy, CellScorer, CheckpointStore, GapModel, KernelKind, MemStore, Mode,
+    AnchorPolicy, CellScorer, CheckpointStore, GapModel, KernelKind, MemStore, Mode,
     PairwiseOptions, Result, SeqRecord, SubstMatrix, SCALE,
 };
 
@@ -402,7 +402,7 @@ fn primary(a: &SeqRecord, b: &SeqRecord, opts: &PairwiseOptions) -> Result<Vec<O
     // Global with playback off runs linear-space Hirschberg and never asks
     // for a store.
     let store_for = |_: &str| -> Result<Box<dyn CheckpointStore>> { Ok(Box::new(MemStore::new())) };
-    let r = align(a, b, opts, &store_for, &NoProgress)?;
+    let r = crate::align::pairwise::align_linear(a, b, opts, &store_for, &NoProgress)?;
     let (mut x, mut y) = (0u32, 0u32);
     for (&ca, &cb) in r.aligned_a.iter().zip(&r.aligned_b) {
         let (ga, gb) = (ca == GAP, cb == GAP);
