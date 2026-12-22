@@ -10,7 +10,7 @@ and they write one result bundle format (`.awb`).
 | Page | Contents |
 |---|---|
 | [cli.md](cli.md) | the `alignwave` command: `align`, `msa`, `serve`, `view`, options, input and scoring rules |
-| [python.md](python.md) | the Python package: API, wheels, the sdist limitation, building from source |
+| [python.md](python.md) | the Python package: API, wheels, the sdist, building from source |
 | [browser.md](browser.md) | the browser app: `alignwave serve`, GitHub Pages, `file://` limited mode, building it |
 | [formats.md](formats.md) | every output format, the `.awb` bundle layout and `manifest.json`, the dpbin tile format |
 | [benchmarks.md](benchmarks.md) | every performance number, with its command, commit and hardware, and the comparison with the C++ tools |

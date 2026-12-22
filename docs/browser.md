@@ -23,7 +23,10 @@ bundles. The release workflow's last job opens the release page this way
 (Chromium and Firefox) and checks that it aligns `prot1`/`prot2` with the
 release CLI's score.
 
-Pages deployment runs only for a `v*` tag (`.github/workflows/pages.yml`).
+Pages deployment runs only as the last job of a successful `v*` tag release
+(`pages-deploy` in `.github/workflows/release.yml`, after the GitHub release);
+`.github/workflows/pages.yml` only builds the page, on pushes and pull
+requests. The `github-pages` environment must allow `v*` tags for it.
 Until the first release is deployed, whether the shim gives isolation on
 Pages in Chrome, Firefox and Safari is untested. If it does not, the page
 falls back to limited mode rather than failing.

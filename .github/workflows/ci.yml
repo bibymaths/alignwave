@@ -5,6 +5,10 @@ on:
     branches: [main, "feat/**"]
   pull_request:
 
+# Least privilege: no job here writes to the repository.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -12,8 +16,8 @@ jobs:
   fmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt
       - run: cargo fmt --all --check
@@ -21,11 +25,11 @@ jobs:
   clippy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   # The workspace rust-version (Cargo.toml). `cargo +1.90` overrides
@@ -35,9 +39,9 @@ jobs:
   msrv:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.90
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo +1.90 check --workspace --all-targets
 
   test:
@@ -49,9 +53,9 @@ jobs:
         os: [ubuntu-latest, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --workspace
       # The release-only tests, ignored in debug builds: the plot test
       # (10 000 x 10 000 DP heatmap render time) and the full prot1-4 gap
@@ -74,13 +78,13 @@ jobs:
           - { os: macos-15, python: "3.14" }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # uv-managed CPython (python-build-standalone), not setup-python: the
       # runner images drop old versions (setup-python has no 3.9 for the
       # ubuntu-latest image, Ubuntu 26.04).
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - name: venv with maturin, numpy and pytest
         run: |
           uv python install ${{ matrix.python }}
@@ -106,29 +110,20 @@ jobs:
     env:
       RUSTFLAGS: "-C target-feature=+simd128"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # Build the wasm crate alone: adding -p alignwave-core would unify its
       # default (native) features and hide native-only dependencies.
       - run: cargo build -p alignwave-wasm --target wasm32-unknown-unknown
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
-      - name: Install wasm-bindgen-cli (Cargo.lock version)
-        env:
-          RUSTFLAGS: "" # host build: no wasm target features
-        run: |
-          v=$(cargo metadata --format-version 1 --locked \
-            | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version' | sort -u)
-          if [ "$(printf '%s\n' "$v" | wc -l)" -ne 1 ] || [ -z "$v" ]; then
-            echo "expected exactly one wasm-bindgen version in Cargo.lock, got: $v" >&2
-            exit 1
-          fi
-          cargo install wasm-bindgen-cli --version "$v" --locked
+      - name: wasm-bindgen-cli and binaryen (sha256-checked)
+        uses: ./.github/actions/wasm-tools
       # The simd128 kernel equivalence tests and the plot and bundle smoke
       # tests, under wasm-bindgen-test in Node. Core alone without `native`, so rayon is
       # not pulled in.
@@ -148,13 +143,6 @@ jobs:
         run: cargo test -p alignwave-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32)
         run: cargo clippy -p alignwave-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
-      - name: Install binaryen (wasm-opt)
-        run: |
-          v=version_123
-          curl -sSfL -o "$RUNNER_TEMP/binaryen.tar.gz" \
-            "https://github.com/WebAssembly/binaryen/releases/download/$v/binaryen-$v-x86_64-linux.tar.gz"
-          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/binaryen-$v/bin" >> "$GITHUB_PATH"
       - name: build the browser module
         run: |
           wasm-opt --version
@@ -172,28 +160,18 @@ jobs:
   e2e:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Install wasm-bindgen-cli (Cargo.lock version)
-        run: |
-          v=$(cargo metadata --format-version 1 --locked \
-            | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version' | sort -u)
-          cargo install wasm-bindgen-cli --version "$v" --locked
-      - name: Install binaryen (wasm-opt)
-        run: |
-          v=version_123
-          curl -sSfL -o "$RUNNER_TEMP/binaryen.tar.gz" \
-            "https://github.com/WebAssembly/binaryen/releases/download/$v/binaryen-$v-x86_64-linux.tar.gz"
-          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/binaryen-$v/bin" >> "$GITHUB_PATH"
+      - name: wasm-bindgen-cli and binaryen (sha256-checked)
+        uses: ./.github/actions/wasm-tools
       - name: build the browser module
         run: scripts/build-wasm.sh
       - name: build the web app
@@ -218,7 +196,7 @@ jobs:
         env:
           ALIGNWAVE_E2E_WEBKIT: "1"
         run: npm run test:e2e
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
           name: playwright-report
@@ -234,28 +212,18 @@ jobs:
     if: contains(github.event.head_commit.message, '[e2e-stress]')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Install wasm-bindgen-cli (Cargo.lock version)
-        run: |
-          v=$(cargo metadata --format-version 1 --locked \
-            | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version' | sort -u)
-          cargo install wasm-bindgen-cli --version "$v" --locked
-      - name: Install binaryen (wasm-opt)
-        run: |
-          v=version_123
-          curl -sSfL -o "$RUNNER_TEMP/binaryen.tar.gz" \
-            "https://github.com/WebAssembly/binaryen/releases/download/$v/binaryen-$v-x86_64-linux.tar.gz"
-          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/binaryen-$v/bin" >> "$GITHUB_PATH"
+      - name: wasm-bindgen-cli and binaryen (sha256-checked)
+        uses: ./.github/actions/wasm-tools
       - name: build the browser module
         run: scripts/build-wasm.sh
       - name: build the web app
@@ -280,7 +248,7 @@ jobs:
         run: >-
           npx playwright test --project=webkit --repeat-each=20 --retries=0
           -g "recompute requests stop once the view settles|playback at tile size|a resize keeps the zoom"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
           name: playwright-report-stress

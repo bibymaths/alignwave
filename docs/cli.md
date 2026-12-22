@@ -104,11 +104,15 @@ web app embedded in the binary, with the cross-origin isolation headers
 bundle (`serve result.awb`, or `view result.awb`), the app opens it. See
 [browser.md](browser.md).
 
-The page is embedded when the binary is built. A binary built without
-`web/dist/index.html` (for example `cargo install alignwave-cli` from
-crates.io) serves a stub page saying "web build missing" and writes that
-stub as each bundle's `viewer.html`. The release binaries embed the real
-page. To embed the app when building yourself, build it first (see
+The page is embedded when the binary is built: `ALIGNWAVE_WEB_DIST` when
+set, else `web/dist/index.html` in a checkout, else the page packaged in the
+`alignwave-buildinfo` crate. The release copies the built page into that
+crate before publishing it, so `cargo install alignwave-cli` from crates.io
+embeds the release's page, and the binary records the commit the crate was
+published from (`.cargo_vcs_info.json`). A build with none of these (a
+checkout without the web build) serves a stub page saying "web build
+missing" and writes that stub as each bundle's `viewer.html`. To embed the
+app when building from a checkout, build it first (see
 [browser.md](browser.md)), or point `ALIGNWAVE_WEB_DIST` at a downloaded
 `alignwave-web-<version>.html`:
 

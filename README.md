@@ -22,12 +22,10 @@ step named in it:
 | Browser app, one file | download `alignwave-web-<version>.html` from the GitHub release | the tag |
 | Browser app, hosted | <https://bibymaths.github.io/alignwave/> | the tag, once the `github-pages` environment allows `v*` tags (it allows only `main` now) |
 
-`cargo install alignwave-cli` builds without the web app. Its `serve` shows a
-"web build missing" page, and its bundles carry that page as `viewer.html`,
-unless you set `ALIGNWAVE_WEB_DIST=/path/to/alignwave-web-<version>.html`
-([docs/cli.md](docs/cli.md)). A wheel built from the sdist has the same gap
-([docs/python.md](docs/python.md)). The release binaries and wheels embed the
-app.
+`cargo install alignwave-cli` and a wheel built from the sdist embed the web
+app and the release commit too: the release copies the page and the hash
+into the published `alignwave-buildinfo` crate and into the sdist
+([docs/cli.md](docs/cli.md), [docs/python.md](docs/python.md)).
 
 From source, with the web app embedded:
 
@@ -157,7 +155,8 @@ in the `pypi` environment), then the GitHub release. A failed step stops the
 ones after it. Before tagging, replace "unreleased" in the CHANGELOG heading
 with the date; a tag run fails otherwise. A push to a `feat/**` branch whose head commit message
 contains `[release-dry-run]` builds and checks the same artifacts and
-publishes nothing. `pages.yml` deploys the app to GitHub Pages on `v*` tags.
+publishes nothing. The last job of a successful tag release deploys the app to
+GitHub Pages (`pages.yml` only builds it, on pushes and pull requests).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/index.md](docs/index.md).
 Licensed under MIT. To cite, see [CITATION.cff](CITATION.cff).

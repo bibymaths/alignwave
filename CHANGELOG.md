@@ -53,17 +53,13 @@ The first release. It covers everything in spec §4.
   targets with the web app embedded, wheels and sdist, `cargo publish` of
   `alignwave-buildinfo`, `alignwave-core` and `alignwave-cli`, and
   `alignwave-web-<version>.html`. A dry-run mode (`[release-dry-run]` on a
-  `feat/**` push) publishes nothing. `pages.yml` deploys the app on `v*`
-  tags.
+  `feat/**` push) publishes nothing. The last job of a successful tag
+  release deploys the app to GitHub Pages.
 - Docs (`docs/`), the benchmark record (`docs/benchmarks.md`) and the
   informative comparison with SequenceAligner and SequenceMSAligner
   (`bench/compare_cpp.sh`).
 
 ### Known limitations
-- A build without the web app (`cargo install alignwave-cli` from
-  crates.io, or a wheel built from the sdist) serves and bundles a "web
-  build missing" stub page. The sdist and crates.io builds also record
-  `git_hash: "unknown"`. The release binaries and wheels are not affected.
 - GitHub Pages isolation through the service-worker shim is untested until
   the first deployment.
 - NEON and simd128 speed has not been measured (see `docs/benchmarks.md`).

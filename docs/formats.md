@@ -151,12 +151,13 @@ both always hold the same paths and bytes.
 `viewer.html` and the manifest's `git_hash` come from the build of the
 writer, not from the run. The release CLI binaries and the release wheels
 write the web app page and the commit they were built from, and the browser
-app writes its own page. A writer built without the web app writes a stub page saying "web build
-missing". This happens with `cargo install alignwave-cli` from crates.io
-unless `ALIGNWAVE_WEB_DIST` is set (see [cli.md](cli.md)), and with a wheel
-built from the sdist. A writer built outside a git checkout records
-`git_hash: "unknown"` (the sdist, a crates.io build). Both bundles are
-otherwise complete and open like any other.
+app writes its own page; so do `cargo install alignwave-cli` from crates.io
+and a wheel built from the sdist, which carry the release's page and commit
+(see [cli.md](cli.md)). A writer built from a checkout without the web build
+writes a stub page saying "web build missing", and one built without any of
+these sources of the commit (no packaged hash and no `.git` at the workspace
+root) records `git_hash: "unknown"`. Both bundles are otherwise complete and
+open like any other.
 
 Archive rules:
 

@@ -74,13 +74,15 @@ Windows x86_64) are built by `.github/workflows/release.yml` from the
 repository after the web app is built. Each one embeds the app as every
 bundle's `viewer.html` and the git commit as the manifest's `git_hash`.
 
-**Limitation of the sdist.** A wheel built from the sdist (`pip install` on a
-platform without a wheel, or `pip install --no-binary alignwave`) has
-neither. The sdist contains the Rust sources but not the web app and not the
-git history, so its bundles get the "web build missing" stub page as
-`viewer.html` and `git_hash: "unknown"`. Alignments, scores and every other
-bundle file are the same. Such a bundle still opens in the browser app
-(`alignwave view`, or the release page) and in `read_bundle`.
+**The sdist.** A wheel built from the sdist (`pip install` on a platform
+without a wheel, or `pip install --no-binary alignwave`) embeds the same: the
+release copies the built page and the commit hash into the sdist
+(`crates/alignwave-buildinfo/bundled/`), and the release job builds a wheel
+from the sdist to check both. An sdist made from a checkout without the web
+build (`maturin sdist` by hand) has neither; its bundles get the "web build
+missing" stub page as `viewer.html` and, built outside a git checkout,
+`git_hash: "unknown"`. Alignments, scores and every other bundle file are the
+same either way.
 
 ## Building from the repository
 
