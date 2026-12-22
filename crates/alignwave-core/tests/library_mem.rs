@@ -1,6 +1,8 @@
 //! Library builder memory: `library_memory_estimate` bounds the measured
 //! peak heap of `build(Builder::Library, ..)` (counting global allocator,
-//! one-thread pool as in the browser), and `library_recommended` applies
+//! one-thread pool as in the browser), including long pairs where the
+//! merge checkpoint store dominates; it is at least `merge_store_bytes` of
+//! the largest merge; and `library_recommended` applies
 //! `LIBRARY_DEFAULT_MAX_BYTES`. The measured table is in
 //! docs/benchmarks.md (`examples/library_mem.rs`).
 //!
@@ -10,7 +12,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use alignwave_core::msa::{
-    build, library_memory_estimate, library_recommended, Builder, MsaDp, LIBRARY_DEFAULT_MAX_BYTES,
+    build, library_memory_estimate, library_recommended, merge_store_bytes, Builder, MsaDp,
+    LIBRARY_DEFAULT_MAX_BYTES, MSA_TILE,
 };
 use alignwave_core::*;
 
@@ -129,11 +132,11 @@ fn library_memory_estimate_bounds_peak_and_sets_the_default() {
         .num_threads(1)
         .build()
         .unwrap();
-    for (n, len) in [(2, 50), (4, 120), (8, 120), (12, 80)] {
+    for (n, len) in [(2, 50), (4, 120), (8, 120), (12, 80), (2, 1000), (3, 600)] {
         for related in [true, false] {
             let s = seqs(n, len, related, 7 + n as u64);
             let peak = pool.install(|| peak_of_library_build(&s));
-            let est = library_memory_estimate(n, n * len);
+            let est = library_memory_estimate(n, n * len, MSA_TILE);
             assert!(
                 peak <= est,
                 "n {n}, len {len}, related {related}: peak {peak} > estimate {est}"
@@ -144,21 +147,49 @@ fn library_memory_estimate_bounds_peak_and_sets_the_default() {
     // Monotone in both arguments.
     let mut prev = 0;
     for n in [0, 1, 2, 3, 8, 64, 512, 4096] {
-        let e = library_memory_estimate(n, n * 300);
+        let e = library_memory_estimate(n, n * 300, MSA_TILE);
         assert!(e >= prev, "n {n}");
-        assert!(library_memory_estimate(n, n * 301) >= e);
+        assert!(library_memory_estimate(n, n * 301, MSA_TILE) >= e);
         prev = e;
     }
     // No overflow for absurd inputs: saturates.
-    assert_eq!(library_memory_estimate(usize::MAX, usize::MAX), u64::MAX);
+    assert_eq!(
+        library_memory_estimate(usize::MAX, usize::MAX, MSA_TILE),
+        u64::MAX
+    );
 
     // The default threshold is a browser tab's budget.
     assert_eq!(LIBRARY_DEFAULT_MAX_BYTES, 1 << 30);
-    assert!(library_recommended(&seqs(8, 300, true, 1)));
+    assert!(library_recommended(&seqs(8, 300, true, 1), MSA_TILE));
     let big: Vec<SeqRecord> = (0..400)
         .map(|k| rec(format!("b{k}"), vec![b'A'; 1000]))
         .collect();
-    assert!(!library_recommended(&big));
+    assert!(!library_recommended(&big, MSA_TILE));
     let total: usize = big.iter().map(|s| s.seq.len()).sum();
-    assert!(library_memory_estimate(big.len(), total) > LIBRARY_DEFAULT_MAX_BYTES);
+    assert!(library_memory_estimate(big.len(), total, MSA_TILE) > LIBRARY_DEFAULT_MAX_BYTES);
+
+    // Long inputs: the merge's checkpoint store (every TileResult until the
+    // merge ends) dominates, and the estimate covers it at any tile.
+    for tile in [16, 64, 256] {
+        assert!(library_memory_estimate(2, 6000, tile) >= merge_store_bytes(3000, 3000, tile));
+        // The dna3 + dna4 fixtures: 51 473 and 65 794 residues.
+        let (a, b) = (51_473, 65_794);
+        let store = merge_store_bytes(a, b, tile);
+        assert!(library_memory_estimate(2, a + b, tile) >= store);
+        if tile <= 64 {
+            assert!(store > LIBRARY_DEFAULT_MAX_BYTES, "tile {tile}: {store}");
+        }
+    }
+    // Store bytes: at least the TileResult payload of every tile
+    // (bottom and right H/E/F i32 boundaries plus the LOD grid).
+    let tiles = 3000usize.div_ceil(64).pow(2) as u64;
+    assert!(merge_store_bytes(3000, 3000, 64) >= tiles * (12 * 65 + 12 * 64 + 4 * 256));
+    let long = vec![
+        rec("x".into(), vec![b'A'; 51_473]),
+        rec("y".into(), vec![b'C'; 65_794]),
+    ];
+    assert!(!library_recommended(&long, MSA_TILE));
+    // The tile matters: a larger tile has fewer, bigger tiles but the
+    // per-cell cost falls.
+    assert!(merge_store_bytes(3000, 3000, 16) > merge_store_bytes(3000, 3000, 256));
 }

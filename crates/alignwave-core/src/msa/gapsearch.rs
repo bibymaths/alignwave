@@ -34,10 +34,11 @@ pub struct GapGrid {
 }
 
 /// Reference gap models of the built-in matrices, alignwave
-/// [`GapModel`] values `(open, extend)` in reported units: the NCBI BLAST
-/// default gap costs for each matrix (BLAST+ `blastp` / `blastn`, see
-/// docs/formats.md, deviation 8). The NCBI costs are used literally as
-/// alignwave's `open` (first gap residue) and `extend`.
+/// [`GapModel`] values `(open, extend)` in reported units: for the
+/// protein matrices the NCBI BLAST+ `blastp` default gap costs of each
+/// matrix, for EDNAFULL the EMBOSS `needle` defaults (gap open 10, gap
+/// extend 0.5); see docs/formats.md, deviation 8. They are used literally
+/// as alignwave's `open` (first gap residue) and `extend`.
 const REFERENCE_GAPS: [(&str, f64, f64); 9] = [
     ("BLOSUM62", -11.0, -1.0),
     ("EDNAFULL", -10.0, -0.5),
@@ -54,7 +55,8 @@ const REFERENCE_GAPS: [(&str, f64, f64); 9] = [
 /// [`SubstMatrix::name`] (exact, upper case, as [`SubstMatrix::builtin`]
 /// names them): BLOSUM62 −11/−1, EDNAFULL −10/−0.5, BLOSUM45 −15/−2,
 /// BLOSUM50 −13/−2, BLOSUM80 −10/−1, BLOSUM90 −10/−1, PAM30 −9/−1,
-/// PAM70 −10/−1, PAM250 −14/−2 (NCBI BLAST defaults). `None` for any other
+/// PAM70 −10/−1, PAM250 −14/−2 (NCBI `blastp` defaults; EDNAFULL: EMBOSS
+/// `needle` defaults). `None` for any other
 /// matrix (PAM120, a matrix file, [`SubstMatrix::simple`]).
 pub fn reference_gaps(m: &SubstMatrix) -> Option<GapModel> {
     REFERENCE_GAPS
@@ -134,9 +136,10 @@ fn score_point(
 ///
 /// Each point `(open, extend)` is one [`GapModel`] with exactly those
 /// values. Upstream's sanity check skips points with
-/// `|open| < 3 · |extend|` (lines 3259–3262); they score `i64::MIN`. Every
-/// other point runs upstream's steps (lines 3264–3333): [`distance_matrix`] under
-/// the point's gaps, a [`TreeMethod::Upgma`] tree (upstream always uses
+/// `|open| < 3 · |extend|` (lines 3259–3262); they score `i64::MIN`.
+/// Every other point runs upstream's steps (lines 3264–3333):
+/// [`distance_matrix`] under the point's gaps, a [`TreeMethod::Upgma`]
+/// tree (upstream always uses
 /// UPGMA here) and the [`Builder::Progressive`] MSA ([`build`] with `dp`,
 /// private stores, no playback; unbanded, so the tile does not change the
 /// result). Each candidate MSA gets two [`sp_score`]s (exact, deviation 7):
@@ -148,8 +151,9 @@ fn score_point(
 /// that point's own gaps, so milder gaps always score higher and its
 /// search always picks the mildest corner of the grid. alignwave scores
 /// every candidate under one fixed reference [`GapModel`]: `ref_gaps` when
-/// given, else [`reference_gaps`] of `m` (the NCBI BLAST defaults:
-/// BLOSUM62 −11/−1, EDNAFULL −10/−0.5, …). The reference model only
+/// given, else [`reference_gaps`] of `m` (NCBI `blastp` defaults for the
+/// protein matrices, e.g. BLOSUM62 −11/−1; EMBOSS `needle` defaults for
+/// EDNAFULL, −10/−0.5). The reference model only
 /// scores; each MSA is still built under its own point's gaps.
 ///
 /// SP gap scoring (deviation 7): upstream's `calculate_sp_score` rounds the
@@ -158,9 +162,9 @@ fn score_point(
 /// alignwave's [`sp_score`] charges the exact quarter-unit penalties, so
 /// grid scores, and possibly the chosen point, can differ from upstream's.
 ///
-/// Choice: the highest `sp_ref`; ties go to the first point in grid order (open is
-/// the outer loop, extend the inner), as upstream's strict `>` scan over the
-/// row-major results (lines 3337–3345).
+/// Choice: the highest `sp_ref`; ties go to the first point in grid order
+/// (open is the outer loop, extend the inner), as upstream's strict `>`
+/// scan over the row-major results (lines 3337–3345).
 ///
 /// Gap semantics (deviation 2): upstream charges `gap_open + gap_extend` for
 /// a gap's first residue, alignwave's [`GapModel`] charges `open`. The grid

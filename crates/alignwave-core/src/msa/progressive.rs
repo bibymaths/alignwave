@@ -344,10 +344,17 @@ pub fn build(
     Ok((Msa { ids, rows }, steps))
 }
 
-/// The callback of [`replay_merges`]: a step, its recomputed store and its
-/// tile mask.
-pub(crate) type MergeVisit<'a> =
-    dyn FnMut(&MergeStep, &MemStore, Option<&TileMask>) -> Result<()> + 'a;
+/// What [`replay_merges`] hands its callback for a wanted step.
+pub(crate) enum Replayed<'s> {
+    /// The recomputed store and the merge's tile mask (`Some` when banded).
+    Store(&'s MemStore, Option<&'s TileMask>),
+    /// The recomputed merge's path or score differs from the record (the
+    /// step is skipped; later steps still replay from the recorded paths).
+    Mismatch,
+}
+
+/// The callback of [`replay_merges`].
+pub(crate) type MergeVisit<'a> = dyn FnMut(&MergeStep, Replayed<'_>) -> Result<()> + 'a;
 
 /// Recompute the checkpoint stores of chosen merges of a finished
 /// [`build`], without the original stores.
@@ -359,12 +366,13 @@ pub(crate) type MergeVisit<'a> =
 /// for which `want` is true is re-run into a fresh [`MemStore`] (with its
 /// recorded band, and for [`Builder::Library`] the library bonus; the
 /// library is rebuilt once, only if some merge is wanted) and `visit`
-/// receives the step, the store and the merge's tile mask (`Some` for a
-/// banded merge).
+/// receives the step and [`Replayed::Store`] (the store and the merge's
+/// tile mask, `Some` for a banded merge), or [`Replayed::Mismatch`] when
+/// the recomputed path or score differs from the record.
 ///
 /// Errors: `InvalidInput` when `steps` do not fit `tree` and `seqs`
-/// (children not ready, profile lengths or the recomputed path or score
-/// differing from the record); errors of the DP and of `visit` propagate.
+/// (step count, children, profile lengths or path ends); errors of the DP
+/// and of `visit` propagate.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn replay_merges(
     builder: Builder,
@@ -433,15 +441,16 @@ pub(crate) fn replay_merges(
             let mem = MemStore::new();
             let (_, path, score) = merge_core(&a, &b, m, g, dp, s.band, bonus, &mem, &NoProgress)?;
             if path != s.path || from_units(score as i64) != s.score {
-                return Err(bad(format!("step {}: recomputed merge differs", s.index)));
+                visit(s, Replayed::Mismatch)?;
+            } else {
+                let grid = TileGrid {
+                    m: a.len(),
+                    n: b.len(),
+                    tile: dp.tile,
+                };
+                let mask = s.band.map(|(lo, hi)| TileMask::band(grid, lo, hi));
+                visit(s, Replayed::Store(&mem, mask.as_ref()))?;
             }
-            let grid = TileGrid {
-                m: a.len(),
-                n: b.len(),
-                tile: dp.tile,
-            };
-            let mask = s.band.map(|(lo, hi)| TileMask::band(grid, lo, hi));
-            visit(s, &mem, mask.as_ref())?;
         }
         nodes[node] = Some((apply_path(&a, &b, &s.path), [ta, tb].concat()));
     }

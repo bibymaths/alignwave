@@ -146,9 +146,10 @@ fn identity_matrix(msa: &Msa) -> Vec<Vec<f64>> {
 /// 1. Validate: fewer than 2 sequences is
 ///    `InvalidInput("msa needs at least 2 sequences")`; empty
 ///    `opts.builders`, `opts.gaps == None` with no `opts.ref_gaps` for a
-///    matrix without a reference gap model, a duplicate sequence id (named in the message; FASTA
-///    reading does not rename duplicates, call [`crate::make_ids_unique`]
-///    first) and `opts.tile == 0` are `InvalidInput`; a kernel that cannot
+///    matrix without a reference gap model, a duplicate sequence id (named
+///    in the message; FASTA reading does not rename duplicates, call
+///    [`crate::make_ids_unique`] first) and `opts.tile == 0` are
+///    `InvalidInput`; a kernel that cannot
 ///    run here is `Unsupported`. `opts.tile` and `opts.kernel` go to every
 ///    profile merge ([`MsaDp`]).
 /// 2. Gaps: `opts.gaps`, or [`gap_search`] with `opts.ref_gaps` when

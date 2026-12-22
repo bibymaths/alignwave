@@ -278,10 +278,11 @@ inner). Both scores are kept: `GapGrid::sp_ref` (selection) and
 `GapGrid::sp_self` (upstream's score), in `report/gap_grid.tsv`; the
 `gap_grid` plot shows `sp_ref` and names the reference model in its title.
 
-Reference models, the NCBI BLAST+ default gap costs for each matrix (BLAST+
-`blastp` / `blastn` defaults, NCBI BLAST Command Line Applications User
-Manual, options `-gapopen` / `-gapextend`), used literally as alignwave
-`open` (first gap residue) and `extend`:
+Reference models, used literally as alignwave `open` (first gap residue)
+and `extend`: for the protein matrices the NCBI BLAST+ `blastp` default
+gap costs of each matrix (NCBI BLAST Command Line Applications User Manual,
+options `-gapopen` / `-gapextend`); for EDNAFULL the EMBOSS `needle`
+defaults (`-gapopen 10.0 -gapextend 0.5`, the EMBOSS needle manual page):
 
 | Matrix | open | extend |
 |---|---|---|

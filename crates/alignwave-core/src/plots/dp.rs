@@ -229,6 +229,12 @@ pub fn lod_mosaic(
 /// bin it overlaps. A bin that overlaps no window with a store (anchor
 /// runs, pure-gap stretches, the regions off the path) is `NaN`.
 ///
+/// Scale: each window is its own DP, started from `(0, 0)` of the window,
+/// so its values are that window's H scores, not the global DP's; windows
+/// are not offset by the score of the path before them. Colours compare
+/// cells within a window, not across windows (the heatmap legend says
+/// so).
+///
 /// Errors: `InvalidInput` when `stores.len() != windows.len()` or a window
 /// does not fit `m x n` (or its grid does not match its ranges); store
 /// errors from [`lod_mosaic`] unchanged.
@@ -477,8 +483,9 @@ pub fn dp_heatmap(
 /// ([`anchor_segments`]) is drawn as a diagonal segment from lattice point
 /// `(qpos, tpos)` to `(qpos + len, tpos + len)`, one SVG `<line>` in
 /// [`style::ANCHOR`], 4 px wide, under the path (which is drawn last, on
-/// top). A legend line "white: anchors" sits under the colour bar when
-/// there are anchors. With no anchors this is exactly [`dp_heatmap`].
+/// top). Two legend lines sit under the colour bar when there are
+/// anchors: "white: anchors" and "H per window" (each window of a
+/// [`stitched_mosaic`] shows its own DP's values). With no anchors this is exactly [`dp_heatmap`].
 /// Errors: as [`dp_heatmap`], and `InvalidInput` for an anchor that leaves
 /// the DP.
 pub fn dp_heatmap_anchored(
@@ -577,6 +584,14 @@ pub fn dp_heatmap_anchored(
             left + pw + 24.0,
             top + ph + 44.0,
             "white: anchors",
+            11.0,
+            Anchor::Start,
+            0.0,
+        );
+        s.text(
+            left + pw + 24.0,
+            top + ph + 58.0,
+            "H per window",
             11.0,
             Anchor::Start,
             0.0,

@@ -5,7 +5,8 @@
 //! (260 protein points, 176 DNA points; points failing upstream's
 //! `|open| >= 3 |extend|` check are skipped), so every test that searches
 //! uses 3 sequences of 30–40 residues, except the prot1–prot4 fixture
-//! tests (reference-model choice, deviation 8). The other driver tests pass explicit
+//! tests (reference-model choice, deviation 8; the full prot1–4 one runs in
+//! release builds only). The other driver tests pass explicit
 //! gaps and use 4–5 sequences of about 40 residues.
 
 use std::sync::Mutex;
@@ -529,10 +530,11 @@ fn gap_search_choice_is_not_the_mildest_corner_prot1_2() {
     check_prot_fixtures(&["prot1", "prot2"]);
 }
 
-/// The heaviest test here: about 150 CPU-seconds in a debug build (2.6 s
-/// wall on 96 threads), 260 progressive MSAs of 4 sequences up to 443
-/// residues.
+/// 260 progressive MSAs of 4 sequences up to 443 residues: about 150
+/// CPU-seconds in a debug build, so release only (CI's release-only step
+/// runs it); `..._prot1_2` is the debug-build check.
 #[test]
+#[cfg_attr(debug_assertions, ignore = "full prot1-4 grid: release only")]
 fn gap_search_choice_is_not_the_mildest_corner_prot1_4() {
     check_prot_fixtures(&["prot1", "prot2", "prot3", "prot4"]);
 }

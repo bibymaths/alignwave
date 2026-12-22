@@ -1,7 +1,8 @@
 //! Peak heap of the Library MSA builder against sequence count.
 //!
 //! Run: `cargo run --release -p alignwave-core --example library_mem`
-//! (optional arguments: the sequence counts, default 4 8 16 32 64 128 256).
+//! (optional arguments: the short-set sequence counts, default 4 8 16 32
+//! 64 128 256; with arguments the long set is left out).
 //!
 //! A counting `#[global_allocator]` tracks live heap bytes. For each N it
 //! builds N sequences of 300 residues from `tests/data/prot3.fasta`
@@ -13,16 +14,19 @@
 //! above the live bytes at the start of the build, the estimate of
 //! `library_memory_estimate` and the build time.
 //!
-//! Two sets per N: `family` (the copies above) and `random` (unrelated
-//! uniform random sequences of 300 residues), the worst case for the
-//! consistency library's extension.
+//! Two short sets per N: `family` (the copies above) and `random`
+//! (unrelated uniform random sequences of 300 residues), the worst case for
+//! the consistency library's extension. One long set, `long`: N = 2, 3, 4
+//! copies (15 % substitutions) of a 2 000, 5 000 or 10 000 residue
+//! ancestor made by repeating prot1–prot4 end to end, where the merges'
+//! checkpoint stores dominate. Merge tile: `MSA_TILE` (64).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
-use alignwave_core::msa::{build, library_memory_estimate, Builder, MsaDp};
+use alignwave_core::msa::{build, library_memory_estimate, Builder, MsaDp, MSA_TILE};
 use alignwave_core::*;
 
 struct Counting;
@@ -152,24 +156,39 @@ fn measure(seqs: &[SeqRecord]) -> (usize, f64) {
     (peak, secs)
 }
 
+fn fixture(name: &str) -> Vec<u8> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/data")
+        .join(format!("{name}.fasta"));
+    read_fasta(&p).unwrap().0.remove(0).seq
+}
+
 fn main() {
     let counts: Vec<usize> = std::env::args()
         .skip(1)
         .map(|a| a.parse().expect("sequence count"))
         .collect();
+    let long = counts.is_empty();
     let counts = if counts.is_empty() {
         vec![4, 8, 16, 32, 64, 128, 256]
     } else {
         counts
     };
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/prot3.fasta");
-    let (recs, _) = read_fasta(&p).unwrap();
-    let anc = recs[0].seq[..LEN].to_vec();
+    let anc = fixture("prot3")[..LEN].to_vec();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
         .unwrap();
     println!("set\tN\ttotal_len\tpeak_bytes\testimate_bytes\tseconds");
+    let row = |set: &str, seqs: &[SeqRecord]| {
+        let n = seqs.len();
+        let total: usize = seqs.iter().map(|s| s.seq.len()).sum();
+        let (peak, secs) = pool.install(|| measure(seqs));
+        println!(
+            "{set}\t{n}\t{total}\t{peak}\t{}\t{secs:.2}",
+            library_memory_estimate(n, total, MSA_TILE)
+        );
+    };
     for &n in &counts {
         for set in ["family", "random"] {
             let mut rng = SplitMix64(42);
@@ -177,12 +196,20 @@ fn main() {
                 "family" => family(&anc, n, &mut rng),
                 _ => random(n, &mut rng),
             };
-            let total: usize = seqs.iter().map(|s| s.seq.len()).sum();
-            let (peak, secs) = pool.install(|| measure(&seqs));
-            println!(
-                "{set}\t{n}\t{total}\t{peak}\t{}\t{secs:.2}",
-                library_memory_estimate(n, total)
-            );
+            row(set, &seqs);
+        }
+    }
+    if long {
+        let joined: Vec<u8> = ["prot1", "prot2", "prot3", "prot4"]
+            .iter()
+            .flat_map(|f| fixture(f))
+            .collect();
+        for len in [2_000, 5_000, 10_000] {
+            let big: Vec<u8> = joined.iter().cycle().take(len).copied().collect();
+            for n in [2, 3, 4] {
+                let mut rng = SplitMix64(42);
+                row(&format!("long{len}"), &family(&big, n, &mut rng));
+            }
         }
     }
 }

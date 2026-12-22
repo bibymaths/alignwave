@@ -28,7 +28,7 @@ use crate::io::{
     write_pair_stats_json, write_stockholm, write_submission_xml, write_traceback_tsv,
     write_tsv_matrix, SubmissionInfo,
 };
-use crate::msa::{replay_merges, MergeStep, MsaDp, MsaOptions, MsaResult, TreeMethod};
+use crate::msa::{replay_merges, MergeStep, MsaDp, MsaOptions, MsaResult, Replayed, TreeMethod};
 use crate::plots::{
     anchor_segments, blocks_comparison, dp_heatmap, dp_heatmap_anchored, lod_mosaic,
     method_comparison, msa_plots, residue_support_panel, stitched_mosaic, substitution_heatmap,
@@ -676,16 +676,50 @@ fn merge_heatmaps(
             .checked_mul(s.right_len + 1)
             .is_some_and(|c| c <= FULL_MATRIX_MAX_CELLS)
     };
-    let mut mosaics: BTreeMap<usize, LodMosaic> = BTreeMap::new();
+    // One merge at a time: mosaic, pool and plot, then drop the mosaic.
+    // Rendered files (or the warning) are kept by step index and added in
+    // step order.
+    let render = |s: &MergeStep, mo: &LodMosaic| -> Result<PlotSet> {
+        let set = dp_heatmap(
+            mo,
+            &s.path,
+            Mode::Global,
+            &format!("DP matrix (merge {})", s.run_id),
+            fmts,
+        )?;
+        let prefix = format!("plots/dp_heatmap_{}", Mode::Global.name());
+        let dir = run_dir(&s.run_id);
+        Ok(PlotSet {
+            files: set
+                .files
+                .into_iter()
+                .map(|(p, b)| {
+                    let ext = p.strip_prefix(&prefix).unwrap_or(&p).to_string();
+                    (format!("plots/dp_heatmap_merge_{dir}{ext}"), b)
+                })
+                .collect(),
+        })
+    };
+    let mut done: BTreeMap<usize, std::result::Result<PlotSet, (&str, String)>> = BTreeMap::new();
     for s in &r.steps {
         if let Some(st) = stores.get(&s.run_id) {
             let o = open_store(st)?;
             let grid = grid_of(s);
             let mask = s.band.map(|(lo, hi)| TileMask::band(grid, lo, hi));
-            mosaics.insert(s.index, lod_mosaic(o.get(), grid, mask.as_ref())?);
+            let mo = lod_mosaic(o.get(), grid, mask.as_ref())?;
+            done.insert(s.index, Ok(render(s, &mo)?));
         }
     }
     let want = |s: &MergeStep| stores.get(&s.run_id).is_none() && small(s);
+    let mismatch = |s: &MergeStep, why: &str| {
+        (
+            "dp_heatmap_skipped_replay_mismatch",
+            format!(
+                "{}: recomputing the merge without its store {why}; no DP heatmap",
+                s.run_id
+            ),
+        )
+    };
     if r.steps.iter().any(want) {
         let seqs: Vec<SeqRecord> = (0..r.msa.nseq())
             .map(|k| SeqRecord {
@@ -700,7 +734,7 @@ fn merge_heatmaps(
             tile: opts.tile,
             kernel: r.kernel,
         };
-        replay_merges(
+        let replayed = replay_merges(
             r.chosen,
             &seqs,
             &r.tree,
@@ -709,16 +743,33 @@ fn merge_heatmaps(
             dp,
             &r.steps,
             &want,
-            &mut |s, st, mask| {
-                mosaics.insert(s.index, lod_mosaic(st, grid_of(s), mask)?);
+            &mut |s, rep| {
+                let out = match rep {
+                    Replayed::Store(st, mask) => Ok(render(s, &lod_mosaic(st, grid_of(s), mask)?)?),
+                    Replayed::Mismatch => Err(mismatch(s, "gave another path or score")),
+                };
+                done.insert(s.index, out);
                 Ok(())
             },
-        )?;
+        );
+        match replayed {
+            Ok(()) => {}
+            // The steps do not fit the tree and sequences: every wanted
+            // step not rendered yet is skipped with the warning.
+            Err(AwError::InvalidInput(e)) => {
+                for s in r.steps.iter().filter(|s| want(s)) {
+                    done.entry(s.index)
+                        .or_insert_with(|| Err(mismatch(s, &format!("failed ({e})"))));
+                }
+            }
+            Err(e) => return Err(e),
+        }
     }
     for s in &r.steps {
-        let dir = run_dir(&s.run_id);
-        let Some(mo) = mosaics.get(&s.index) else {
-            f.warn(
+        match done.remove(&s.index) {
+            Some(Ok(set)) => f.plots(set)?,
+            Some(Err((code, msg))) => f.warn(code, msg, Some(&s.run_id)),
+            None => f.warn(
                 "dp_heatmap_skipped_large",
                 format!(
                     "{}: no checkpoint store and the {} x {} merge exceeds the \
@@ -728,27 +779,8 @@ fn merge_heatmaps(
                     s.right_len + 1
                 ),
                 Some(&s.run_id),
-            );
-            continue;
-        };
-        let set = dp_heatmap(
-            mo,
-            &s.path,
-            Mode::Global,
-            &format!("DP matrix (merge {})", s.run_id),
-            fmts,
-        )?;
-        let prefix = format!("plots/dp_heatmap_{}", Mode::Global.name());
-        f.plots(PlotSet {
-            files: set
-                .files
-                .into_iter()
-                .map(|(p, b)| {
-                    let ext = p.strip_prefix(&prefix).unwrap_or(&p).to_string();
-                    (format!("plots/dp_heatmap_merge_{dir}{ext}"), b)
-                })
-                .collect(),
-        })?;
+            ),
+        }
     }
     Ok(())
 }
@@ -779,14 +811,19 @@ fn merge_heatmaps(
 ///   merge of `(m + 1)(n + 1) <= 4e6` cells is recomputed into a
 ///   [`MemStore`] (the chosen builder's merges replayed from the input
 ///   sequences, the tree and the recorded paths); a larger merge gets
-///   warning `dp_heatmap_skipped_large` with its run id.
+///   warning `dp_heatmap_skipped_large` with its run id. A recompute that
+///   does not reproduce the recorded path and score, or steps that do not
+///   fit the tree, skip the plot with warning
+///   `dp_heatmap_skipped_replay_mismatch` (run id) instead of failing the
+///   bundle. One merge's mosaic is held at a time.
 /// - `report/consensus.fasta`, `report/conservation.tsv`,
 ///   `report/builder_scores.tsv`, `report/refine_trace.tsv`,
 ///   `report/merge_steps.tsv`, `report/gap_grid.tsv` (when the grid search
 ///   ran: a `#` line naming the reference gaps, then `gap_open`,
-///   `gap_extend`, `sp_ref`, `sp_self`; `NA` for skipped points), `report/summary.json` and `report/submission.xml` (filled from
-///   this run: `bo.command`, `bo.bundle_name`, the input names, the
-///   alphabet and `opts.refine_rounds` as `iterations`).
+///   `gap_extend`, `sp_ref`, `sp_self`; `NA` for skipped points),
+///   `report/summary.json` and `report/submission.xml` (filled from this
+///   run: `bo.command`, `bo.bundle_name`, the input names, the alphabet
+///   and `opts.refine_rounds` as `iterations`).
 /// - `manifest.json` (seeds `[opts.seed]`, kernel [`MsaResult::kernel`];
 ///   warning `dp_tiles_skipped_no_store` per merge without a store),
 ///   `viewer.html`.

@@ -149,9 +149,10 @@ pub fn fft_diagonal(a: &[f64], b: &[f64]) -> i64 {
 ///
 /// `diagonal` is clamped to `[−(m − 1), n − 1]` and the half-width is
 /// [`fft_half_width`]`(m, n)` = `min(max(50, max(m, n) / 4), max(m, n))`,
-/// as upstream (lines 1845–1847, 1680–1681 and 1692). The band is then widened minimally to hold diagonal 0 (the start
-/// `(0, 0)`) and `n − m` (the end `(m, n)`), so it contains a monotone path
-/// between them; `widened` says whether that changed it.
+/// as upstream (lines 1845–1847, 1680–1681 and 1692). The band is then
+/// widened minimally to hold diagonal 0 (the start `(0, 0)`) and `n − m`
+/// (the end `(m, n)`), so it contains a monotone path between them;
+/// `widened` says whether that changed it.
 pub fn fft_band(m: usize, n: usize, diagonal: i64) -> (i64, i64, bool) {
     let (mi, ni) = (m as i64, n as i64);
     let d = if m >= 1 && n >= 1 {

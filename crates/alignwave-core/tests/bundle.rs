@@ -784,6 +784,49 @@ fn msa_bundle_has_one_heatmap_per_merge_from_store_or_recomputed() {
 }
 
 #[test]
+fn msa_merge_replay_mismatch_skips_that_plot_with_a_warning() {
+    let seqs: Vec<SeqRecord> = MSA_SEQS.iter().map(|(i, s)| rec(i, s)).collect();
+    let mut opts = msa_opts();
+    opts.playback = false;
+    let mem = |_: &str| -> Result<Box<dyn CheckpointStore>> { Ok(Box::new(MemStore::new())) };
+    let r = run_msa(seqs, &opts, &mem, &NoProgress).unwrap();
+    assert!(r.steps.len() >= 2);
+    let warned = |c: &BundleContents| -> Vec<String> {
+        c.manifest
+            .warnings
+            .iter()
+            .filter(|w| w.code == "dp_heatmap_skipped_replay_mismatch")
+            .map(|w| w.run_id.clone().unwrap())
+            .collect()
+    };
+    // A recorded score the recompute cannot reproduce: that step only.
+    let mut bad = r.clone();
+    bad.steps[0].score += 1.0;
+    let c = write_msa_bundle(&bad, &opts, &RunStores::new(), &bopts(vec![])).unwrap();
+    assert_eq!(warned(&c), vec![bad.steps[0].run_id.clone()]);
+    let heat = merge_heatmaps(&c);
+    assert!(!heat
+        .keys()
+        .any(|p| p.contains(&format!("_{}.", bad.steps[0].run_id))));
+    for s in &bad.steps[1..] {
+        assert!(heat.contains_key(&format!("plots/dp_heatmap_merge_{}.svg", s.run_id)));
+    }
+    // Steps that do not fit the tree: every recomputed plot is skipped,
+    // the bundle is still written.
+    let mut bad = r.clone();
+    bad.steps[0].left_len += 1;
+    let c = write_msa_bundle(&bad, &opts, &RunStores::new(), &bopts(vec![])).unwrap();
+    assert_eq!(
+        warned(&c),
+        bad.steps
+            .iter()
+            .map(|s| s.run_id.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(merge_heatmaps(&c).is_empty());
+}
+
+#[test]
 fn msa_merge_over_the_recompute_limit_is_skipped_with_a_warning() {
     // 2000 x 2000 profiles: (m + 1)(n + 1) = 4 004 001 > 4e6 cells.
     let a: Vec<u8> = b"ACGT".iter().cycle().take(2000).copied().collect();

@@ -33,11 +33,12 @@ pub use driver::{run_msa, MsaOptions, MsaResult, STAGE_CONSENSUS, STAGE_TREE};
 pub use fft_banded::{fft_band, fft_diagonal, fft_half_width, residue_signal, FFT_HALF_WIDTH};
 pub use gapsearch::{gap_search, reference_gaps, GapGrid, STAGE_GAP_SEARCH};
 pub use library::{
-    library_memory_estimate, library_recommended, LIBRARY_DEFAULT_MAX_BYTES, STAGE_LIBRARY_PAIRS,
+    library_memory_estimate, library_recommended, merge_store_bytes, LIBRARY_DEFAULT_MAX_BYTES,
+    STAGE_LIBRARY_PAIRS,
 };
 pub use profile::{Profile, ProfileScorer, GAP_SLOT, PROFILE_SLOTS};
-pub(crate) use progressive::replay_merges;
 pub use progressive::{build, build_all, merge_msas, MsaDp, MSA_TILE};
+pub(crate) use progressive::{replay_merges, Replayed};
 pub use refine::{refine, REFINE_WORKERS, STAGE_REFINE};
 pub use sp::sp_score;
 pub use steps::{best_of, Builder, MergeStep};
