@@ -3,11 +3,11 @@
 //! (`python/alignwave/__init__.py`; typed in `__init__.pyi`).
 //!
 //! - Every compute call runs with the GIL released, on a worker thread, and
-//!   honours Ctrl-C ([`run`]).
+//!   honours Ctrl-C (`run`).
 //! - Inputs go through core's FASTA parser, so every change is a warning
-//!   on the result and in the manifest ([`input`]).
+//!   on the result and in the manifest (`input`).
 //! - Bundles and plots come from the same core writers as the CLI
-//!   ([`bundle`]); the manifest's `environment` is
+//!   (`bundle`); the manifest's `environment` is
 //!   `Environment::native()`.
 
 use pyo3::prelude::*;

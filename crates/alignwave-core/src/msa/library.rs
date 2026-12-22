@@ -399,8 +399,8 @@ fn primary(a: &SeqRecord, b: &SeqRecord, opts: &PairwiseOptions) -> Result<Vec<O
     if a.seq.is_empty() || b.seq.is_empty() {
         return Ok(map);
     }
-    // Global with playback off runs linear-space Hirschberg and never asks
-    // for a store.
+    // align_linear: Global without playback on linear-space Hirschberg,
+    // which never asks for a store.
     let store_for = |_: &str| -> Result<Box<dyn CheckpointStore>> { Ok(Box::new(MemStore::new())) };
     let r = crate::align::pairwise::align_linear(a, b, opts, &store_for, &NoProgress)?;
     let (mut x, mut y) = (0u32, 0u32);

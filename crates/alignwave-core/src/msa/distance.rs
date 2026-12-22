@@ -19,8 +19,10 @@ pub const STAGE_DISTANCES: &str = "distances";
 /// `D = 1 − identity`. A pairwise global alignment has no gap-gap columns,
 /// so upstream's "compared" is the alignment length.
 ///
-/// Each pair runs [`align()`]'s DP in [`Mode::Global`] with `playback = false`
-/// (linear-space Hirschberg, no checkpoint stores), anchoring `Off` (so
+/// Each pair runs [`crate::align()`]'s DP in [`Mode::Global`] with
+/// `playback = false`, always on linear-space Hirschberg (never the
+/// in-memory tiled path `align` takes for small no-playback runs: pairs
+/// run in parallel, inside parallel gap-search points), anchoring `Off` (so
 /// every pair is a full Hirschberg run, never anchored) and the `Auto`
 /// kernel. An empty sequence is not aligned: its alignment is all
 /// gaps, so the distance is 1 against a non-empty sequence and 0 against an
@@ -35,7 +37,7 @@ pub const STAGE_DISTANCES: &str = "distances";
 ///
 /// Errors: fewer than 2 sequences is
 /// `InvalidInput("msa needs at least 2 sequences")`; bad gaps and other
-/// [`align()`] errors propagate.
+/// [`crate::align()`] errors propagate.
 pub fn distance_matrix(
     seqs: &[SeqRecord],
     m: &SubstMatrix,
