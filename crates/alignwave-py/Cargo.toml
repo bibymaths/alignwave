@@ -10,6 +10,9 @@ rust-version.workspace = true
 # Embeds web/dist/index.html (or a stub) as every bundle's viewer.html and
 # the git hash for the manifest, through alignwave-buildinfo as the CLI does.
 build = "build.rs"
+# Not on crates.io: the Python package ships as wheels on PyPI, the wasm
+# module only inside the web app page.
+publish = false
 
 [lib]
 name = "alignwave"

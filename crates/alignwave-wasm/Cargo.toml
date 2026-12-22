@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
+# Not on crates.io: the Python package ships as wheels on PyPI, the wasm
+# module only inside the web app page.
+publish = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]

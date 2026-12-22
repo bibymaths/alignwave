@@ -1,0 +1,77 @@
+name: Pages
+
+# The browser app on GitHub Pages (ruling R104). Every run builds web/dist
+# (index.html + coi-serviceworker.js, the COOP/COEP service-worker shim that
+# gives the page cross-origin isolation on Pages) and uploads it as the Pages
+# artifact; only a pushed v* tag deploys it.
+#
+# Deploying from a tag needs the github-pages environment to allow v* tags
+# (Settings -> Environments -> github-pages -> deployment branches and tags).
+
+on:
+  push:
+    branches: [main, "feat/**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install wasm-bindgen-cli (Cargo.lock version)
+        run: |
+          v=$(cargo metadata --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version' | sort -u)
+          cargo install wasm-bindgen-cli --version "$v" --locked
+      - name: Install binaryen (wasm-opt)
+        run: |
+          v=version_123
+          curl -sSfL -o "$RUNNER_TEMP/binaryen.tar.gz" \
+            "https://github.com/WebAssembly/binaryen/releases/download/$v/binaryen-$v-x86_64-linux.tar.gz"
+          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-$v/bin" >> "$GITHUB_PATH"
+      - name: build the browser module
+        run: scripts/build-wasm.sh
+      - name: build the web app
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+          ls -l dist
+          test -f dist/index.html
+          test -f dist/coi-serviceworker.js
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/dist
+
+  deploy:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/deploy-pages@v4

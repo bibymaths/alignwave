@@ -1,0 +1,411 @@
+name: Release
+
+# Two kinds of run (ruling R102):
+#
+# - The release: a pushed `v*` tag (the tag must equal the workspace
+#   version, e.g. v0.1.0). Builds everything below, then publishes: the
+#   crates to crates.io, the wheels and sdist to PyPI, a GitHub release with
+#   every artifact attached. GitHub Pages is deployed by pages.yml.
+# - The dry run: a push to a feat/** branch whose head commit message
+#   contains [release-dry-run]. Builds and checks everything, uploads it as
+#   workflow artifacts, and publishes nothing: every publishing step also
+#   requires a v* tag. (workflow_dispatch is not used: a workflow file can
+#   only be dispatched once it is on the default branch.)
+#
+# Every job carries the same gate, so a feat/** push without the marker
+# runs nothing here.
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["feat/**"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The web app, built once: web/dist (index.html + coi-serviceworker.js)
+  # for the CLI and wheel builds to embed, and alignwave-web-<version>.html.
+  web:
+    if: startsWith(github.ref, 'refs/tags/v') || contains(github.event.head_commit.message, '[release-dry-run]')
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: version (and, on a tag, tag == v<version>)
+        id: version
+        run: |
+          v=$(cargo metadata --format-version 1 --no-deps --locked \
+            | jq -r '.packages[] | select(.name == "alignwave-cli") | .version')
+          echo "workspace version: $v"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v$v" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match the workspace version v$v" >&2
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Install wasm-bindgen-cli (Cargo.lock version)
+        run: |
+          v=$(cargo metadata --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version' | sort -u)
+          cargo install wasm-bindgen-cli --version "$v" --locked
+      - name: Install binaryen (wasm-opt)
+        run: |
+          v=version_123
+          curl -sSfL -o "$RUNNER_TEMP/binaryen.tar.gz" \
+            "https://github.com/WebAssembly/binaryen/releases/download/$v/binaryen-$v-x86_64-linux.tar.gz"
+          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-$v/bin" >> "$GITHUB_PATH"
+      - name: build the browser module
+        run: scripts/build-wasm.sh
+      - name: build the web app
+        working-directory: web
+        run: |
+          npm ci
+          npm run check
+          npm run build
+          ls -l dist
+      - name: alignwave-web-${{ steps.version.outputs.version }}.html
+        run: |
+          mkdir -p release-html
+          cp web/dist/index.html "release-html/alignwave-web-${{ steps.version.outputs.version }}.html"
+          (cd release-html && sha256sum -- *.html > "alignwave-web-${{ steps.version.outputs.version }}.html.sha256")
+          ls -l release-html
+      - name: release notes (this version's CHANGELOG.md section)
+        run: |
+          mkdir -p release-notes
+          awk -v v="${{ steps.version.outputs.version }}" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md > release-notes/notes.md
+          if [ ! -s release-notes/notes.md ]; then
+            echo "CHANGELOG.md has no section for [${{ steps.version.outputs.version }}]" >&2
+            exit 1
+          fi
+          cat release-notes/notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-html
+          path: release-html
+          if-no-files-found: error
+
+  # The CLI for the five release targets, each with the web app embedded
+  # (ALIGNWAVE_WEB_DIST=web/dist). A binary holding the "web build missing"
+  # stub fails the job.
+  cli:
+    needs: web
+    if: startsWith(github.ref, 'refs/tags/v') || contains(github.event.head_commit.message, '[release-dry-run]')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04, run: true }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, run: true }
+          - { target: x86_64-apple-darwin, os: macos-15, run: false }
+          - { target: aarch64-apple-darwin, os: macos-15, run: true }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, run: true }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.web.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - name: build
+        env:
+          ALIGNWAVE_WEB_DIST: web/dist
+        run: cargo build --release --locked -p alignwave-cli --target ${{ matrix.target }}
+      - name: the web app is embedded (not the stub)
+        run: |
+          exe=target/${{ matrix.target }}/release/alignwave
+          [ -f "$exe" ] || exe="$exe.exe"
+          if grep -q "web build missing" "$exe"; then
+            echo "$exe embeds the stub page, not web/dist/index.html" >&2
+            exit 1
+          fi
+          ls -l "$exe"
+      - name: run it
+        if: matrix.run
+        run: |
+          exe=target/${{ matrix.target }}/release/alignwave
+          "$exe" --version
+          "$exe" align global tests/data/prot1.fasta tests/data/prot2.fasta -q --no-playback \
+            --bundle "$RUNNER_TEMP/smoke.awb" | tee "$RUNNER_TEMP/out.txt"
+          grep -q "score 47 " "$RUNNER_TEMP/out.txt"
+      - name: archive
+        run: |
+          name="alignwave-$VERSION-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp LICENSE README.md CHANGELOG.md "dist/$name/"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp "target/${{ matrix.target }}/release/alignwave.exe" "dist/$name/"
+            (cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null && sha256sum "$name.zip" > "$name.zip.sha256")
+          else
+            cp "target/${{ matrix.target }}/release/alignwave" "dist/$name/"
+            (cd dist && tar -czf "$name.tar.gz" "$name" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          fi
+          rm -rf "dist/$name"
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist
+          if-no-files-found: error
+
+  # abi3 wheels (one per platform for CPython >= 3.9), built from the
+  # repository after the web build so every bundle's viewer.html is the
+  # web app and the manifest's git_hash is set. (A wheel built from the
+  # sdist has neither: see docs/python.md.)
+  wheels:
+    needs: web
+    if: startsWith(github.ref, 'refs/tags/v') || contains(github.event.head_commit.message, '[release-dry-run]')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: manylinux-x86_64, os: ubuntu-24.04, target: x86_64, manylinux: auto, smoke: true }
+          - { name: manylinux-aarch64, os: ubuntu-24.04-arm, target: aarch64, manylinux: auto, smoke: true }
+          - { name: macos-x86_64, os: macos-15, target: x86_64-apple-darwin, manylinux: "", smoke: false }
+          - { name: macos-arm64, os: macos-15, target: aarch64-apple-darwin, manylinux: "", smoke: true }
+          - { name: windows-x86_64, os: windows-latest, target: x64, manylinux: "", smoke: true }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - name: git hash the build should embed
+        id: git
+        run: echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: PyO3/maturin-action@v1
+        env:
+          ALIGNWAVE_WEB_DIST: web/dist
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked -m crates/alignwave-py/Cargo.toml --out wheels
+          # The manylinux container runs as root on the runner's checkout;
+          # without this git refuses the repository ("dubious ownership")
+          # and the build would record git_hash "unknown".
+          before-script-linux: git config --global --add safe.directory '*'
+      - name: list
+        run: ls -l wheels
+      - uses: actions/setup-python@v5
+        if: matrix.smoke
+        with:
+          python-version: "3.12"
+      - name: install the wheel and smoke-test it
+        if: matrix.smoke
+        run: |
+          python -m pip install numpy
+          python -m pip install --no-index --no-deps --find-links wheels alignwave
+          python scripts/wheel-smoke.py "${{ steps.git.outputs.short }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.name }}
+          path: wheels
+          if-no-files-found: error
+
+  sdist:
+    if: startsWith(github.ref, 'refs/tags/v') || contains(github.event.head_commit.message, '[release-dry-run]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: -m crates/alignwave-py/Cargo.toml --out sdist
+      - name: list
+        run: |
+          ls -l sdist
+          tar -tzf sdist/*.tar.gz | head -50
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: sdist
+          if-no-files-found: error
+
+  # `cargo publish --dry-run` of the three published crates in publish
+  # order (R103: alignwave-buildinfo, alignwave-core, alignwave-cli), as one
+  # multi-package run: cargo packages all three and verifies each one, the
+  # CLI against the other two as packaged (a temporary local registry), so
+  # it checks before the first publish what a plain per-crate dry run of the
+  # CLI cannot (its dependencies are not on crates.io yet). Also lists each
+  # package's files (LICENSE included).
+  crates:
+    if: startsWith(github.ref, 'refs/tags/v') || contains(github.event.head_commit.message, '[release-dry-run]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: package file lists
+        run: |
+          for c in alignwave-buildinfo alignwave-core alignwave-cli; do
+            echo "== $c"
+            cargo package --list --locked -p "$c" | tee "$RUNNER_TEMP/$c.list"
+            grep -qx LICENSE "$RUNNER_TEMP/$c.list" || { echo "$c ships no LICENSE" >&2; exit 1; }
+          done
+      - name: cargo publish --dry-run (buildinfo, core, cli)
+        run: >
+          cargo publish --dry-run --locked
+          -p alignwave-buildinfo -p alignwave-core -p alignwave-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crates
+          path: target/package/*.crate
+          if-no-files-found: error
+
+  # The release page artifact as a user gets it: downloaded, opened from
+  # file:// with Playwright (Chromium and Firefox), prot1/prot2 aligned and
+  # the score compared with the release CLI (x86_64 Linux artifact).
+  html-smoke:
+    needs: [web, cli]
+    if: startsWith(github.ref, 'refs/tags/v') || contains(github.event.head_commit.message, '[release-dry-run]')
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.web.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-html
+          path: release-html
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-x86_64-unknown-linux-gnu
+          path: release-cli
+      - name: unpack the CLI, check the page's checksum
+        run: |
+          (cd release-html && sha256sum -c "alignwave-web-$VERSION.html.sha256")
+          tar -xzf "release-cli/alignwave-$VERSION-x86_64-unknown-linux-gnu.tar.gz" -C release-cli
+          echo "ALIGNWAVE_BIN=$PWD/release-cli/alignwave-$VERSION-x86_64-unknown-linux-gnu/alignwave" >> "$GITHUB_ENV"
+          echo "ALIGNWAVE_RELEASE_HTML=$PWD/release-html/alignwave-web-$VERSION.html" >> "$GITHUB_ENV"
+      - name: the CLI serves the same page
+        run: |
+          "$ALIGNWAVE_BIN" serve --no-open --port 18795 &
+          pid=$!
+          for _ in $(seq 50); do curl -sf -o served.html http://127.0.0.1:18795/ && break; sleep 0.2; done
+          kill "$pid"
+          cmp served.html "$ALIGNWAVE_RELEASE_HTML"
+      - name: install the browsers
+        working-directory: web
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium firefox
+      - name: Playwright (release page from file://)
+        working-directory: web
+        run: npx playwright test -c playwright.release.config.ts
+
+  # ---- publishing: on a v* tag only, after every build and check above ----
+
+  publish-crates:
+    needs: [web, cli, wheels, sdist, crates, html-smoke]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo publish (buildinfo, core, cli, in that order)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          for c in alignwave-buildinfo alignwave-core alignwave-cli; do
+            cargo publish --locked -p "$c"
+          done
+
+  # Trusted publishing: the PyPI publisher is configured for workflow
+  # release.yml and environment pypi (keep both names). The pypi
+  # environment has a required reviewer and allows only v* tags.
+  publish-pypi:
+    needs: [web, cli, wheels, sdist, crates, html-smoke]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
+      - name: list
+        run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        if: startsWith(github.ref, 'refs/tags/v')
+
+  github-release:
+    needs: [web, cli, wheels, sdist, crates, html-smoke]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.web.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: collect
+        run: |
+          mkdir -p upload
+          cp artifacts/web-html/* artifacts/cli-*/* artifacts/wheels-*/* artifacts/sdist/* upload/
+          ls -l upload
+      - name: create the release and attach every artifact
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" upload/*
+          --title "alignwave $VERSION" --notes-file artifacts/release-notes/notes.md --verify-tag
