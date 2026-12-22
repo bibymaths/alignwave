@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
+readme = "README.md"
+keywords = ["alignment", "bioinformatics", "msa", "cli", "fasta"]
+categories = ["science", "command-line-utilities"]
 build = "build.rs"
 
 [[bin]]

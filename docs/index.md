@@ -18,5 +18,7 @@ and they write one result bundle format (`.awb`).
 | [worker-protocol.md](worker-protocol.md) | messages between the browser page, the orchestrator worker and the tile pool |
 
 The design spec (`superpowers/specs/2026-12-21-alignwave-design.md`) is
-the binding description of what alignwave does. The README has the quick
-start and says what the tests compare against.
+the binding description of what alignwave does. The
+[README](../README.md) has the install table, the quick start and what the
+tests compare against; [CHANGELOG.md](../CHANGELOG.md) lists what each
+release contains.

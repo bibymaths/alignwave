@@ -6,6 +6,7 @@ build-backend = "maturin"
 name = "alignwave"
 requires-python = ">=3.9"
 description = "Fast pairwise and multiple sequence alignment"
+readme = "README.md"
 license = { text = "MIT" }
 classifiers = [
     "Programming Language :: Rust",
@@ -16,6 +17,11 @@ classifiers = [
 # Tested with numpy 2.0.2 (Python 3.9) and 2.5.x (3.14); 1.x is not tested.
 dependencies = ["numpy>=2.0"]
 dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://github.com/bibymaths/alignwave"
+Documentation = "https://github.com/bibymaths/alignwave/blob/main/docs/python.md"
+Changelog = "https://github.com/bibymaths/alignwave/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 test = ["pytest>=7"]

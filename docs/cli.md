@@ -62,7 +62,9 @@ alignwave align local a.fasta b.fasta --hits 3             # up to 3 non-overlap
   not depend on it: tiled and untiled runs give the same score, path and
   tie-breaking.
 - `--no-playback`: keep no DP checkpoints. The bundle then has no `dp/`
-  tiles and the viewer has no playback.
+  tiles and the viewer has no playback. A global alignment then runs the
+  parallel tiled engine in memory when that fits 1 GiB, and the
+  linear-space Hirschberg algorithm above that; the result is the same.
 
 ## `msa`
 
@@ -77,7 +79,7 @@ progressive|fft|library|all`). With `all` (the default), the builder with the
 best sum-of-pairs score is kept. Then comes randomised iterative refinement
 (`--refine-rounds`, `--refine-iters`, `--seed`, default 42, recorded in the
 manifest). Every progressive merge is recorded as a step, and the viewer can
-replay its DP.
+replay its DP. The `msa` tile side (`--tile`) defaults to 64.
 
 ## Shared options
 

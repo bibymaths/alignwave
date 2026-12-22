@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/alignwave-core"
+keywords = ["alignment", "bioinformatics", "simd", "msa", "smith-waterman"]
+categories = ["science", "algorithms"]
 
 [features]
 default = ["std", "native"]

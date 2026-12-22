@@ -13,7 +13,7 @@ adds the `wasm32-unknown-unknown` target).
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-RUSTFLAGS="-C target-feature=+simd128" cargo build -p alignwave-core -p alignwave-wasm --target wasm32-unknown-unknown
+RUSTFLAGS="-C target-feature=+simd128" cargo build -p alignwave-wasm --target wasm32-unknown-unknown
 ```
 
 ## Guidelines
