@@ -6,6 +6,9 @@
 //!   `web/dist/index.html`, or, when the environment variable
 //!   `ALIGNWAVE_WEB_DIST` is set, that path: a directory holding
 //!   `index.html` or the HTML file itself (a missing path gives the stub).
+//!   A relative path is taken from the workspace root (build scripts run in
+//!   the crate directory), so `ALIGNWAVE_WEB_DIST=web/dist` works from the
+//!   root as CI uses it.
 //! - `ALIGNWAVE_GIT_HASH`: `git rev-parse --short HEAD`, or `unknown` when
 //!   git or the repository is not available (e.g. a crates.io build).
 //!
@@ -43,6 +46,7 @@ fn main() {
     let (page, watch_dirs) = match std::env::var_os("ALIGNWAVE_WEB_DIST") {
         Some(p) => {
             let p = PathBuf::from(p);
+            let p = if p.is_relative() { root.join(p) } else { p };
             let parent = p.parent().map(Path::to_path_buf);
             if p.is_dir() {
                 (p.join("index.html"), vec![p])
