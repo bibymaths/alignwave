@@ -265,6 +265,63 @@ fn msa_bundle_has_every_spec_path_and_round_trips_manifest() {
 }
 
 #[test]
+fn msa_bundle_gap_grid_has_reference_and_self_scores() {
+    let seqs: Vec<SeqRecord> = MSA_SEQS.iter().map(|(i, s)| rec(i, s)).collect();
+    let mut opts = msa_opts();
+    opts.gaps = None;
+    opts.playback = false;
+    opts.refine_rounds = 0;
+    opts.builders = vec![Builder::Progressive];
+    let mem = |_: &str| -> Result<Box<dyn CheckpointStore>> { Ok(Box::new(MemStore::new())) };
+    let r = run_msa(seqs, &opts, &mem, &NoProgress).unwrap();
+    let g = r.grid.as_ref().unwrap();
+    let c = write_msa_bundle(&r, &opts, &RunStores::new(), &bopts(vec![])).unwrap();
+    let b = Bundle::open(&c.to_zip().unwrap()).unwrap();
+    let t = String::from_utf8(b.file("report/gap_grid.tsv").unwrap()).unwrap();
+    let mut lines = t.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        "# sp_ref: SP under reference gaps open -11, extend -1 (selection score); \
+         sp_self: SP under the point's own gaps"
+    );
+    assert_eq!(
+        lines.next().unwrap(),
+        "gap_open\tgap_extend\tsp_ref\tsp_self"
+    );
+    let rows: Vec<&str> = lines.collect();
+    assert_eq!(rows.len(), g.open.len() * g.extend.len());
+    // Row order: open outer, extend inner; skipped points are NA in both.
+    let f = |v: i64| {
+        if v == i64::MIN {
+            "NA".to_string()
+        } else {
+            from_units(v).to_string()
+        }
+    };
+    for (k, row) in rows.iter().enumerate() {
+        let (o, e) = (k / g.extend.len(), k % g.extend.len());
+        assert_eq!(
+            *row,
+            format!(
+                "{}\t{}\t{}\t{}",
+                g.open[o],
+                g.extend[e],
+                f(g.sp_ref[o][e]),
+                f(g.sp_self[o][e])
+            )
+        );
+    }
+    let sum: serde_json::Value =
+        serde_json::from_slice(&b.file("report/summary.json").unwrap()).unwrap();
+    assert_eq!(
+        sum["gap_search_ref_gaps"],
+        serde_json::json!({"open": -11.0, "extend": -1.0})
+    );
+    assert!(b.manifest().options["ref_gaps"].is_null());
+    assert!(b.file("plots/gap_grid.svg").is_some());
+}
+
+#[test]
 fn pairwise_all_bundle_has_every_spec_path() {
     let tmp = tempfile::tempdir().unwrap();
     let dp = tmp.path().join("dp");

@@ -399,21 +399,24 @@ pub fn conservation_track(
 }
 
 /// The gap-penalty grid search as a surface seen from above: a heatmap of
-/// SP score (reported units) over gap extend (across) and gap open (down),
-/// both ascending. File `plots/gap_grid.<ext>`.
+/// the selection score [`GapGrid::sp_ref`] (SP under the reference gap
+/// model, reported units) over gap extend (across) and gap open (down),
+/// both ascending. File `plots/gap_grid.<ext>`. [`msa_plots`] names the
+/// reference model in the title.
 ///
 /// Points the search skipped (`i64::MIN`) are drawn in charton's
 /// missing-value grey (`#808080`). charton has no 3D
 /// surface, hence the heatmap. An empty grid, or one whose points were all
 /// skipped, gives the "no data" plot; `MsaResult::grid == None` has no
 /// grid to pass ([`msa_plots`] then leaves this plot out). `InvalidInput`
-/// unless `grid.sp` is `open.len() x extend.len()`.
+/// unless `grid.sp_ref` is `open.len() x extend.len()`.
 pub fn gap_grid_surface(grid: &GapGrid, title: &str, fmts: &[PlotFormat]) -> Result<PlotSet> {
     const NAME: &str = "gap_grid";
     formats(fmts)?;
-    if grid.sp.len() != grid.open.len() || grid.sp.iter().any(|r| r.len() != grid.extend.len()) {
+    let sp = &grid.sp_ref;
+    if sp.len() != grid.open.len() || sp.iter().any(|r| r.len() != grid.extend.len()) {
         return Err(AwError::InvalidInput(format!(
-            "gap grid: sp is not {} x {}",
+            "gap grid: sp_ref is not {} x {}",
             grid.open.len(),
             grid.extend.len()
         )));
@@ -424,7 +427,7 @@ pub fn gap_grid_surface(grid: &GapGrid, title: &str, fmts: &[PlotFormat]) -> Res
     // order is ascending on both axes; a skipped point has no value and is
     // drawn in charton's missing-value grey.
     let (mut x, mut y, mut v) = (Vec::new(), Vec::new(), Vec::new());
-    for (o, row) in grid.sp.iter().enumerate() {
+    for (o, row) in sp.iter().enumerate() {
         for (e, &sp) in row.iter().enumerate() {
             x.push(el[e].clone());
             y.push(ol[o].clone());
@@ -439,13 +442,17 @@ pub fn gap_grid_surface(grid: &GapGrid, title: &str, fmts: &[PlotFormat]) -> Res
         .plot()?
         .with_column("open", y)
         .plot()?
-        .with_column("SP score", v)
+        .with_column("SP score (ref gaps)", v)
         .plot()?;
     let chart = Chart::build(ds)
         .plot()?
         .mark_rect()
         .plot()?
-        .encode((alt::x("extend"), alt::y("open"), alt::color("SP score")))
+        .encode((
+            alt::x("extend"),
+            alt::y("open"),
+            alt::color("SP score (ref gaps)"),
+        ))
         .plot()?
         .with_x_label("gap extend")
         .with_y_label("gap open");
@@ -562,7 +569,12 @@ pub fn msa_plots(r: &MsaResult, fmts: &[PlotFormat]) -> Result<PlotSet> {
         fmts,
     )?);
     if let Some(g) = &r.grid {
-        set.extend(gap_grid_surface(g, "Gap-penalty grid search", fmts)?);
+        let title = format!(
+            "Gap-penalty grid search (SP under reference gaps {} / {})",
+            from_units(g.ref_gaps.open as i64),
+            from_units(g.ref_gaps.extend as i64)
+        );
+        set.extend(gap_grid_surface(g, &title, fmts)?);
     }
     set.extend(builder_comparison(
         &r.builder_scores,

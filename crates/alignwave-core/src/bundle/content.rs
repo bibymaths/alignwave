@@ -652,7 +652,8 @@ pub fn write_pairwise_bundle(
 /// - `report/consensus.fasta`, `report/conservation.tsv`,
 ///   `report/builder_scores.tsv`, `report/refine_trace.tsv`,
 ///   `report/merge_steps.tsv`, `report/gap_grid.tsv` (when the grid search
-///   ran), `report/summary.json` and `report/submission.xml` (filled from
+///   ran: a `#` line naming the reference gaps, then `gap_open`,
+///   `gap_extend`, `sp_ref`, `sp_self`; `NA` for skipped points), `report/summary.json` and `report/submission.xml` (filled from
 ///   this run: `bo.command`, `bo.bundle_name`, the input names, the
 ///   alphabet and `opts.refine_rounds` as `iterations`).
 /// - `manifest.json` (seeds `[opts.seed]`, kernel [`MsaResult::kernel`];
@@ -762,15 +763,26 @@ pub fn write_msa_bundle(
     }
     f.add("report/merge_steps.tsv".into(), t.into_bytes())?;
     if let Some(g) = &r.grid {
-        let mut t = String::from("gap_open\tgap_extend\tsp_score\n");
-        for (o, row) in g.open.iter().zip(&g.sp) {
-            for (e, sp) in g.extend.iter().zip(row) {
-                let v = if *sp == i64::MIN {
-                    "NA".to_string()
-                } else {
-                    from_units(*sp).to_string()
-                };
-                t.push_str(&format!("{o}\t{e}\t{v}\n"));
+        let na = |sp: i64| {
+            if sp == i64::MIN {
+                "NA".to_string()
+            } else {
+                from_units(sp).to_string()
+            }
+        };
+        let mut t = format!(
+            "# sp_ref: SP under reference gaps open {}, extend {} (selection score); \
+             sp_self: SP under the point's own gaps\ngap_open\tgap_extend\tsp_ref\tsp_self\n",
+            from_units(g.ref_gaps.open as i64),
+            from_units(g.ref_gaps.extend as i64)
+        );
+        for (k, o) in g.open.iter().enumerate() {
+            for (l, e) in g.extend.iter().enumerate() {
+                t.push_str(&format!(
+                    "{o}\t{e}\t{}\t{}\n",
+                    na(g.sp_ref[k][l]),
+                    na(g.sp_self[k][l])
+                ));
             }
         }
         f.add("report/gap_grid.tsv".into(), t.into_bytes())?;
@@ -790,6 +802,10 @@ pub fn write_msa_bundle(
             "chosen_builder": r.chosen.name(),
             "gap_open": from_units(r.gaps.open as i64),
             "gap_extend": from_units(r.gaps.extend as i64),
+            "gap_search_ref_gaps": r.grid.as_ref().map(|g| json!({
+                "open": from_units(g.ref_gaps.open as i64),
+                "extend": from_units(g.ref_gaps.extend as i64),
+            })),
             "sp_score": sp_final.map(from_units),
             "score_scale": SCALE,
             "builder_scores": r.builder_scores.iter()
@@ -836,6 +852,10 @@ pub fn write_msa_bundle(
             "open": from_units(r.gaps.open as i64),
             "extend": from_units(r.gaps.extend as i64),
         },
+        "ref_gaps": opts.ref_gaps.map(|g| json!({
+            "open": from_units(g.open as i64),
+            "extend": from_units(g.extend as i64),
+        })),
         "tree": tree_name(opts.tree),
         "builders": opts.builders.iter().map(|b| b.name()).collect::<Vec<_>>(),
         "refine_rounds": opts.refine_rounds,

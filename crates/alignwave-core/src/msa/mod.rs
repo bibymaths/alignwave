@@ -31,7 +31,7 @@ pub use consensus::{consensus, conservation};
 pub use distance::{distance_matrix, STAGE_DISTANCES};
 pub use driver::{run_msa, MsaOptions, MsaResult, STAGE_CONSENSUS, STAGE_TREE};
 pub use fft_banded::{fft_band, fft_diagonal, residue_signal, FFT_HALF_WIDTH};
-pub use gapsearch::{gap_search, GapGrid, STAGE_GAP_SEARCH};
+pub use gapsearch::{gap_search, reference_gaps, GapGrid, STAGE_GAP_SEARCH};
 pub use library::STAGE_LIBRARY_PAIRS;
 pub use profile::{Profile, ProfileScorer, GAP_SLOT, PROFILE_SLOTS};
 pub use progressive::{build, build_all, merge_msas, MsaDp, MSA_TILE};

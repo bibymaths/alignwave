@@ -199,7 +199,8 @@ within a format version. Readers ignore unknown keys and reject another
 `playback`, `anchoring` (`auto`/`off`/`force`), `local_hits`, `png`,
 `no_inputs`. MSA: `kind` `"msa"`, `alphabet`, `matrix`, `gap_open` and
 `gap_extend` (given, `null` when the grid search chose them), `gaps_used`
-`{open, extend}`, `tree` (`upgma`/`nj`), `builders`, `refine_rounds`,
+`{open, extend}`, `ref_gaps` (`{open, extend}` given for the grid search,
+`null` for the matrix's reference model), `tree` (`upgma`/`nj`), `builders`, `refine_rounds`,
 `refine_iters`, `seed`, `tile`, `kernel`, `playback`, `png`, `no_inputs`.
 
 Bundle warnings, each with the `run_id` it is about:
@@ -241,8 +242,8 @@ Display, `NaN` for undefined scores and `NA` for missing values.
 | `report/builder_scores.tsv` | | `builder sp_score chosen` |
 | `report/refine_trace.tsv` | | `round sp_score` |
 | `report/merge_steps.tsv` | | `index run_id left right left_len right_len score` |
-| `report/gap_grid.tsv` | | `gap_open gap_extend sp_score` (grid search only) |
-| `report/summary.json` | pair, results with score, path, stats | sizes, chosen builder, gaps, SP scores |
+| `report/gap_grid.tsv` | | grid search only: first a `#` line naming the reference gaps (the one TSV with a line before its header), then `gap_open gap_extend sp_ref sp_self`, one row per grid point (open outer, extend inner), `NA` for skipped points; `sp_ref` is the selection score (deviation 8 below) |
+| `report/summary.json` | pair, results with score, path, stats | sizes, chosen builder, gaps, `gap_search_ref_gaps` (`{open, extend}` or `null`), SP scores |
 | `report/submission.xml` | | `write_submission_xml` from this run (command, bundle name, inputs, alphabet, refinement rounds as `iterations`) |
 
 Plots are PDF and SVG, plus PNG with `--png`.
@@ -258,3 +259,43 @@ panic. `Bundle::store(run_id)` returns a read-only `CheckpointStore` over
 error); tiles are read within `MAX_DP_ENTRY_BYTES`. The run is looked up by
 its exact id in the manifest's `runs` (not by directory name): an id not
 listed there is `InvalidInput`, a listed run without tiles a `Store` error.
+
+## Gap-penalty grid search: deviation 8 from upstream
+
+Upstream SequenceMSAligner's `find_optimal_gap_penalties` (`src/main.cpp`
+at c56be4d, lines 3171–3359) builds one progressive MSA per grid point and
+scores it under that point's own gaps. Milder gaps always cost less, so the
+search always picks the mildest corner of the grid (protein −6 / −0.25,
+DNA −5 / −0.25).
+
+alignwave builds each point's MSA the same way, under the point's gaps,
+but scores every candidate under one fixed reference gap model and picks
+the highest reference SP (ties to the first point, open outer, extend
+inner). Both scores are kept: `GapGrid::sp_ref` (selection) and
+`GapGrid::sp_self` (upstream's score), in `report/gap_grid.tsv`; the
+`gap_grid` plot shows `sp_ref` and names the reference model in its title.
+
+Reference models, the NCBI BLAST+ default gap costs for each matrix (BLAST+
+`blastp` / `blastn` defaults, NCBI BLAST Command Line Applications User
+Manual, options `-gapopen` / `-gapextend`), used literally as alignwave
+`open` (first gap residue) and `extend`:
+
+| Matrix | open | extend |
+|---|---|---|
+| BLOSUM62 | −11 | −1 |
+| EDNAFULL | −10 | −0.5 |
+| BLOSUM45 | −15 | −2 |
+| BLOSUM50 | −13 | −2 |
+| BLOSUM80 | −10 | −1 |
+| BLOSUM90 | −10 | −1 |
+| PAM30 | −9 | −1 |
+| PAM70 | −10 | −1 |
+| PAM250 | −14 | −2 |
+
+Any other matrix (PAM120, a matrix file, a match/mismatch matrix) needs an
+explicit reference model: `MsaOptions::ref_gaps` / `gap_search(.., ref_gaps,
+..)`, `--ref-gaps OPEN,EXTEND` on the CLI. Without one, a grid search is
+`InvalidInput("no reference gap model for matrix NAME; pass ref_gaps
+(--ref-gaps OPEN,EXTEND)")`. An explicit model wins over the table. The
+other MSA deviations (1–7) are documented in the rustdoc of the functions
+they concern (`gap_search`, `sp_score`, `fft_band`, `refine`).

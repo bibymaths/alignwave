@@ -469,8 +469,20 @@ fn conservation_track_renders() {
 fn gap_grid_surface_renders() {
     let grid = msa_result().grid.as_ref().unwrap();
     // The real grid has skipped points (i64::MIN).
-    assert!(grid.sp.iter().flatten().any(|&s| s == i64::MIN));
+    assert!(grid.sp_ref.iter().flatten().any(|&s| s == i64::MIN));
     check_all("gap_grid", |f| gap_grid_surface(grid, "gap search", f));
+    // msa_plots names the reference model in the title.
+    let set = msa_plots(msa_result(), PDF_SVG).unwrap();
+    let svg = set
+        .files
+        .iter()
+        .find(|f| f.0 == "plots/gap_grid.svg")
+        .map(|f| String::from_utf8(f.1.clone()).unwrap())
+        .unwrap();
+    assert!(
+        svg.contains("SP under reference gaps -11 / -1"),
+        "title names the reference model"
+    );
 }
 
 #[test]
@@ -746,13 +758,17 @@ fn empty_inputs_give_valid_plots() {
     let grid = GapGrid {
         open: vec![],
         extend: vec![],
-        sp: vec![],
+        sp_ref: vec![],
+        sp_self: vec![],
+        ref_gaps: GapModel::new(-11.0, -1.0).unwrap(),
     };
     no_data("gap_grid", |f| gap_grid_surface(&grid, "empty", f));
     let skipped = GapGrid {
         open: vec![-10.0],
         extend: vec![-5.0],
-        sp: vec![vec![i64::MIN]],
+        sp_ref: vec![vec![i64::MIN]],
+        sp_self: vec![vec![i64::MIN]],
+        ref_gaps: GapModel::new(-11.0, -1.0).unwrap(),
     };
     no_data("gap_grid", |f| gap_grid_surface(&skipped, "all skipped", f));
 }

@@ -1,5 +1,6 @@
 //! The MSA driver: gaps, distances, tree, builders, refinement, consensus.
 
+use super::gapsearch::resolve_ref_gaps;
 use super::progressive::check_dp;
 use super::{
     best_of, build, build_tree, consensus, conservation, distance_matrix, gap_search, refine,
@@ -24,6 +25,11 @@ pub struct MsaOptions {
     pub matrix: SubstMatrix,
     /// Gap penalties; `None` runs [`gap_search`].
     pub gaps: Option<GapModel>,
+    /// Reference gap model the grid search scores every candidate under
+    /// (deviation 8); `None` uses [`super::reference_gaps`] of `matrix`.
+    /// Only read when `gaps` is `None`; then a matrix without a reference
+    /// model needs it (`InvalidInput` otherwise).
+    pub ref_gaps: Option<GapModel>,
     pub tree: TreeMethod,
     /// Builders to run, treated as a set: order and duplicates do not matter.
     /// Must not be empty.
@@ -49,7 +55,8 @@ pub struct MsaOptions {
 
 impl MsaOptions {
     /// Defaults for `alphabet`: its default built-in matrix
-    /// ([`default_matrix`]), gap search (`gaps: None`), UPGMA (upstream's
+    /// ([`default_matrix`]), gap search (`gaps: None`) under that matrix's
+    /// reference gap model (`ref_gaps: None`), UPGMA (upstream's
     /// guide tree), all three builders, 3 refinement rounds of 10 iterations
     /// (upstream line 3668), seed 42, tile [`MSA_TILE`], `Auto` kernel, no
     /// playback.
@@ -58,6 +65,7 @@ impl MsaOptions {
             alphabet,
             matrix: SubstMatrix::builtin(default_matrix(alphabet))?,
             gaps: None,
+            ref_gaps: None,
             tree: TreeMethod::Upgma,
             builders: vec![Builder::Progressive, Builder::FftBanded, Builder::Library],
             refine_rounds: 3,
@@ -137,14 +145,16 @@ fn identity_matrix(msa: &Msa) -> Vec<Vec<f64>> {
 ///
 /// 1. Validate: fewer than 2 sequences is
 ///    `InvalidInput("msa needs at least 2 sequences")`; empty
-///    `opts.builders`, a duplicate sequence id (named in the message; FASTA
+///    `opts.builders`, `opts.gaps == None` with no `opts.ref_gaps` for a
+///    matrix without a reference gap model, a duplicate sequence id (named in the message; FASTA
 ///    reading does not rename duplicates, call [`crate::make_ids_unique`]
 ///    first) and `opts.tile == 0` are `InvalidInput`; a kernel that cannot
 ///    run here is `Unsupported`. `opts.tile` and `opts.kernel` go to every
 ///    profile merge ([`MsaDp`]).
-/// 2. Gaps: `opts.gaps`, or [`gap_search`] when `None` (upstream lines
-///    3552–3565); a grid search adds warning `gap_search` naming the chosen
-///    open and extend.
+/// 2. Gaps: `opts.gaps`, or [`gap_search`] with `opts.ref_gaps` when
+///    `None` (upstream lines 3552–3565); a grid search adds warning
+///    `gap_search` naming the chosen open and extend and the reference
+///    model.
 /// 3. [`distance_matrix`] under the gaps and [`build_tree`] with
 ///    `opts.tree` (upstream 3569–3572; upstream always uses UPGMA, here the
 ///    method is an option). Progress stage [`STAGE_TREE`].
@@ -194,6 +204,9 @@ pub fn run_msa(
         kernel: opts.kernel,
     };
     check_dp(dp)?;
+    if opts.gaps.is_none() {
+        resolve_ref_gaps(&opts.matrix, opts.ref_gaps)?;
+    }
     let kernel = opts.kernel.resolve()?;
     let dp = MsaDp {
         tile: dp.tile,
@@ -205,13 +218,16 @@ pub fn run_msa(
     let (gaps, grid) = match opts.gaps {
         Some(g) => (g, None),
         None => {
-            let (g, grid) = gap_search(&seqs, opts.alphabet, m, dp, progress)?;
+            let (g, grid) = gap_search(&seqs, opts.alphabet, m, opts.ref_gaps, dp, progress)?;
             warnings.push(Warning {
                 code: "gap_search",
                 message: format!(
-                    "gap penalties chosen by grid search: open {}, extend {}",
+                    "gap penalties chosen by grid search: open {}, extend {} \
+                     (candidates scored under reference gaps open {}, extend {})",
                     from_units(g.open as i64),
-                    from_units(g.extend as i64)
+                    from_units(g.extend as i64),
+                    from_units(grid.ref_gaps.open as i64),
+                    from_units(grid.ref_gaps.extend as i64)
                 ),
             });
             (g, Some(grid))

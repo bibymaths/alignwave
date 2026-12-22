@@ -4,15 +4,16 @@
 //! Runtime: the gap search builds one progressive MSA per grid point
 //! (260 protein points, 176 DNA points; points failing upstream's
 //! `|open| >= 3 |extend|` check are skipped), so every test that searches
-//! uses 3 sequences of 30–40 residues. The other driver tests pass explicit
+//! uses 3 sequences of 30–40 residues, except the prot1–prot4 fixture
+//! tests (reference-model choice, deviation 8). The other driver tests pass explicit
 //! gaps and use 4–5 sequences of about 40 residues.
 
 use std::sync::Mutex;
 
 use alignwave_core::msa::{
-    build, consensus, conservation, gap_search, refine, run_msa, sp_score, Builder, GapGrid, MsaDp,
-    MsaOptions, MsaResult, REFINE_WORKERS, STAGE_CONSENSUS, STAGE_GAP_SEARCH, STAGE_REFINE,
-    STAGE_TREE,
+    build, consensus, conservation, gap_search, reference_gaps, refine, run_msa, sp_score, Builder,
+    GapGrid, MsaDp, MsaOptions, MsaResult, REFINE_WORKERS, STAGE_CONSENSUS, STAGE_GAP_SEARCH,
+    STAGE_REFINE, STAGE_TREE,
 };
 use alignwave_core::*;
 
@@ -244,8 +245,10 @@ fn refinement_reports_rounds_and_keeps_two_rows() {
 fn check_grid(grid: &GapGrid, opens: usize, extends: usize, o0: f64, e0: f64) {
     assert_eq!(grid.open.len(), opens);
     assert_eq!(grid.extend.len(), extends);
-    assert_eq!(grid.sp.len(), opens);
-    assert!(grid.sp.iter().all(|r| r.len() == extends));
+    for sp in [&grid.sp_ref, &grid.sp_self] {
+        assert_eq!(sp.len(), opens);
+        assert!(sp.iter().all(|r| r.len() == extends));
+    }
     assert_eq!(grid.open[0], o0);
     assert_eq!(grid.extend[0], e0);
     assert_eq!(*grid.extend.last().unwrap(), -0.25);
@@ -266,25 +269,28 @@ fn check_grid(grid: &GapGrid, opens: usize, extends: usize, o0: f64, e0: f64) {
     for (i, &o) in grid.open.iter().enumerate() {
         for (j, &e) in grid.extend.iter().enumerate() {
             let skipped = o.abs() < 3.0 * e.abs();
-            assert_eq!(grid.sp[i][j] == i64::MIN, skipped, "({o}, {e})");
+            assert_eq!(grid.sp_ref[i][j] == i64::MIN, skipped, "({o}, {e})");
+            assert_eq!(grid.sp_self[i][j] == i64::MIN, skipped, "({o}, {e})");
         }
     }
 }
 
-/// The chosen point is the first maximum in grid order (open outer).
-fn check_argmax(grid: &GapGrid, g: GapModel) {
+/// First maximum of `sp` in grid order (open outer), as a model.
+fn argmax(grid: &GapGrid, sp: &[Vec<i64>]) -> GapModel {
     let mut best = (0, 0);
     for i in 0..grid.open.len() {
         for j in 0..grid.extend.len() {
-            if grid.sp[i][j] > grid.sp[best.0][best.1] {
+            if sp[i][j] > sp[best.0][best.1] {
                 best = (i, j);
             }
         }
     }
-    assert_eq!(
-        g,
-        GapModel::new(grid.open[best.0], grid.extend[best.1]).unwrap()
-    );
+    GapModel::new(grid.open[best.0], grid.extend[best.1]).unwrap()
+}
+
+/// The chosen point is the first maximum of `sp_ref` in grid order.
+fn check_argmax(grid: &GapGrid, g: GapModel) {
+    assert_eq!(g, argmax(grid, &grid.sp_ref));
 }
 
 #[test]
@@ -292,7 +298,7 @@ fn gap_search_protein_grid() {
     let m = blosum();
     let seqs = family(PROT, 3, 30, 11);
     let p = Rec::default();
-    let (g, grid) = gap_search(&seqs, Alphabet::Protein, &m, MsaDp::default(), &p).unwrap();
+    let (g, grid) = gap_search(&seqs, Alphabet::Protein, &m, None, MsaDp::default(), &p).unwrap();
     check_grid(&grid, 13, 20, -30.0, -5.0);
     assert_eq!(*grid.open.last().unwrap(), -6.0);
     check_argmax(&grid, g);
@@ -314,7 +320,10 @@ fn gap_search_protein_grid() {
         &NoProgress,
     )
     .unwrap();
-    assert_eq!(grid.sp[i][j], sp_score(&a, &m, gp));
+    assert_eq!(grid.sp_self[i][j], sp_score(&a, &m, gp));
+    // Selection score: the same MSA under the reference model.
+    assert_eq!(grid.ref_gaps, GapModel::new(-11.0, -1.0).unwrap());
+    assert_eq!(grid.sp_ref[i][j], sp_score(&a, &m, grid.ref_gaps));
 
     let ev = p.0.into_inner().unwrap();
     assert_eq!(
@@ -337,12 +346,29 @@ fn gap_search_protein_grid() {
 fn gap_search_dna_grid() {
     let m = ednafull();
     let seqs = family(DNA, 3, 40, 5);
-    let (g, grid) = gap_search(&seqs, Alphabet::Dna, &m, MsaDp::default(), &NoProgress).unwrap();
+    let (g, grid) = gap_search(
+        &seqs,
+        Alphabet::Dna,
+        &m,
+        None,
+        MsaDp::default(),
+        &NoProgress,
+    )
+    .unwrap();
     check_grid(&grid, 11, 16, -25.0, -4.0);
     assert_eq!(*grid.open.last().unwrap(), -5.0);
+    assert_eq!(grid.ref_gaps, GapModel::new(-10.0, -0.5).unwrap());
     check_argmax(&grid, g);
     // RNA uses the DNA grid.
-    let (_, rna) = gap_search(&seqs, Alphabet::Rna, &m, MsaDp::default(), &NoProgress).unwrap();
+    let (_, rna) = gap_search(
+        &seqs,
+        Alphabet::Rna,
+        &m,
+        None,
+        MsaDp::default(),
+        &NoProgress,
+    )
+    .unwrap();
     assert_eq!(rna, grid);
 }
 
@@ -353,11 +379,162 @@ fn gap_search_needs_two_sequences() {
         &seqs,
         Alphabet::Protein,
         &blosum(),
+        None,
         MsaDp::default(),
         &NoProgress,
     )
     .unwrap_err();
     assert!(matches!(e, AwError::InvalidInput(ref s) if s == "msa needs at least 2 sequences"));
+}
+
+fn fixture(name: &str) -> SeqRecord {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/data")
+        .join(format!("{name}.fasta"));
+    let (mut recs, _) = read_fasta(&p).unwrap();
+    let mut r = recs.remove(0);
+    r.id = name.into();
+    r
+}
+
+#[test]
+fn reference_gap_table() {
+    let want = [
+        ("BLOSUM62", -11.0, -1.0),
+        ("EDNAFULL", -10.0, -0.5),
+        ("BLOSUM45", -15.0, -2.0),
+        ("BLOSUM50", -13.0, -2.0),
+        ("BLOSUM80", -10.0, -1.0),
+        ("BLOSUM90", -10.0, -1.0),
+        ("PAM30", -9.0, -1.0),
+        ("PAM70", -10.0, -1.0),
+        ("PAM250", -14.0, -2.0),
+    ];
+    for (name, o, e) in want {
+        let m = SubstMatrix::builtin(name).unwrap();
+        assert_eq!(
+            reference_gaps(&m),
+            Some(GapModel::new(o, e).unwrap()),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        reference_gaps(&SubstMatrix::builtin("PAM120").unwrap()),
+        None
+    );
+    let simple = SubstMatrix::simple(1.0, -1.0, b"ACGT").unwrap();
+    assert_eq!(reference_gaps(&simple), None);
+}
+
+#[test]
+fn gap_search_needs_a_reference_model_for_other_matrices() {
+    let seqs = family(PROT, 3, 20, 3);
+    let pam120 = SubstMatrix::builtin("PAM120").unwrap();
+    let e = gap_search(
+        &seqs,
+        Alphabet::Protein,
+        &pam120,
+        None,
+        MsaDp::default(),
+        &NoProgress,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(e, AwError::InvalidInput(ref s) if s
+            == "no reference gap model for matrix PAM120; pass ref_gaps (--ref-gaps OPEN,EXTEND)"),
+        "{e:?}"
+    );
+    // The driver checks it too, before any work.
+    let mut o = MsaOptions::new(Alphabet::Protein).unwrap();
+    assert_eq!(o.ref_gaps, None);
+    o.matrix = pam120.clone();
+    let e = run_msa(seqs.clone(), &o, &mem_store, &NoProgress).unwrap_err();
+    assert!(
+        matches!(e, AwError::InvalidInput(ref s) if s.contains("PAM120")),
+        "{e:?}"
+    );
+    // Explicit gaps need no reference model.
+    o.gaps = Some(GapModel::new(-5.0, -1.0).unwrap());
+    run_msa(seqs.clone(), &o, &mem_store, &NoProgress).unwrap();
+    // An explicit reference model makes the search run.
+    let rg = GapModel::new(-12.0, -1.0).unwrap();
+    let (g, grid) = gap_search(
+        &seqs,
+        Alphabet::Protein,
+        &pam120,
+        Some(rg),
+        MsaDp::default(),
+        &NoProgress,
+    )
+    .unwrap();
+    assert_eq!(grid.ref_gaps, rg);
+    check_argmax(&grid, g);
+}
+
+#[test]
+fn explicit_reference_model_wins_over_the_table() {
+    let seqs = family(PROT, 3, 30, 11);
+    let rg = GapModel::new(-20.0, -3.0).unwrap();
+    let run = |r| {
+        gap_search(
+            &seqs,
+            Alphabet::Protein,
+            &blosum(),
+            r,
+            MsaDp::default(),
+            &NoProgress,
+        )
+        .unwrap()
+    };
+    let (g, grid) = run(Some(rg));
+    assert_eq!(grid.ref_gaps, rg);
+    check_argmax(&grid, g);
+    let (_, table) = run(None);
+    // The MSAs (and so sp_self) do not depend on the reference model.
+    assert_eq!(grid.sp_self, table.sp_self);
+    assert_ne!(grid.sp_ref, table.sp_ref);
+    // The driver threads MsaOptions::ref_gaps through.
+    let mut o = MsaOptions::new(Alphabet::Protein).unwrap();
+    o.ref_gaps = Some(rg);
+    o.builders = vec![Builder::Progressive];
+    o.refine_rounds = 0;
+    let r = run_msa(seqs.clone(), &o, &mem_store, &NoProgress).unwrap();
+    assert_eq!(r.grid.as_ref().unwrap(), &grid);
+    assert_eq!(r.gaps, g);
+}
+
+/// prot1–prot4 (110, 116, 443 and 400 residues) as one MSA input. The old
+/// per-point score always rose toward the mildest corner (−6 / −0.25);
+/// under the reference model the choice moves away from it.
+fn check_prot_fixtures(names: &[&str]) {
+    let seqs: Vec<SeqRecord> = names.iter().map(|n| fixture(n)).collect();
+    let (g, grid) = gap_search(
+        &seqs,
+        Alphabet::Protein,
+        &blosum(),
+        None,
+        MsaDp::default(),
+        &NoProgress,
+    )
+    .unwrap();
+    check_grid(&grid, 13, 20, -30.0, -5.0);
+    check_argmax(&grid, g);
+    let mildest = GapModel::new(-6.0, -0.25).unwrap();
+    assert_eq!(argmax(&grid, &grid.sp_self), mildest, "{names:?}");
+    assert_ne!(g, mildest, "{names:?}");
+}
+
+#[test]
+fn gap_search_choice_is_not_the_mildest_corner_prot1_2() {
+    check_prot_fixtures(&["prot1", "prot2"]);
+}
+
+/// The heaviest test here: about 150 CPU-seconds in a debug build (2.6 s
+/// wall on 96 threads), 260 progressive MSAs of 4 sequences up to 443
+/// residues.
+#[test]
+fn gap_search_choice_is_not_the_mildest_corner_prot1_4() {
+    check_prot_fixtures(&["prot1", "prot2", "prot3", "prot4"]);
 }
 
 // ---------- run_msa ----------
@@ -717,7 +894,7 @@ fn unavailable_kernel_is_unsupported() {
         tile: 64,
         kernel: k,
     };
-    let e = gap_search(&seqs, Alphabet::Protein, &blosum(), dp, &NoProgress).unwrap_err();
+    let e = gap_search(&seqs, Alphabet::Protein, &blosum(), None, dp, &NoProgress).unwrap_err();
     assert!(matches!(e, AwError::Unsupported(_)), "{e:?}");
 }
 
@@ -733,24 +910,30 @@ fn run_msa_rejects_duplicate_ids() {
 
 #[test]
 fn gap_search_pins_chosen_model() {
-    let (g, _) = gap_search(
+    let (g, grid) = gap_search(
         &family(PROT, 3, 30, 11),
         Alphabet::Protein,
         &blosum(),
+        None,
         MsaDp::default(),
         &NoProgress,
     )
     .unwrap();
-    assert_eq!(g, GapModel::new(-6.0, -0.25).unwrap());
+    // Extends −5 … −3.75 build the MSA that scores best under −11 / −1
+    // (227 reported); the tie goes to the first point in grid order.
+    assert_eq!(grid.sp_ref[0][0], 908);
+    assert_eq!(grid.sp_ref[0][6], 876);
+    assert_eq!(g, GapModel::new(-30.0, -5.0).unwrap());
     let (g, _) = gap_search(
         &family(DNA, 3, 40, 5),
         Alphabet::Dna,
         &ednafull(),
+        None,
         MsaDp::default(),
         &NoProgress,
     )
     .unwrap();
-    assert_eq!(g, GapModel::new(-5.0, -0.25).unwrap());
+    assert_eq!(g, GapModel::new(-13.0, -0.75).unwrap());
 }
 
 #[cfg(feature = "native")]
@@ -767,6 +950,7 @@ fn gap_search_is_thread_count_independent() {
                     &seqs,
                     Alphabet::Protein,
                     &blosum(),
+                    None,
                     MsaDp::default(),
                     &NoProgress,
                 )
