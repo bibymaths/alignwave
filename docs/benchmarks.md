@@ -4,7 +4,7 @@ Every performance number in alignwave's docs comes from a run recorded
 here or next to the number, with the exact command, the commit it ran at
 and the hardware. Numbers from one machine do not carry over to another.
 
-Sections: tile kernels, seed indexes, Library builder memory, and the
+Sections: tile kernels, seed indexes, Library builder memory, MSA memory, and the
 comparison with the C++ tools (written by `bench/compare_cpp.sh`, at the end).
 
 ## Tile kernels
@@ -205,6 +205,52 @@ threshold's input, which kept the Library builder off from 36 sequences of
 
 <!-- compare_cpp: begin (written by bench/compare_cpp.sh; edit the script, not this section) -->
 
+## MSA memory
+
+Before commit `376e105`, every MSA merge without playback held its whole
+tile store in memory (about `2/64 × m × n × 12` bytes at tile 64), and the
+gap search runs every grid point in parallel, so the peak grew with
+threads × the largest merge. Since then a merge without playback and
+without a band mask (Progressive, Library; every gap-search point) runs the
+linear-space global DP, which gives the same score and path as the tiled
+engine, and the gap search runs at most `GAP_SEARCH_MEMORY_BUDGET` (8 GiB)
+over `point_memory_estimate` (1 KiB per input residue + 16 MiB) points at
+once. The chosen MSA (`alignment/msa.fasta`) and the gap grid
+(`report/gap_grid.tsv`) are byte-identical before and after; the tests
+`linear_merges_equal_tiled_*` in `crates/alignwave-core/tests/msa_driver.rs`
+check the grid scores and `run_msa` against the tiled path.
+
+Run:
+
+- Input: dna1–dna4, first 5000 bases each (made as in `bench/compare_cpp.sh`; dna2 has 719)
+- Commands: `alignwave msa dna1_5000.fasta dna2_5000.fasta dna3_5000.fasta dna4_5000.fasta -q --bundle OUT.awb`, and the same with `--no-playback`
+- Before: `81667cc` (MSA code as at `e2a12e2`), one run each; after: `63b7ffb`, three runs each. Both built with `cargo build --release -p alignwave-cli`
+- Date: 2026-12-22, 17:40–18:14 CET
+- CPU: AMD EPYC 7451 24-Core Processor, 96 logical CPUs (503 GiB RAM); OS Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic; rustc 1.100.1 (20ddd0171 2026-11-25)
+- Timing: the Python os.wait4 wrapper of `bench/compare_cpp.sh` (ru_maxrss of the child), 128 GiB address-space cap; median wall time, largest peak RSS
+- Threads: rayon default, 96
+- Load: shared machine; 1-minute load average 3.50 at the start of the "before" runs, 2.55 at the start of the "after" runs and 46.18 at their end
+
+| command | commit | runs | wall time (s) | peak RSS | SP / alignment |
+|---|---|---|---|---|---|
+| `msa` | `81667cc` | 1 | 28.660 | 1.76 GiB | same file |
+| `msa` | `63b7ffb` | 3 | 34.563 | 449.8 MiB | same file |
+| `msa --no-playback` | `81667cc` | 1 | 26.633 | 1.65 GiB | same file |
+| `msa --no-playback` | `63b7ffb` | 3 | 36.105 | 437.7 MiB | same file |
+
+The peak RSS drops about 4×; the wall time grows by about a quarter, the
+cost of the linear-space DP's recursion (about `log2(m)/2` extra passes
+over each merge).
+
+Whole files: `alignwave msa tests/data/dna1.fasta … dna4.fasta -q
+--no-playback --bundle OUT.awb` with the merge change (built from
+`81667cc` plus the merge and gap-search change of `376e105`, the same MSA
+code as `63b7ffb`), started 17:46:53 CET under a 64 GiB address-space cap
+and a 10-minute limit (1-minute load average 11.98 at the start, 59.16 at
+the end, other work running): stopped at 600.5 s, unfinished, at 2.06 GiB
+peak RSS. Before the change, the same input with defaults reached 165 GiB
+in 15.5 minutes (see "Reading the comparison").
+
 ## Comparison with the C++ tools
 
 Informative only (spec §12): alignwave has no numerical parity requirement
@@ -262,7 +308,7 @@ Gaps open −5, extend −1 and the alphabet's default matrix (BLOSUM62, EDNAFUL
 | dna1 × dna2, lcs | alignwave | `align lcs --no-playback` | 3 | ok | 0.338 | 21.3 MiB | 719 |  |
 | dna3 × dna4, global | SequenceAligner | `aligner --choice 1` | 3 | ok | 117.459 | 15.97 GiB | 78476 |  |
 | dna3 × dna4, global | alignwave | `align global` | 3 | ok | 30.042 | 101.7 MiB | 78476 |  |
-| dna3 × dna4, global | alignwave | `align global --no-playback` | 3 | ok | 121.521 | 55.8 MiB | 78476 |  |
+| dna3 × dna4, global | alignwave | `align global --no-playback` | 3 | ok | 4.361 | 391.7 MiB | 78476 | re-timed at 63b7ffb, see "Reading the comparison" |
 | dna3 × dna4, global | alignwave | `align global --no-playback --anchor off` | 3 | ok | 119.025 | 56.0 MiB | 78476 |  |
 | dna3 × dna4, local | SequenceAligner | `aligner --choice 2` | 1 | no result (1/1) | *306.597* | *78.31 GiB* | – | stderr: Error: vector::_M_default_append |
 | dna3 × dna4, local | alignwave | `align local` | 3 | ok | 28.572 | 100.3 MiB | 78904 |  |
@@ -303,10 +349,19 @@ A status other than ok gives the time and peak memory of the failed runs, in ita
   the run's 128 GiB address-space cap. In the first full run, at a 64 GiB
   cap, it printed `Error: std::bad_alloc` at 59.5 GiB. Both times it exited
   with status 0, and the script now records that as "no result".
-- alignwave's `--no-playback` global run on dna3 × dna4 takes about 4× as
-  long as the default run with playback (121 s against 30 s), the same as
-  with `--anchor off`. Its local and LCS runs without playback are the
-  fastest rows. This is recorded, not explained here.
+- alignwave's `--no-playback` global row on dna3 × dna4 was re-timed after
+  the run above, at commit `63b7ffb` (2026-12-22, same host, the same
+  command through the same os.wait4 measurement, 3 runs: 4.058, 4.361 and
+  4.415 s, median 4.361 s, peak RSS at most 391.7 MiB; 1-minute load
+  average 36.03 at the start, 33.42 at the end). At `c5fd1ee` the row took
+  121.5 s at 55.8 MiB: Global without playback then always ran the
+  single-threaded linear-space Hirschberg path. It now runs the parallel
+  tiled engine with an in-memory store when that fits 1 GiB
+  (`NO_PLAYBACK_STORE_BUDGET`; about 375 MB here) and keeps Hirschberg
+  above that. The alignment file in the bundle is byte-identical to the
+  one from the `c5fd1ee`-equivalent build. Every other row is still the
+  `c5fd1ee` run (`--anchor off` included, which still shows the old path's
+  time).
 - MSA: SequenceMSAligner's SP score on the six-protein set differed between
   runs of the same command (the table lists the distinct values; the first
   full run also gave −9962). alignwave's is the same in every run (seed 42).
@@ -318,4 +373,6 @@ A status other than ok gives the time and peak memory of the failed runs, in ita
   tool. SequenceMSAligner was stopped after 15 minutes. alignwave
   (`alignwave msa` with defaults, at 21f98f1) was stopped after 15.5
   minutes at 165 GiB peak RSS. A whole-file DNA MSA of this size is beyond
-  what this comparison can run on a shared machine.
+  what this comparison can run on a shared machine. After the change in
+  "MSA memory" below, the same input stays near 2 GiB (it still did not
+  finish in 10 minutes).
