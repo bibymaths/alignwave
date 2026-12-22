@@ -321,17 +321,54 @@ pub fn write_pairwise_bundle(
     stores: &RunStores,
     bo: &BundleOptions,
 ) -> Result<BundleContents> {
-    if results.is_empty() {
+    write_pairwise_bundle_pairs(&[PairResults { a, b, results }], opts, stores, bo)
+}
+
+/// The results of one pair `a` vs `b` (see [`write_pairwise_bundle_pairs`]).
+#[derive(Debug, Clone, Copy)]
+pub struct PairResults<'r> {
+    pub a: &'r SeqRecord,
+    pub b: &'r SeqRecord,
+    pub results: &'r [PairwiseResult],
+}
+
+/// [`write_pairwise_bundle`] for several pairs in one bundle (the CLI's
+/// `--pair-all`). Every result keeps its own files exactly as for one pair;
+/// run ids must be distinct over all pairs. With one pair the bundle is
+/// byte-for-byte that of [`write_pairwise_bundle`]. With more than one:
+///
+/// - `report/summary.json` has `"pairs"` (`[{"a": {id, length}, "b": {id,
+///   length}}, ...]`) in place of `"a"` and `"b"`, and each result entry
+///   carries `"a"` and `"b"` (the ids).
+/// - Manifest `options` has `"pairs"` (`[[a id, b id], ...]`) in place of
+///   `"a"` and `"b"`.
+/// - `plots/blocks_comparison.*` and `plots/method_comparison.*` label each
+///   result by its run id instead of its mode.
+///
+/// Errors: as [`write_pairwise_bundle`]; no pairs or no results at all is
+/// `InvalidInput`.
+pub fn write_pairwise_bundle_pairs(
+    pairs: &[PairResults<'_>],
+    opts: &PairwiseOptions,
+    stores: &RunStores,
+    bo: &BundleOptions,
+) -> Result<BundleContents> {
+    let items: Vec<(&SeqRecord, &SeqRecord, &PairwiseResult)> = pairs
+        .iter()
+        .flat_map(|p| p.results.iter().map(move |r| (p.a, p.b, r)))
+        .collect();
+    if items.is_empty() {
         return Err(AwError::InvalidInput(
             "pairwise bundle needs at least one result".into(),
         ));
     }
-    let (m, n) = (a.seq.len(), b.seq.len());
+    let multi = pairs.len() > 1;
     let mut f = Files::default();
     let mut man = Manifest::new(&bo.command, &bo.created_utc);
     man.inputs = inputs(&mut f, bo)?;
 
-    for r in results {
+    for &(a, b, r) in &items {
+        let (m, n) = (a.seq.len(), b.seq.len());
         if r.path.end.0 > m || r.path.end.1 > n {
             return Err(AwError::InvalidInput(format!(
                 "result '{}' ends at {:?}, outside {m} x {n}",
@@ -366,11 +403,6 @@ pub fn write_pairwise_bundle(
     }
 
     let fmts = formats(bo.png);
-    let grid = TileGrid {
-        m,
-        n,
-        tile: opts.tile,
-    };
     let mut stats = String::from(
         "run_id\tmode\tscore\tlength\tidentities\tsimilarities\tgaps\tgap_opens\tidentity_pct\tsimilarity_pct\n",
     );
@@ -378,7 +410,13 @@ pub fn write_pairwise_bundle(
     let mut block_sets: Vec<(&str, Vec<Block>)> = Vec::new();
     let mut summary = Vec::new();
 
-    for r in results {
+    for &(a, b, r) in &items {
+        let (m, n) = (a.seq.len(), b.seq.len());
+        let grid = TileGrid {
+            m,
+            n,
+            tile: opts.tile,
+        };
         let id = r.run_id.as_str();
         let dir = run_dir(id);
         let mode = r.mode.name();
@@ -584,9 +622,9 @@ pub fn write_pairwise_bundle(
                 bl.a_start, bl.b_start, bl.len, bl.identity
             ));
         }
-        block_sets.push((mode, blocks));
+        block_sets.push((if multi { id } else { mode }, blocks));
 
-        summary.push(json!({
+        let mut entry = json!({
             "run_id": id,
             "mode": mode,
             "score": r.score,
@@ -606,7 +644,12 @@ pub fn write_pairwise_bundle(
                 "identity_pct": st.identity_pct,
                 "similarity_pct": st.similarity_pct,
             },
-        }));
+        });
+        if multi {
+            entry["a"] = json!(a.id);
+            entry["b"] = json!(b.id);
+        }
+        summary.push(entry);
     }
 
     f.add("alignment/stats.tsv".into(), stats.into_bytes())?;
@@ -616,34 +659,50 @@ pub fn write_pairwise_bundle(
     )?;
     let sets: Vec<(&str, &[Block])> = block_sets.iter().map(|(n, b)| (*n, &b[..])).collect();
     f.plots(blocks_comparison(&sets, "Conserved blocks", &fmts)?)?;
-    f.plots(method_comparison(
-        &compare_methods(results),
-        "Alignment methods",
-        &fmts,
-    )?)?;
-    f.add(
-        "report/summary.json".into(),
-        json_bytes(&json!({
-            "kind": "pairwise",
-            "a": {"id": a.id, "length": m},
-            "b": {"id": b.id, "length": n},
-            "score_scale": SCALE,
-            "results": summary,
-        }))?,
-    )?;
+    let mut rows = Vec::new();
+    for p in pairs {
+        for (row, r) in compare_methods(p.results).into_iter().zip(p.results) {
+            rows.push(if multi {
+                (r.run_id.clone(), row.1, row.2)
+            } else {
+                row
+            });
+        }
+    }
+    f.plots(method_comparison(&rows, "Alignment methods", &fmts)?)?;
+    let side = |s: &SeqRecord| json!({"id": s.id, "length": s.seq.len()});
+    let mut sum = json!({
+        "kind": "pairwise",
+        "score_scale": SCALE,
+        "results": summary,
+    });
+    if multi {
+        sum["pairs"] = pairs
+            .iter()
+            .map(|p| json!({"a": side(p.a), "b": side(p.b)}))
+            .collect();
+    } else {
+        sum["a"] = side(pairs[0].a);
+        sum["b"] = side(pairs[0].b);
+    }
+    f.add("report/summary.json".into(), json_bytes(&sum)?)?;
 
     let mut kernels: Vec<&str> = Vec::new();
-    for r in results {
+    for &(_, _, r) in &items {
         if !kernels.contains(&r.kernel.name()) {
             kernels.push(r.kernel.name());
         }
     }
     man.kernel = kernels.join(",");
+    let mut modes: Vec<&str> = Vec::new();
+    for &(_, _, r) in &items {
+        if !multi || !modes.contains(&r.mode.name()) {
+            modes.push(r.mode.name());
+        }
+    }
     man.options = json!({
         "kind": "pairwise",
-        "a": a.id,
-        "b": b.id,
-        "modes": results.iter().map(|r| r.mode.name()).collect::<Vec<_>>(),
+        "modes": modes,
         "matrix": opts.matrix.name,
         "gap_open": from_units(opts.gaps.open as i64),
         "gap_extend": from_units(opts.gaps.extend as i64),
@@ -655,6 +714,12 @@ pub fn write_pairwise_bundle(
         "png": bo.png,
         "no_inputs": bo.no_inputs,
     });
+    if multi {
+        man.options["pairs"] = pairs.iter().map(|p| json!([p.a.id, p.b.id])).collect();
+    } else {
+        man.options["a"] = json!(pairs[0].a.id);
+        man.options["b"] = json!(pairs[0].b.id);
+    }
     Ok(contents(f, man, bo))
 }
 

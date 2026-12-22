@@ -10,9 +10,9 @@ use std::io::{Cursor, Write};
 use std::path::{Path as FsPath, PathBuf};
 
 use alignwave_core::bundle::{
-    run_path, write_msa_bundle, write_outdir, write_pairwise_bundle, Bundle, BundleBuilder,
-    BundleContents, BundleOptions, BundleWriter, InputEntry, Manifest, ManifestWarning, RunEntry,
-    RunStore, RunStores, FORMAT_VERSION,
+    run_path, write_msa_bundle, write_outdir, write_pairwise_bundle, write_pairwise_bundle_pairs,
+    Bundle, BundleBuilder, BundleContents, BundleOptions, BundleWriter, InputEntry, Manifest,
+    ManifestWarning, PairResults, RunEntry, RunStore, RunStores, FORMAT_VERSION,
 };
 use alignwave_core::io::TileMeta;
 use alignwave_core::msa::{run_msa, Builder, MsaOptions};
@@ -1519,4 +1519,69 @@ fn traceback_matrix_hand_cases() {
     assert_eq!(chars(Mode::Global, b"AC", b"A"), "S\tL\nU\tD\nU\tU\n");
     // Lcs: Diag only on a match; A vs C has H = 0 = F (Up) = E: Up.
     assert_eq!(chars(Mode::Lcs, b"A", b"C"), "S\tL\nU\tU\n");
+}
+
+/// Several pairs in one bundle (`--pair-all`): every run keeps its files,
+/// the summary and options list the pairs; one pair equals
+/// `write_pairwise_bundle` byte for byte.
+#[test]
+fn several_pairs_share_one_bundle() {
+    let (a, b, c) = (rec("seqA", A), rec("seqB", B), rec("seqC", &B[4..]));
+    let mut opts = PairwiseOptions::defaults(Alphabet::Dna, Mode::Global);
+    opts.playback = false;
+    let none = |_: &str| -> Result<Box<dyn CheckpointStore>> { Ok(Box::new(MemStore::new())) };
+    let ab = vec![align(&a, &b, &opts, &none, &NoProgress).unwrap()];
+    let ac = vec![align(&a, &c, &opts, &none, &NoProgress).unwrap()];
+    let bo = bopts(pair_inputs());
+    let stores = RunStores::new();
+
+    let one = write_pairwise_bundle(&ab, &a, &b, &opts, &stores, &bo).unwrap();
+    let one_p = write_pairwise_bundle_pairs(
+        &[PairResults {
+            a: &a,
+            b: &b,
+            results: &ab,
+        }],
+        &opts,
+        &stores,
+        &bo,
+    )
+    .unwrap();
+    assert_eq!(one.to_zip().unwrap(), one_p.to_zip().unwrap());
+
+    let pairs = [
+        PairResults {
+            a: &a,
+            b: &b,
+            results: &ab,
+        },
+        PairResults {
+            a: &a,
+            b: &c,
+            results: &ac,
+        },
+    ];
+    let c2 = write_pairwise_bundle_pairs(&pairs, &opts, &stores, &bo).unwrap();
+    let bundle = Bundle::open(&c2.to_zip().unwrap()).unwrap();
+    let ids: Vec<&str> = bundle
+        .manifest()
+        .runs
+        .iter()
+        .map(|r| r.run_id.as_str())
+        .collect();
+    assert_eq!(ids, ["pair-global-seqA-seqB", "pair-global-seqA-seqC"]);
+    for id in &ids {
+        assert!(bundle.file(&format!("alignment/{id}.fasta")).is_some());
+    }
+    let sum: serde_json::Value =
+        serde_json::from_slice(&bundle.read("report/summary.json").unwrap()).unwrap();
+    assert_eq!(sum["pairs"][1]["b"]["id"], "seqC");
+    assert_eq!(sum["results"][1]["b"], "seqC");
+    assert!(sum.get("a").is_none());
+    let o = &bundle.manifest().options;
+    assert_eq!(
+        o["pairs"],
+        serde_json::json!([["seqA", "seqB"], ["seqA", "seqC"]])
+    );
+    assert_eq!(o["modes"], serde_json::json!(["global"]));
 }

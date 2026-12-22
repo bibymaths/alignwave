@@ -197,7 +197,9 @@ within a format version. Readers ignore unknown keys and reject another
 `options`, pairwise: `kind` `"pairwise"`, `a`, `b` (ids), `modes`, `matrix`,
 `gap_open`, `gap_extend` (reported units), `tile`, `kernel` (as requested),
 `playback`, `anchoring` (`auto`/`off`/`force`), `local_hits`, `png`,
-`no_inputs`. MSA: `kind` `"msa"`, `alphabet`, `matrix`, `gap_open` and
+`no_inputs`; a bundle of several pairs (`write_pairwise_bundle_pairs`, the
+CLI's `--pair-all`) has `pairs` (`[[a id, b id], ...]`) in place of `a` and
+`b`, and `modes` without repeats. MSA: `kind` `"msa"`, `alphabet`, `matrix`, `gap_open` and
 `gap_extend` (given, `null` when the grid search chose them), `gaps_used`
 `{open, extend}`, `ref_gaps` (`{open, extend}` given for the grid search,
 `null` for the matrix's reference model), `tree` (`upgma`/`nj`), `builders`, `refine_rounds`,
@@ -250,6 +252,13 @@ Display, `NaN` for undefined scores and `NA` for missing values.
 | `report/submission.xml` | | `write_submission_xml` from this run (command, bundle name, inputs, alphabet, refinement rounds as `iterations`) |
 
 Plots are PDF and SVG, plus PNG with `--png`.
+
+Several pairs in one bundle (`write_pairwise_bundle_pairs`): every result
+keeps the per-result paths above; `report/summary.json` has `pairs`
+(`[{"a": {id, length}, "b": {id, length}}, ...]`) in place of `a` and `b`,
+and each result entry adds `a` and `b` (the ids); `blocks_comparison` and
+`method_comparison` label each result by its run id instead of its mode.
+One pair gives exactly the bundle of `write_pairwise_bundle`.
 
 ### Reading
 

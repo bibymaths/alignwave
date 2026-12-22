@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
+build = "build.rs"
 
 [[bin]]
 name = "alignwave"
@@ -14,3 +15,27 @@ path = "src/main.rs"
 
 [dependencies]
 alignwave-core = { path = "../alignwave-core" }
+clap = { version = "4.5", features = ["derive"] }
+# Progress bars (spec §4.5); one bar per stage in a MultiProgress.
+indicatif = "0.18"
+# Coloured alignment blocks; anstream strips the escapes when stdout is not
+# a terminal (or with --no-color).
+anstream = "1"
+owo-colors = "4"
+# `serve` / `view`: a small blocking HTTP server on 127.0.0.1.
+tiny_http = "0.12"
+# Opens the browser for `serve` unless --no-open.
+open = "5"
+# Ctrl-C ends `serve` cleanly (unblocks the server loop).
+ctrlc = "3"
+# --threads N: the global pool the core's parallel stages run on.
+rayon = "1"
+serde_json = "1"
+# Scratch directory for the checkpoint stores of a run (playback).
+tempfile = "3"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+# Plain HTTP only: no TLS stack.
+ureq = { version = "3", default-features = false }
