@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
+# Embeds web/dist/index.html (or a stub) as every bundle's viewer.html and
+# the git hash for the manifest, as the CLI's build script does.
+build = "build.rs"
 
 [lib]
 name = "alignwave"
@@ -19,4 +22,10 @@ default = []
 
 [dependencies]
 alignwave-core = { path = "../alignwave-core" }
-pyo3 = { version = "0.23", features = ["abi3-py39"] }
+# 0.30: Python 3.14 support; abi3-py39 keeps one wheel per platform for
+# CPython 3.9 and later.
+pyo3 = { version = "0.30.1", features = ["abi3-py39"] }
+numpy = "0.30.0"
+# gzip FASTA, read from the same bytes that are hashed into the manifest
+# (as the CLI does).
+flate2 = "1"

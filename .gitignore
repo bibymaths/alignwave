@@ -34,3 +34,8 @@ web/dist
 web/src/wasm/
 web/test-results
 web/playwright-report
+
+# Python bindings (maturin develop output)
+__pycache__/
+*.so
+*.pyd

@@ -7,9 +7,26 @@ name = "alignwave"
 requires-python = ">=3.9"
 description = "Fast pairwise and multiple sequence alignment"
 license = { text = "MIT" }
-classifiers = ["Programming Language :: Rust"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = ["numpy>=1.21"]
 dynamic = ["version"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
-module-name = "alignwave"
+python-source = "python"
+module-name = "alignwave._alignwave"
+# Bytecode caches and the extension that `maturin develop` leaves in the
+# source tree never go into a wheel or sdist (the build adds a fresh one).
+exclude = [
+    "python/alignwave/__pycache__/**",
+    "python/alignwave/*.so",
+    "python/alignwave/*.pyd",
+]

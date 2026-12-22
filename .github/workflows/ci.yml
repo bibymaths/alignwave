@@ -60,6 +60,45 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo test --release -p alignwave-core --test plots --test msa_driver
 
+  # The Python bindings (crates/alignwave-py, abi3-py39): maturin develop
+  # (debug) into a venv, then pytest, on the oldest supported and the latest
+  # stable Python, plus one macOS (arm64) leg. The ubuntu 3.9 leg also checks
+  # that the wheel is tagged cp39-abi3 (one wheel for every CPython >= 3.9).
+  python:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.9" }
+          - { os: ubuntu-latest, python: "3.14" }
+          - { os: macos-15, python: "3.14" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: venv with maturin, numpy and pytest
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install "maturin>=1.5,<2" numpy pytest
+      - name: maturin develop
+        run: |
+          . .venv/bin/activate
+          maturin develop -m crates/alignwave-py/Cargo.toml
+      - name: pytest
+        run: .venv/bin/python -m pytest -v crates/alignwave-py/tests
+      - name: wheel tag is cp39-abi3
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.9'
+        run: |
+          . .venv/bin/activate
+          maturin build -m crates/alignwave-py/Cargo.toml -o "$RUNNER_TEMP/wheels"
+          ls "$RUNNER_TEMP/wheels"
+          ls "$RUNNER_TEMP/wheels" | grep -q -- '-cp39-abi3-'
+
   wasm:
     runs-on: ubuntu-latest
     env:

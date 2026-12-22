@@ -205,6 +205,16 @@ kernel ran, i.e. `kernel` is not `scalar`). The CLI (and Python) write
 `workers` and `simd`; the browser app writes all four, as its about panel's
 Environment line shows them.
 
+Python bundles (`alignwave.write_bundle`): `command` is the call with its
+resolved options, e.g. `alignwave.align("a", "b", mode="global",
+matrix="EDNAFULL", ...)` or `alignwave.msa(<4 sequences>, ...)`; `timings_ms`
+has `align` or `msa`. `inputs` lists the FASTA files the records were read
+from (`alignwave.read_fasta`, bytes as read), and, when plain strings or
+records made in Python were passed, one synthetic `python_input.fasta`
+holding them as given (ids `a`/`b` for `align`, `seq1`, `seq2`, ... for
+`msa` unless a `Record` names them). Both go through the same FASTA parser
+as files, so every change to them is a warning.
+
 `options`, pairwise: `kind` `"pairwise"`, `a`, `b` (ids), `modes`, `matrix`,
 `gap_open`, `gap_extend` (reported units), `tile`, `kernel` (as requested),
 `playback`, `anchoring` (`auto`/`off`/`force`), `local_hits`, `png`,
