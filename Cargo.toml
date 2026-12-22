@@ -17,6 +17,9 @@ rust-version = "1.90"
 
 # Release builds (the CLI, the Python wheels, the browser module): whole-
 # program LTO and one codegen unit for speed and size, symbols stripped.
+# Cargo.lock holds image at 0.25.6 so png/gif/zune-jpeg resolve to one
+# version each (smaller wasm). After a `cargo update`, restore it with
+# `cargo update -p image --precise 0.25.6`.
 [profile.release]
 lto = "fat"
 codegen-units = 1

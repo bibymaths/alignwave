@@ -3,6 +3,11 @@
 use super::to_units;
 use crate::{AwError, Result};
 
+/// Largest gap penalty magnitude, in quarter units (`2^20`, i.e. a
+/// penalty of 262144): [`GapModel::new`] refuses larger ones, so a gap
+/// chain cannot overflow the DP's `i32` range at any realistic length.
+pub const MAX_GAP_UNITS: i32 = 1 << 20;
+
 /// Gap penalties in quarter units, both `<= 0`. The first residue of a gap
 /// costs `open`, each further residue costs `extend`.
 ///
@@ -10,11 +15,6 @@ use crate::{AwError, Result};
 /// extending), which [`GapModel::new`] enforces. The fields are public, so a
 /// struct literal can bypass that check; the DP entry points `debug_assert!`
 /// it.
-/// Largest gap penalty magnitude, in quarter units (`2^20`, i.e. a
-/// penalty of 262144): [`GapModel::new`] refuses larger ones, so a gap
-/// chain cannot overflow the DP's `i32` range at any realistic length.
-pub const MAX_GAP_UNITS: i32 = 1 << 20;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GapModel {
     pub open: i32,
