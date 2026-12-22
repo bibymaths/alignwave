@@ -30,6 +30,8 @@ web/dist
 .venv
 .superpowers/
 !crates/alignwave-wasm/tests/data/*.awb
+# The release page and hash copied into the buildinfo package (release jobs)
+crates/alignwave-buildinfo/bundled/
 # Output of scripts/build-wasm.sh
 web/src/wasm/
 web/test-results
