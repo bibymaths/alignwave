@@ -21,6 +21,7 @@
     Stage,
   } from './lib/types';
   import { compileModule } from './lib/wasm';
+  import AboutDialog from './components/AboutDialog.svelte';
   import AlignmentView from './components/AlignmentView.svelte';
   import Banner from './components/Banner.svelte';
   import DpPlayback from './components/DpPlayback.svelte';
@@ -508,6 +509,9 @@
       await loadTexts();
     } catch (e) {
       bundleError = e instanceof Error ? e.message : String(e);
+      // nothing built (the automatic build after a run, or a build on
+      // request): offer "Build bundle" again, as for a deferred bundle
+      if (!prepared && outcome) deferredBytes = outcome.tile_bytes;
     } finally {
       preparing = false;
     }
@@ -566,6 +570,9 @@
       importedBlob = blob;
       bundleVersion++;
       tab = 'alignment';
+      // a tile worker trapped while playback was set up: say so (the pool
+      // was replaced; the alignment and files are there, the playback not)
+      if (b.crash) crashNote = `${b.crash} ${f.name} opened without DP playback.`;
       await loadTexts();
     } catch (e) {
       dropError = `Cannot open ${f.name}: ${e instanceof Error ? e.message : String(e)}`;
@@ -574,6 +581,7 @@
 
   // ---------- keyboard ----------
   let helpOpen = $state(false);
+  let aboutOpen = $state(false);
   function onKey(e: KeyboardEvent) {
     const t = e.target as HTMLElement | null;
     const typing = !!t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
@@ -584,6 +592,7 @@
     }
     if (e.key === 'Escape') {
       if (helpOpen) helpOpen = false;
+      else if (aboutOpen) aboutOpen = false;
       else if (runState === 'running') void cancel();
       return;
     }
@@ -720,6 +729,7 @@
       <button class="ghost icon" onclick={toggleTheme} aria-label="Switch to {theme === 'dark' ? 'light' : 'dark'} theme (T)" title="Theme (T)" data-testid="theme-toggle">
         {theme === 'dark' ? '☀' : '☾'}
       </button>
+      <button class="ghost icon" onclick={() => (aboutOpen = true)} aria-label="About alignwave" title="About" data-testid="about-button">ⓘ</button>
       <button class="ghost icon" onclick={() => (helpOpen = true)} aria-label="Keyboard shortcuts (?)" title="Keyboard shortcuts (?)" data-testid="help-button">?</button>
     </div>
   </header>
@@ -887,7 +897,7 @@
                 <p class="muted">This bundle has no alignment.</p>
               {/if}
             {:else if tab === 'playback' && orch && view.runs.length}
-              <DpPlayback runs={view.runs as PlaybackRun[]} {orch} active={tab === 'playback' && !helpOpen} {themeKey} bind:selected={playbackStep} />
+              <DpPlayback runs={view.runs as PlaybackRun[]} {orch} active={tab === 'playback' && !helpOpen && !aboutOpen} {themeKey} bind:selected={playbackStep} />
             {:else if tab === 'tree' && view.newick}
               <TreeView newick={view.newick} />
             {:else if tab === 'identity' && view.identity}
@@ -944,6 +954,7 @@
 </div>
 
 <ShortcutsOverlay bind:open={helpOpen} />
+<AboutDialog bind:open={aboutOpen} {info} />
 
 <style>
   .app {

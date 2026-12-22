@@ -67,6 +67,7 @@ where the sender does not need them again.
 | `init` | orchestrator → pool | `{id, spec}`: the job spec from `job_spec`. The worker calls `job_from_spec(spec)` and answers `result` with `{job}` (its local handle). |
 | `compute_tile` | orchestrator → pool | `{id, job_id, ti, tj, top, left, diag}`: boundaries as `Int32Array` or `null`, exactly as `tile_deps` says. The worker calls `compute_tile(handle, ti, tj, top, left, diag)`. |
 | `recompute_tile` | orchestrator → pool | `{id, job_id, ti, tj, top, left, diag}`: for DP playback; `recompute_tile(...)`. |
+| `recompute_tiles` | orchestrator → pool | `{id, job_id, tiles: [{ti, tj, top, left, diag}, ...]}`: several tiles of one job in one message (playback of small tiles); answers the array of `recompute_tile` values, in order. |
 | `result` | pool → orchestrator, orchestrator → UI | `{id, value}`: the call's return value (`{bottom, right, best, lod}` for `compute_tile`, `{r0, r1, c0, c1, h, e, f}` for `recompute_tile`). |
 | `error` | any → requester | `{id, message}`: the thrown `Error`'s message, the core error text (`invalid input: ...`, `store error: ...`, `unsupported: ...`). The job is left as it was; the orchestrator cancels the run. |
 | `progress` | orchestrator → UI | `{job_id, event}`: one progress event, `{type: "stage_start", id, label, total}`, `{type: "advance", id, n}` or `{type: "stage_end", id}`. The tile schedule reports stage `dp.forward` (one advance per wavefront), as the native engine does; whole-job calls forward the module's own events through their `on_progress` callback. |
@@ -84,22 +85,24 @@ command and whenever the pool changes.
 
 | command | payload | value |
 |---|---|---|
-| `boot` | `{module}`: the compiled `WebAssembly.Module`, `limited` | `{version, kernel, poolSize, storage: "opfs" \| "memory", libraryMaxBytes}` |
+| `boot` | `{module}`: the compiled `WebAssembly.Module`, `limited` | `{version, kernel, poolSize, storage: "opfs" \| "memory", libraryMaxBytes, environment: {cross_origin_isolated, opfs, workers, simd}}` (the about panel's Environment line; `opfs`: tiles in OPFS, `workers`: `poolSize`, `simd`: the kernel is `simd128`) |
 | `parse` | `{files: [{name, bytes}]}` | `parse_inputs`'s `{records, warnings}`; a parse failure is an `error` with core's text |
-| `library_check` | `{records, tile}` | `{recommended, estimate}` (`library_recommended`, `library_memory_estimate`) |
+| `library_check` | `{records, tile}` | `{recommended, estimate}` (`library_recommended`, `library_memory_estimate`: the expected-case model times 2, see the MSA flow) |
 | `reference_gaps` | `{matrix}` | `reference_gaps(matrix)` |
 | `run_pairwise` | `{inputs, input_warnings, a, b, opts}` | the pairwise result plus its playback run (mosaic, path, wavefront order) |
 | `run_msa` | `{inputs, input_warnings, records, opts}` | the MSA result plus one playback run per merge step of the chosen builder |
 | `recompute` | `{run_id, ti, tj}` | `{r0, r1, c0, c1, h, e, f}`: the tile's cells for DP playback (boundaries read from the store, `recompute_tile` on the pool) |
+| `recompute_block` | `{run_id, ti0, tj0, ti1, tj1}` | `[{r0, r1, c0, c1, h, e, f}, ...]`: the cells of every computed tile of tiles `[ti0, ti1) × [tj0, tj1)` (at most 4096), uncomputed tiles left out. Each boundary is read from the store once and the tiles are split over the pool (`recompute_tiles`). Playback fetches small tiles this way, in blocks about 16 cells wide (tile size 1: 16 × 16 tiles per request) |
 | `render_plot` | `{kind, data}` | SVG text |
-| `prepare_bundle` (alias `export_bundle`) | `{viewer, created_utc, command, png, no_inputs, bundle_name, timings_ms}` | `{name, size, files}`: builds the `.awb` of the last run (`build_bundle`, with its stored tiles), keeps the bytes and opens it for the gallery |
+| `prepare_bundle` (alias `export_bundle`) | `{viewer, created_utc, command, png, no_inputs, bundle_name, timings_ms}` | `{name, size, files}`: builds the `.awb` of the last run (`build_bundle`, with its stored tiles and the boot `environment`; `simd` comes from the run's kernel), keeps the bytes and opens it for the gallery. If it fails, the page offers "Build bundle" again (as for a bundle above the automatic limit) |
 | `bundle_bytes` | none | the built bundle's bytes, transferred, and then forgotten by the orchestrator (`null` once handed off; the page calls `prepare_bundle` again for another copy; an import's bytes stay with the page) |
-| `open_bundle` | `{name, bytes}` | the imported result (alignment, tree, identity, stats, plots, files); a pairwise bundle with `dp/` tiles gets its playback back |
+| `open_bundle` | `{name, bytes}` | the imported result (alignment, tree, identity, stats, plots, files, `crash`); a pairwise bundle with `dp/` tiles gets its playback back. `crash` is `null`, or the message of a tile worker that trapped while playback was set up: the pool was replaced there and then, the bundle opened without the remaining playback, and the page shows the message (see recovery) |
 | `bundle_file` | `{path}` | one file of the current bundle, as bytes |
 | `cancel` | none | aborts the run: no more `compute_tile`, the pool is terminated, the job freed, its tile directory removed |
 | `cleanup` | none | ends the session and removes stale tile directories (below) |
 | `status` | none | `{workers, storage}` |
-| `debug_trap` | `{where: "self" \| "pool"}` | test hook: raises a `WebAssembly.RuntimeError` in the orchestrator or a pool worker (see recovery below) |
+| `debug_trap` | `{where: "self" \| "pool" \| "import"}` | test hook: raises a `WebAssembly.RuntimeError` in the orchestrator, in a pool worker now, or in a pool worker when the next `open_bundle` sets up playback (see recovery below) |
+| `debug_fail_bundle` | none | test hook: the next `prepare_bundle` fails once |
 
 If the orchestrator has not acknowledged `cancel` within 600 ms the page
 terminates it (which ends its nested pool workers too), starts a new one,
@@ -118,7 +121,14 @@ a module instance inconsistent, so its worker is replaced. In a pool
 worker: it answers `error` with `fatal: true`; the pool fails every pending
 call, the run ends with that error, the orchestrator ends the session and
 posts `{type: "reset", message}` (the page drops the session's results),
-and it starts a fresh pool for the next run. With memory storage the tile
+and it starts a fresh pool for the next run. `reset` is posted only for a
+`PoolBrokenError` raised by the command that failed: any other error
+leaves the session and the page's results as they are. A pool that broke
+outside a command (a worker died between calls) is replaced at the next
+call that needs one, and a replaced pool is told each job again (`init`)
+before its next playback call. During `open_bundle` a tile-worker trap
+does not end the import: the pool is replaced on the spot, the bundle
+opens without the rest of its playback, and `crash` carries the message. With memory storage the tile
 calls run in the orchestrator's own instance (the in-process pool), so a
 trap there is the orchestrator's own (below). The `debug_trap` hook is
 handled in the shared tile code, so it takes whichever of the two paths
@@ -219,9 +229,13 @@ and one hit.
    builder, its pair library (stage `msa.library.pairs`). Returns `{msa,
    gaps, grid, newick, builders: [{name, merges}], kernel, tile}`. Check
    `library_recommended(records, tile)` first and leave Library out of
-   `builders` unless the user opts in (the estimate is
-   `library_memory_estimate`; the threshold `library_default_max_bytes()`,
-   1 GiB).
+   `builders` unless the user opts in. The estimate,
+   `library_memory_estimate`, is an expected-case model fitted to the peaks
+   measured in docs/benchmarks.md times a 2× safety margin (capped by the
+   derived worst-case bound, core's `library_memory_worst_case`); the
+   threshold is `library_default_max_bytes()`, 1 GiB. At tile 64 it admits
+   up to 71 sequences of 300 residues, and two sequences up to 34 176
+   residues each.
 2. For each builder (they are independent and may interleave):
    `msa_next_merge(msa, builder)` → `null` when done, else a tile job plan
    `{job, run_id, index, left, right, band, grid, wavefronts,
@@ -287,7 +301,7 @@ boundary values outside the DP range) never panics.
 | `msa_next_merge(msa, builder)` | merge job plan or `null` |
 | `msa_complete_merge(msa, builder, job)` | `{index, score, completed, merges}` |
 | `msa_finish(msa, on_progress)` | MSA result + `result` handle |
-| `library_memory_estimate(n, total_len, tile)` | bytes |
+| `library_memory_estimate(n, total_len, tile)` | bytes: the expected-case peak × 2 (core's `library_memory_estimate`) |
 | `library_recommended(records, tile)` | boolean |
 | `library_default_max_bytes()` | bytes (1 GiB) |
 | `reference_gaps(matrix)` | `{open, extend}` or `null` |
@@ -306,8 +320,10 @@ name or `{name, text}` with an NCBI matrix file's text.
 
 `build_bundle(request, files)`: `request = {results: [handle...],
 created_utc, command, input_warnings, png?, no_inputs?, bundle_name?,
-timings_ms?}` (`created_utc` and `command` come from JS; the module never
-reads the clock). `input_warnings` is required: the `warnings` that
+timings_ms?, environment?}` (`created_utc` and `command` come from JS; the
+module never reads the clock). `environment`, `{cross_origin_isolated?,
+opfs?, workers?, simd?}`, goes to the manifest as given, a missing `simd`
+filled from the results' kernels; without it the manifest has none. `input_warnings` is required: the `warnings` that
 `parse_inputs` returned (`[]` if none), so every input change reaches
 `manifest.json`; a code core never emits is refused; `files` maps `inputs/<name>`, `viewer.html` and
 `tiles/<run_id>/t_<ti>_<tj>.bin` to bytes. The bundle has the CLI's layout

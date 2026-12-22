@@ -12,6 +12,7 @@ import { checkAbort, runWavefronts, traceJob, type TileJob } from '../lib/schedu
 import { errorMessage, fatalMessage, isFatal } from '../lib/tilework';
 import type {
   BootInfo,
+  Environment,
   Grid,
   ImportedBundle,
   MergePlan,
@@ -64,6 +65,11 @@ let storage: 'opfs' | 'memory' = 'memory';
 let pool: Pool | null = null;
 let session: Session | null = null;
 let nextJob = 1;
+// Test hooks (web/tests): trap a pool worker when the next bundle import
+// sets up playback; fail the next prepare_bundle once.
+let trapNextImport = false;
+let failNextBundle = false;
+let environment: Environment | null = null;
 
 const post = (msg: unknown, transfer: Transferable[] = []) => scope.postMessage(msg, transfer);
 
@@ -77,6 +83,9 @@ function makePool(): Pool {
 }
 
 async function ensurePool(): Promise<Pool> {
+  // a pool that broke outside a command (a worker died between calls, or
+  // a fire-and-forget `free` found it trapped) is replaced, not reused
+  if (pool instanceof WorkerPool && pool.broken) dropPool();
   if (pool) return pool;
   const p = makePool();
   if (p instanceof WorkerPool) await p.broadcast({ type: 'boot', module });
@@ -88,7 +97,16 @@ async function ensurePool(): Promise<Pool> {
 function dropPool() {
   pool?.terminate();
   pool = null;
+  // the jobs lived in the dropped workers: a new pool is told again (ensureInit)
+  session?.poolJobs.clear();
   status();
+}
+
+/** Makes sure the current pool knows run `r`'s job (a replaced pool does not). */
+async function ensureInit(s: Session, r: RunState, p: Pool) {
+  if (s.poolJobs.has(r.job.key)) return;
+  await p.broadcast({ type: 'init', job_id: r.job.key, spec: aw.job_spec(r.job.handle) });
+  s.poolJobs.add(r.job.key);
 }
 
 function freeHandle(h: number) {
@@ -239,12 +257,20 @@ async function boot(msg: { module: WebAssembly.Module | ArrayBuffer; limited: bo
   storage = !wantLimited && (await opfsUsable()) ? 'opfs' : 'memory';
   if (storage === 'opfs') await sweepStale();
   const poolSize = storage === 'opfs' ? Math.max(1, Math.min((navigator.hardwareConcurrency || 2) - 1, 16)) : 1;
+  const kernel = aw.kernel_name();
+  environment = {
+    cross_origin_isolated: !!(self as { crossOriginIsolated?: boolean }).crossOriginIsolated,
+    opfs: storage === 'opfs',
+    workers: poolSize,
+    simd: kernel === 'simd128',
+  };
   return {
     version: aw.version(),
-    kernel: aw.kernel_name(),
+    kernel,
     poolSize,
     storage,
     libraryMaxBytes: aw.library_default_max_bytes(),
+    environment,
   };
 }
 
@@ -440,7 +466,72 @@ async function recompute(msg: { run_id: string; ti: number; tj: number }) {
   };
   const [top, left, diag] = await Promise.all([read(deps.top, 'bottom'), read(deps.left, 'right'), read(deps.diag, 'right')]);
   const p = await ensurePool();
+  await ensureInit(s, r, p);
   return p.run({ type: 'recompute_tile', job_id: r.job.key, ti: msg.ti, tj: msg.tj, top, left, diag });
+}
+
+/** The cells of every computed tile of tiles `[ti0, ti1) x [tj0, tj1)` of
+ * a run (playback of small tiles fetches blocks, not single tiles): one
+ * `recompute_tiles` call per pool worker, each tile's boundaries read from
+ * the store once. Uncomputed tiles are left out. */
+async function recomputeBlock(msg: { run_id: string; ti0: number; tj0: number; ti1: number; tj1: number }) {
+  const s = session;
+  if (!s) throw new Error('invalid input: no run to play back');
+  const r = s.runs.get(msg.run_id);
+  if (!r) throw new Error(`invalid input: run '${msg.run_id}' has no stored tiles`);
+  const g = r.playback.grid;
+  const ti0 = Math.max(0, msg.ti0);
+  const tj0 = Math.max(0, msg.tj0);
+  const ti1 = Math.min(g.tiles_r, msg.ti1);
+  const tj1 = Math.min(g.tiles_c, msg.tj1);
+  if ((ti1 - ti0) * (tj1 - tj0) > 4096) throw new Error('invalid input: at most 4096 tiles per block');
+  const h = r.job.handle;
+  const decoded = new Map<string, Promise<Record<'bottom' | 'right', Int32Array>>>();
+  const tileOf = (at: [number, number]) => {
+    const k = `${at[0]}_${at[1]}`;
+    let d = decoded.get(k);
+    if (!d) {
+      d = s.store.get(msg.run_id, at[0], at[1]).then((bytes) => {
+        if (!bytes) throw new Error(`store error: tile (${at[0]},${at[1]}) of ${msg.run_id} is not stored`);
+        return aw.decode_tile(bytes) as Record<'bottom' | 'right', Int32Array>;
+      });
+      decoded.set(k, d);
+    }
+    return d;
+  };
+  const side = async (at: [number, number] | null, which: 'bottom' | 'right') => (at ? (await tileOf(at))[which] : null);
+  const reads: Promise<{ ti: number; tj: number; top: Int32Array | null; left: Int32Array | null; diag: Int32Array | null }>[] = [];
+  for (let ti = ti0; ti < ti1; ti++)
+    for (let tj = tj0; tj < tj1; tj++) {
+      const deps = aw.tile_deps(h, ti, tj) as {
+        computed: boolean;
+        top: [number, number] | null;
+        left: [number, number] | null;
+        diag: [number, number] | null;
+      };
+      if (!deps.computed) continue;
+      reads.push(
+        Promise.all([side(deps.top, 'bottom'), side(deps.left, 'right'), side(deps.diag, 'right')]).then(([top, left, diag]) => ({
+          ti,
+          tj,
+          top,
+          left,
+          diag,
+        })),
+      );
+    }
+  const items = await Promise.all(reads);
+  if (!items.length) return [];
+  const p = await ensurePool();
+  await ensureInit(s, r, p);
+  const n = Math.min(p.size, items.length);
+  const per = Math.ceil(items.length / n);
+  const parts = await Promise.all(
+    Array.from({ length: n }, (_, k) =>
+      p.run<unknown[]>({ type: 'recompute_tiles', id: 0, job_id: r.job.key, tiles: items.slice(k * per, (k + 1) * per) }),
+    ),
+  );
+  return parts.flat();
 }
 
 function renderPlot(msg: { kind: string; format: string; run_id?: string }): Uint8Array {
@@ -477,6 +568,10 @@ async function prepareBundle(msg: {
   if (!s) throw new Error('invalid input: nothing to export yet: run an alignment first');
   if (s.imported) return { name: s.bundleName, size: s.bundleSize, files: s.bundleFiles };
   if (!s.results.length) throw new Error('invalid input: nothing to export yet: run an alignment first');
+  if (failNextBundle) {
+    failNextBundle = false;
+    throw new Error('store error: the bundle could not be built (debug_fail_bundle)');
+  }
   // Peak memory: the tiles are read into this Map (T bytes) and copied into
   // the module (T more; wasm memory does not shrink), the zip comes back (Z)
   // and open_bundle copies it in again (Z). The Map is dropped on return and
@@ -501,6 +596,9 @@ async function prepareBundle(msg: {
       no_inputs: msg.no_inputs,
       bundle_name: msg.bundle_name,
       timings_ms: msg.timings_ms,
+      // as the about panel shows it; `simd` is the run's kernel (the
+      // module fills it from the results: a run with --kernel scalar has none)
+      environment: environment ? { ...environment, simd: undefined } : undefined,
     },
     files,
   ) as Uint8Array;
@@ -560,11 +658,21 @@ function parseTsvMatrix(text: string): { ids: string[]; values: number[][] } {
   return { ids, values };
 }
 
-async function importPairPlayback(s: Session, files: string[], manifest: any): Promise<PlaybackRun[]> {
+/** Playback of an imported pairwise bundle's runs (its stored tiles
+ * replayed into the session's store). A tile worker that traps here is not
+ * swallowed: the pool is replaced on the spot, the remaining runs go
+ * without playback, and `crash` says why (the page shows it). A trap of
+ * this worker's own module is rethrown (the page replaces this worker). */
+async function importPairPlayback(
+  s: Session,
+  files: string[],
+  manifest: any,
+): Promise<{ runs: PlaybackRun[]; crash: string | null }> {
+  const none = { runs: [], crash: null };
   const opts = manifest?.options ?? {};
-  if (opts.kind !== 'pairwise') return [];
+  if (opts.kind !== 'pairwise') return none;
   const inputs = files.filter((f) => f.startsWith('inputs/'));
-  if (!inputs.length || typeof opts.matrix !== 'string') return [];
+  if (!inputs.length || typeof opts.matrix !== 'string') return none;
   const parsed = aw.parse_inputs(
     inputs.map((f) => ({ name: f.slice(7), bytes: aw.bundle_file(s.bundle!, f) })),
     'pairwise',
@@ -572,7 +680,7 @@ async function importPairPlayback(s: Session, files: string[], manifest: any): P
   const find = (id: string) => parsed.records.find((r) => r.id === id || r.original_header === id);
   const a = find(opts.a);
   const b = find(opts.b);
-  if (!a || !b) return [];
+  if (!a || !b) return none;
   const out: PlaybackRun[] = [];
   for (const run of manifest.runs ?? []) {
     if (run.kind !== 'pair') continue;
@@ -602,6 +710,10 @@ async function importPairPlayback(s: Session, files: string[], manifest: any): P
       const job: TileJob = { handle: plan.job, key: `${s.jobId}/${plan.run_id}`, runId: plan.run_id, plan, mosaic };
       const path = await traceJob(job, s.store);
       const p = await ensurePool();
+      if (trapNextImport) {
+        trapNextImport = false;
+        await p.run({ type: 'debug_trap', id: 0 });
+      }
       await p.broadcast({ type: 'init', job_id: job.key, spec: aw.job_spec(plan.job) });
       s.poolJobs.add(job.key);
       const playback: PlaybackRun = {
@@ -620,11 +732,18 @@ async function importPairPlayback(s: Session, files: string[], manifest: any): P
       s.runs.set(plan.run_id, { job, playback });
       out.push(playback);
     } catch (e) {
-      if (isFatal(e)) throw e; // a trap: this worker is replaced
+      if (isFatal(e)) throw e; // a trap of this worker: the page replaces it
+      if (e instanceof PoolBrokenError) {
+        // a tile worker trapped: replace the pool now (no broken pool is
+        // left for a later command to trip over) and stop replaying
+        dropPool();
+        s.runs.delete(run.run_id);
+        return { runs: out, crash: e.message };
+      }
       /* playback unavailable for this run: the figures remain */
     }
   }
-  return out;
+  return { runs: out, crash: null };
 }
 
 async function openBundle(msg: { bytes: Uint8Array; name: string }): Promise<ImportedBundle> {
@@ -651,13 +770,15 @@ async function openBundle(msg: { bytes: Uint8Array; name: string }): Promise<Imp
   const summary = files.includes('report/summary.json') ? JSON.parse(text('report/summary.json')) : null;
   const stats = files.includes('alignment/stats.tsv') ? text('alignment/stats.tsv') : null;
   let runs: PlaybackRun[] = [];
+  let crash: string | null = null;
   try {
-    runs = await importPairPlayback(s, files, opened.manifest);
+    ({ runs, crash } = await importPairPlayback(s, files, opened.manifest));
   } catch (e) {
     if (isFatal(e)) throw e;
     runs = [];
   }
   return {
+    crash,
     manifest: opened.manifest,
     files,
     kind,
@@ -702,6 +823,7 @@ const handlers: Record<string, (msg: any) => unknown> = {
   run_pairwise: runPairwise,
   run_msa: runMsa,
   recompute,
+  recompute_block: recomputeBlock,
   render_plot: renderPlot,
   prepare_bundle: prepareBundle,
   export_bundle: prepareBundle,
@@ -709,10 +831,20 @@ const handlers: Record<string, (msg: any) => unknown> = {
   open_bundle: openBundle,
   bundle_file: bundleFile,
   cancel,
-  // test hook (web/tests): a trap here (`where: 'self'`) or in a pool worker
-  debug_trap: async (m: { where: 'self' | 'pool' }) => {
+  // test hooks (web/tests): a trap here (`where: 'self'`), in a pool worker
+  // now (`pool`) or in one when the next bundle import sets up playback
+  // (`import`); a failure of the next bundle build
+  debug_trap: async (m: { where: 'self' | 'pool' | 'import' }) => {
+    if (m.where === 'import') {
+      trapNextImport = true;
+      return null;
+    }
     if (m.where === 'pool') return (await ensurePool()).run({ type: 'debug_trap', id: 0 });
     throw new WebAssembly.RuntimeError('unreachable (debug_trap)');
+  },
+  debug_fail_bundle: () => {
+    failNextBundle = true;
+    return null;
   },
   cleanup: async () => {
     await endSession();
@@ -739,9 +871,10 @@ scope.onmessage = async (ev: MessageEvent) => {
       status();
       return;
     }
-    if (e instanceof PoolBrokenError || (pool instanceof WorkerPool && pool.broken)) {
-      // a pool worker trapped or died: replace the pool, drop the run (and
-      // tell the page: its results of this session are gone)
+    if (e instanceof PoolBrokenError) {
+      // a pool worker trapped or died during this command: replace the
+      // pool, drop the run (and tell the page: its results of this session
+      // are gone). Only then: any other error leaves the session as it is.
       dropPool();
       const had = session !== null;
       await endSession().catch(() => {});

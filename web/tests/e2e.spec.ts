@@ -339,12 +339,14 @@ test('above the automatic limit the bundle is built on request', async ({ page }
 });
 
 test('playback: recompute requests stop once the view settles, at every zoom', async ({ page }) => {
-  // 600 x 600 in 16-cell tiles: 38 x 38 tiles, far more than the tile cache
+  // 600 x 600 in 16-cell tiles: 38 x 38 tiles. The cache is cut to 16 384
+  // cells (64 of these tiles) so that zooming out passes its limit, as a
+  // large matrix does with the default cache.
   const dir = tmp('lru');
   const a = synthDna(600, 21);
   const fa = writeFasta(dir, 'l_a.fasta', 'l_a', a);
   const fb = writeFasta(dir, 'l_b.fasta', 'l_b', mutate(a, 22));
-  await page.goto('/');
+  await page.goto('/?playback-cells=16384');
   await ready(page);
   await page.getByTestId('file-input').setInputFiles([fa, fb]);
   await page.getByTestId('advanced').locator('summary').click();
@@ -356,9 +358,11 @@ test('playback: recompute requests stop once the view settles, at every zoom', a
   await page.getByTestId('playback-goto').press('Enter');
   await page.getByTestId('playback-canvas').hover(); // keys go to the page, not the go-to field
   await page.getByTestId('playback-goto').blur();
-  const requests = () => page.evaluate(() => (window as any).__awPlayback.state().recomputeRequests as number);
-  const loaded = async () => ((await page.getByTestId('playback-canvas').getAttribute('data-loaded-tiles')) ?? '').split(' ').filter(Boolean).length;
-  let sawTooMany = false;
+  const state = () => page.evaluate(() => (window as any).__awPlayback.state());
+  const requests = async () => (await state()).recomputeRequests as number;
+  const loadedCells = async () => Number((await page.getByTestId('playback-canvas').getAttribute('data-loaded-cells')) ?? '0');
+  const hint = page.getByTestId('playback-too-many');
+  let over = false;
   for (let k = 0; k <= 5; k++) {
     if (k) await page.keyboard.press('x'); // zoom out by 1.5
     // settle: no new requests over 1 s
@@ -374,8 +378,162 @@ test('playback: recompute requests stop once the view settles, at every zoom', a
     const r0 = await requests();
     await page.waitForTimeout(1500);
     expect(await requests(), `zoom step ${k}: requests keep coming`).toBe(r0);
-    expect(await loaded()).toBeLessThanOrEqual(64);
-    if (await page.getByTestId('playback-too-many').count()) sawTooMany = true;
+    const st = await state();
+    expect(st.maxVisibleCells).toBe(8192);
+    expect(await loadedCells()).toBeLessThanOrEqual(16384);
+    // the hint follows the view's actual state: shown exactly when the
+    // visible blocks' cells pass the limit at cell level
+    over = st.scale >= 3 && st.visibleCells > st.maxVisibleCells;
+    if (over) await expect(hint, `zoom step ${k}`).toBeVisible();
+    else await expect(hint, `zoom step ${k}`).toHaveCount(0);
   }
-  expect(sawTooMany).toBe(true);
+  // five zoom-outs from 34 px per cell end at about 4.5 px, past the limit
+  expect(over).toBe(true);
 });
+
+test('a tile-worker trap during .awb import is shown, and a later error keeps the imported result', async ({ page }, info) => {
+  const dir = tmp(`import-trap-${info.project.name}`);
+  const awb = join(dir, 'cli.awb');
+  const score = String(cliScore(cli(['align', 'global', prot1, prot2, '-q', '--bundle', awb])));
+  await page.goto('/');
+  await ready(page);
+  const storage = await page.evaluate(() => (window as any).__aw.info.storage as string);
+  // the next import's playback setup traps a tile worker
+  await page.evaluate(() => (window as any).__aw.orch.call('debug_trap', { where: 'import' }));
+  await page.getByTestId('file-input').setInputFiles(awb);
+  // never swallowed: the page says the engine stopped and the workers were restarted
+  await expect(page.getByTestId('worker-restarted')).toContainText('The workers were restarted');
+  await expect(page.getByTestId('worker-restarted')).toContainText('the alignment engine stopped');
+  if (storage === 'memory') {
+    // the in-process pool trapped in the orchestrator's own instance: it
+    // was replaced, so nothing of the import is left, and the page says so
+    await expect(page.getByTestId('drop-error')).toContainText('Cannot open cli.awb');
+    return;
+  }
+  // the pool was replaced on the spot; the bundle opened without the playback the trap took
+  await expect(page.getByTestId('summary')).toContainText('imported');
+  await expect(page.getByTestId('stat-score')).toHaveText(score);
+  await expect(page.getByTestId('tab-playback')).toHaveCount(0);
+  // a later error that is not a crash (a failed playback recompute) leaves it on screen
+  const msg = await page.evaluate(async () => {
+    try {
+      await (window as any).__aw.orch.call('recompute', { run_id: 'no-such-run', ti: 0, tj: 0 });
+      return 'no error';
+    } catch (e) {
+      return (e as Error).message;
+    }
+  });
+  expect(msg).toContain('has no stored tiles');
+  await page.waitForTimeout(500); // a `reset` notice, if one came, has arrived
+  await expect(page.getByTestId('stat-score')).toHaveText(score);
+  await expect(page.getByTestId('summary')).toContainText('imported');
+  await expect(page.getByTestId('download-bundle')).toBeEnabled();
+  // and the new pool works
+  await page.getByTestId('file-input').setInputFiles([prot1, prot2]);
+  await runAndWait(page);
+  await expect(page.getByTestId('stat-score')).toHaveText(score);
+  await page.getByTestId('tab-playback').click();
+  await expect(page.getByTestId('playback-readout')).toHaveAttribute('data-phase', 'traceback');
+});
+
+test('a failed automatic bundle build offers Build bundle again', async ({ page }, info) => {
+  const dir = tmp(`bundle-retry-${info.project.name}`);
+  await page.goto('/');
+  await ready(page);
+  await page.getByTestId('file-input').setInputFiles([prot1, prot2]);
+  // the next build fails once
+  await page.evaluate(() => (window as any).__aw.orch.call('debug_fail_bundle'));
+  await runAndWait(page);
+  await expect(page.getByTestId('export-bar')).toContainText('debug_fail_bundle');
+  await expect(page.getByTestId('download-bundle')).toBeDisabled();
+  await page.getByTestId('build-bundle').click();
+  const b = await saveBundle(page, join(dir, 'retried.awb'));
+  expect(alignmentEntries(b).length).toBeGreaterThan(0);
+  await expect(page.getByTestId('build-bundle')).toHaveCount(0);
+  await expect(page.getByTestId('export-bar')).not.toContainText('debug_fail_bundle');
+});
+
+// Small tiles: the cell-value cap counts cells, so at cell level values
+// appear however many tiles are in view (tiny tiles are fetched in blocks).
+for (const tile of [1, 4]) {
+  test(`playback at tile size ${tile}: cell values appear when zoomed in, and requests settle`, async ({ page }, info) => {
+    const dir = tmp(`small-tile-${tile}-${info.project.name}`);
+    const a = synthDna(90, 31);
+    const fa = writeFasta(dir, 's_a.fasta', 's_a', a);
+    const fb = writeFasta(dir, 's_b.fasta', 's_b', mutate(a, 32));
+    await page.goto('/');
+    await ready(page);
+    await page.getByTestId('file-input').setInputFiles([fa, fb]);
+    await page.getByTestId('advanced').locator('summary').click();
+    await page.getByTestId('opt-tile').fill(String(tile));
+    await runAndWait(page);
+    await page.getByTestId('tab-playback').click();
+    await page.getByTestId('playback-goto').fill('45, 45');
+    await page.getByTestId('playback-goto').press('Enter');
+    const canvas = page.getByTestId('playback-canvas');
+    await canvas.hover();
+    await page.getByTestId('playback-goto').blur();
+    const state = () => page.evaluate(() => (window as any).__awPlayback.state());
+    const requests = async () => (await state()).recomputeRequests as number;
+    // zoom in to the cap (80 px per cell), checking values at each step
+    for (let k = 0; k < 6; k++) {
+      const box = (await canvas.boundingBox())!;
+      // the view stays centred on (45, 45): hover the centre cell
+      await page.mouse.move(box.x + 34 + (box.width - 34) / 2, box.y + 34 + (box.height - 34) / 2);
+      const hover = page.getByTestId('playback-hover');
+      await expect(hover).toContainText('cell (45, 45)');
+      await expect(hover).toContainText(/H = -?\d/);
+      const t = Math.floor(44 / tile);
+      const cells = await page.evaluate(([x, y]) => (window as any).__awPlayback.tile(x, y), [t, t]);
+      expect(cells, `tile ${t},${t} loaded`).not.toBeNull();
+      const v = cells.h[(45 - cells.r0) * (cells.c1 - cells.c0) + (45 - cells.c0)] / 4;
+      await expect(hover).toContainText(`H = ${v}`);
+      await expect(page.getByTestId('playback-too-many')).toHaveCount(0);
+      if ((await state()).scale >= 80) break;
+      await page.keyboard.press('z');
+    }
+    expect((await state()).scale).toBe(80);
+    // settled: no new requests over 1.5 s
+    let prev = -1;
+    await expect
+      .poll(async () => {
+        const r = await requests();
+        const same = r === prev;
+        prev = r;
+        return same;
+      }, { intervals: [1000], timeout: 30_000 })
+      .toBe(true);
+    const r0 = await requests();
+    await page.waitForTimeout(1500);
+    expect(await requests()).toBe(r0);
+  });
+}
+
+for (const where of ['served', 'file://'] as const) {
+  test(`the about panel's Environment line matches the bundle manifest (${where})`, async ({ page }, info) => {
+    const dir = tmp(`env-${where === 'served' ? 'served' : 'file'}-${info.project.name}`);
+    await page.goto(where === 'served' ? '/' : pathToFileURL(DIST).href);
+    await ready(page);
+    await page.getByTestId('about-button').click();
+    const line = page.getByTestId('about-environment');
+    await expect(line).toContainText('Environment:');
+    const text = ((await line.textContent()) ?? '').replace(/\s+/g, ' ').trim();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('about')).toHaveCount(0);
+    await page.getByTestId('file-input').setInputFiles([prot1, prot2]);
+    await runAndWait(page);
+    const m = JSON.parse((await saveBundle(page, join(dir, 'env.awb'))).get('manifest.json')!.toString('utf8'));
+    const env = m.environment as { cross_origin_isolated: boolean; opfs: boolean; workers: number; simd: boolean };
+    expect(Object.keys(env).sort()).toEqual(['cross_origin_isolated', 'opfs', 'simd', 'workers']);
+    const yn = (b: boolean) => (b ? 'yes' : 'no');
+    expect(text).toBe(
+      `Environment: cross-origin isolated ${yn(env.cross_origin_isolated)} · OPFS ${yn(env.opfs)} · ${env.workers} ${env.workers === 1 ? 'worker' : 'workers'} · SIMD ${yn(env.simd)}`,
+    );
+    // and both say what the page has
+    expect(env.cross_origin_isolated).toBe(await page.evaluate(() => crossOriginIsolated));
+    expect(env.simd).toBe(m.kernel === 'simd128');
+    const storage = await page.evaluate(() => (window as any).__aw.info.storage);
+    expect(env.opfs).toBe(storage === 'opfs');
+    if (where === 'file://') expect([env.opfs, env.workers]).toEqual([false, 1]);
+  });
+}

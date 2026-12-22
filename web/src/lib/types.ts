@@ -195,6 +195,9 @@ export interface ImportedBundle {
   plots: string[];
   runs: PlaybackRun[];
   stats: string | null;
+  /** A tile worker trapped while playback was set up (the pool was
+   * replaced; the bundle opened without that playback): its message. */
+  crash: string | null;
 }
 
 export interface Capabilities {
@@ -207,12 +210,25 @@ export interface Capabilities {
   reasons: string[];
 }
 
+/** Where the app runs (the about panel's Environment line), recorded as
+ * the bundle manifest's `environment` (docs/formats.md). */
+export interface Environment {
+  cross_origin_isolated: boolean;
+  /** Tiles kept in the origin private file system (otherwise in memory). */
+  opfs: boolean;
+  /** Tile workers (1: the orchestrator's in-process pool). */
+  workers: number;
+  /** The simd128 kernel is the one in use (the module's `auto`). */
+  simd: boolean;
+}
+
 export interface BootInfo {
   version: string;
   kernel: string;
   poolSize: number;
   storage: 'opfs' | 'memory';
   libraryMaxBytes: number;
+  environment: Environment;
 }
 
 export interface DroppedFile {

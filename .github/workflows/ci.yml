@@ -185,3 +185,65 @@ jobs:
             web/playwright-report
             web/test-results
           retention-days: 7
+
+  # The playback settle test 20 times on WebKit, no retries (a flake on
+  # WebKit shows here as a failure). Opt-in: runs only for a pushed head
+  # commit whose message contains [e2e-stress].
+  e2e-stress:
+    if: contains(github.event.head_commit.message, '[e2e-stress]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install wasm-bindgen-cli (Cargo.lock version)
+        run: |
+          v=$(cargo metadata --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version' | sort -u)
+          cargo install wasm-bindgen-cli --version "$v" --locked
+      - name: Install binaryen (wasm-opt)
+        run: |
+          v=version_123
+          curl -sSfL -o "$RUNNER_TEMP/binaryen.tar.gz" \
+            "https://github.com/WebAssembly/binaryen/releases/download/$v/binaryen-$v-x86_64-linux.tar.gz"
+          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-$v/bin" >> "$GITHUB_PATH"
+      - name: build the browser module
+        run: scripts/build-wasm.sh
+      - name: build the web app
+        working-directory: web
+        run: |
+          npm ci
+          npm run check
+          npm run build
+          ls -l dist
+      - name: build the CLI with the web app embedded
+        env:
+          ALIGNWAVE_WEB_DIST: web/dist
+        run: |
+          cargo build --release -p alignwave-cli
+      - name: install WebKit
+        working-directory: web
+        run: npx playwright install --with-deps webkit
+      - name: Playwright (WebKit, settle test x 20, no retries)
+        working-directory: web
+        env:
+          ALIGNWAVE_E2E_WEBKIT: "1"
+        run: >-
+          npx playwright test --project=webkit --repeat-each=20 --retries=0
+          -g "recompute requests stop once the view settles"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report-stress
+          path: |
+            web/playwright-report
+            web/test-results
+          retention-days: 7

@@ -17,6 +17,13 @@ export type TileMsg =
       top: Int32Array | null;
       left: Int32Array | null;
       diag: Int32Array | null;
+    }
+  | {
+      /** Several tiles of one job (playback of small tiles), in order. */
+      type: 'recompute_tiles';
+      id: number;
+      job_id: string;
+      tiles: { ti: number; tj: number; top: Int32Array | null; left: Int32Array | null; diag: Int32Array | null }[];
     };
 
 /** Local job handles of this instance, by the orchestrator's job id. */
@@ -44,6 +51,16 @@ export class TileWorkerState {
     if (msg.type === 'compute_tile') {
       const r = aw.compute_tile(h, msg.ti, msg.tj, msg.top ?? undefined, msg.left ?? undefined, msg.diag ?? undefined);
       return { value: r, transfer: [r.bottom.buffer, r.right.buffer, r.lod.buffer] };
+    }
+    if (msg.type === 'recompute_tiles') {
+      const out = [];
+      const transfer: Transferable[] = [];
+      for (const t of msg.tiles) {
+        const c = aw.recompute_tile(h, t.ti, t.tj, t.top ?? undefined, t.left ?? undefined, t.diag ?? undefined);
+        out.push(c);
+        transfer.push(c.h.buffer, c.e.buffer, c.f.buffer);
+      }
+      return { value: out, transfer };
     }
     const c = aw.recompute_tile(h, msg.ti, msg.tj, msg.top ?? undefined, msg.left ?? undefined, msg.diag ?? undefined);
     return { value: c, transfer: [c.h.buffer, c.e.buffer, c.f.buffer] };

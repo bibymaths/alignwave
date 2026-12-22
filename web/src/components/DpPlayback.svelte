@@ -19,18 +19,33 @@
     selected?: number;
   } = $props();
 
-  const LRU = 64;
+  // The recomputed-cell cache is bounded in cells (H, E, F and a pixel:
+  // 16 bytes each), whatever the tile size: CACHE_CELLS, or the page's
+  // `?playback-cells=<n>` (tests).
+  const CACHE_CELLS = cacheCells();
   const CELL_MODE = 3; // px per cell from which tiles are recomputed
-  // Cell-level loading only while the visible tiles fit the cache with room
-  // to spare: more would evict tiles still on screen, whose redraw would load
-  // them again, forever.
-  const MAX_VISIBLE = LRU / 2;
+  // Cell-level loading only while the cells of the visible blocks fit the
+  // cache with room to spare: more would evict blocks still on screen, whose
+  // redraw would load them again, forever.
+  const MAX_VISIBLE_CELLS = Math.floor(CACHE_CELLS / 2);
+  // Small tiles are fetched in square blocks of tiles about BLOCK cells
+  // wide, one request (and one image) per block, so tile size 1 is not one
+  // request per cell.
+  const BLOCK = 16;
   const MAX_INFLIGHT = 4;
   const NUMBERS = 30; // px per cell from which values are printed
   const AXIS = 34; // px for the sequence axes
 
   let run = $derived(runs[Math.min(selected, runs.length - 1)]);
   let grid = $derived(run.grid);
+  /** Tiles per block side. */
+  let per = $derived(Math.max(1, Math.floor(BLOCK / grid.tile)));
+
+  function cacheCells(): number {
+    const v = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('playback-cells');
+    const n = v === null ? NaN : Number(v);
+    return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1 << 22;
+  }
 
   // ---------- path ----------
   let path = $derived.by(() => {
@@ -247,19 +262,53 @@
     return Number.isFinite(v) ? v : null;
   }
 
-  // ---------- recomputed tiles (LRU) ----------
+  // ---------- recomputed blocks (LRU, bounded in cells) ----------
   interface Loaded {
-    cells: TileCells;
+    /** The block's tiles, by `ti_tj` (uncomputed tiles are absent). */
+    tiles: Map<string, TileCells>;
+    /** The block's cells as one image (transparent where not computed). */
     img: HTMLCanvasElement;
+    r0: number;
+    r1: number;
+    c0: number;
+    c1: number;
+    cells: number;
   }
+  /** Blocks by the key of their first tile, least recently drawn first. */
   let cache = new Map<string, Loaded>();
+  let cachedCells = 0;
   let loading = new Set<string>();
   let tileErrors = $state<string | null>(null);
   let loadedKeys = $state('');
+  let loadedCells = $state(0);
   let cacheRun = '';
   let recomputeRequests = 0;
   let tooManyTiles = $state(false);
   let failed = new Set<string>(); // not retried until the run changes
+
+  /** The block holding tile (ti, tj): its first tile and its tile range. */
+  function blockOf(ti: number, tj: number) {
+    const bi = Math.floor(ti / per) * per;
+    const bj = Math.floor(tj / per) * per;
+    return { key: `${bi}_${bj}`, ti0: bi, tj0: bj, ti1: Math.min(grid.tiles_r, bi + per), tj1: Math.min(grid.tiles_c, bj + per) };
+  }
+  type Block = ReturnType<typeof blockOf>;
+
+  function blockRect(b: Block) {
+    const a = tileRect(b.ti0, b.tj0);
+    const z = tileRect(b.ti1 - 1, b.tj1 - 1);
+    return { r0: a.r0, r1: z.r1, c0: a.c0, c1: z.c1 };
+  }
+
+  function blockComputed(b: Block): boolean {
+    for (let ti = b.ti0; ti < b.ti1; ti++) for (let tj = b.tj0; tj < b.tj1; tj++) if (isComputed(ti, tj)) return true;
+    return false;
+  }
+
+  /** The recomputed cells of tile (ti, tj), if its block is loaded. */
+  function cellsOf(ti: number, tj: number): TileCells | undefined {
+    return cache.get(blockOf(ti, tj).key)?.tiles.get(`${ti}_${tj}`);
+  }
 
   function touch(key: string) {
     const v = cache.get(key);
@@ -270,46 +319,62 @@
     return v;
   }
 
-  function tileImage(c: TileCells): HTMLCanvasElement {
-    const w = c.c1 - c.c0;
-    const h = c.r1 - c.r0;
+  function blockImage(rect: { r0: number; r1: number; c0: number; c1: number }, tiles: TileCells[]): HTMLCanvasElement {
+    const W = rect.c1 - rect.c0;
     const cv = document.createElement('canvas');
-    cv.width = Math.max(1, w);
-    cv.height = Math.max(1, h);
+    cv.width = Math.max(1, W);
+    cv.height = Math.max(1, rect.r1 - rect.r0);
     const ctx = cv.getContext('2d')!;
-    const img = ctx.createImageData(cv.width, cv.height);
+    const img = ctx.createImageData(cv.width, cv.height); // transparent: the mosaic shows through
     const mi = mosaicImg;
     const lo = mi?.lo ?? 0;
     const hi = mi?.hi ?? 1;
-    for (let k = 0; k < w * h; k++) {
-      const v = c.h[k] / 4;
-      const col = viridis((v - lo) / (hi - lo));
-      img.data[k * 4] = col[0];
-      img.data[k * 4 + 1] = col[1];
-      img.data[k * 4 + 2] = col[2];
-      img.data[k * 4 + 3] = 255;
+    for (const c of tiles) {
+      const w = c.c1 - c.c0;
+      for (let r = c.r0; r < c.r1; r++)
+        for (let q = c.c0; q < c.c1; q++) {
+          const v = c.h[(r - c.r0) * w + (q - c.c0)] / 4;
+          const col = viridis((v - lo) / (hi - lo));
+          const k = ((r - rect.r0) * W + (q - rect.c0)) * 4;
+          img.data[k] = col[0];
+          img.data[k + 1] = col[1];
+          img.data[k + 2] = col[2];
+          img.data[k + 3] = 255;
+        }
     }
     ctx.putImageData(img, 0, 0);
     return cv;
   }
 
-  async function load(ti: number, tj: number) {
-    const key = `${ti}_${tj}`;
+  async function load(b: Block) {
+    const key = b.key;
     const runId = run.run_id;
-    if (cache.has(key) || loading.has(key) || failed.has(key) || !run.interactive || !isComputed(ti, tj)) return;
+    if (cache.has(key) || loading.has(key) || failed.has(key) || !run.interactive || !blockComputed(b)) return;
     loading.add(key);
     recomputeRequests++;
     try {
-      const cells = (await orch.call<TileCells | null>('recompute', { run_id: runId, ti, tj })) as TileCells | null;
-      if (!cells || run.run_id !== runId) return;
-      cache.set(key, { cells, img: tileImage(cells) });
-      while (cache.size > LRU) cache.delete(cache.keys().next().value!);
+      const got = (await orch.call<TileCells[]>('recompute_block', { run_id: runId, ti0: b.ti0, tj0: b.tj0, ti1: b.ti1, tj1: b.tj1 })) as TileCells[];
+      if (run.run_id !== runId) return;
+      const rect = blockRect(b);
+      const tiles = new Map<string, TileCells>();
+      for (const c of got) tiles.set(`${Math.floor((c.r0 - 1) / grid.tile)}_${Math.floor((c.c0 - 1) / grid.tile)}`, c);
+      const cells = (rect.r1 - rect.r0) * (rect.c1 - rect.c0);
+      cache.set(key, { tiles, img: blockImage(rect, got), ...rect, cells });
+      cachedCells += cells;
+      // evict least recently drawn blocks down to the budget (the visible
+      // ones fit in half of it, so they stay)
+      while (cachedCells > CACHE_CELLS && cache.size > 1) {
+        const [k, v] = cache.entries().next().value!;
+        cache.delete(k);
+        cachedCells -= v.cells;
+      }
       loadedKeys = [...cache.keys()].sort().join(' ');
+      loadedCells = cachedCells;
       tileErrors = null;
       schedule();
     } catch (e) {
       failed.add(key);
-      tileErrors = `Tile (${ti}, ${tj}): ${e instanceof Error ? e.message : String(e)}`;
+      tileErrors = `Tile${per > 1 ? 's' : ''} (${b.ti0}, ${b.tj0})${per > 1 ? ` to (${b.ti1 - 1}, ${b.tj1 - 1})` : ''}: ${e instanceof Error ? e.message : String(e)}`;
     } finally {
       loading.delete(key);
     }
@@ -320,12 +385,23 @@
     const j0 = Math.max(1, Math.floor(view.ox) + 1);
     const i1 = Math.min(grid.m, Math.ceil(view.oy + (H - AXIS) / view.scale));
     const j1 = Math.min(grid.n, Math.ceil(view.ox + (W - AXIS) / view.scale));
-    if (i1 < i0 || j1 < j0) return { i0, i1, j0, j1, tiles: [] as [number, number][] };
+    if (i1 < i0 || j1 < j0) return { i0, i1, j0, j1, tiles: [] as [number, number][], blocks: [] as Block[], cells: 0 };
     const a = tileOf(i0, j0);
     const b = tileOf(i1, j1);
     const tiles: [number, number][] = [];
     for (let ti = a.ti; ti <= b.ti; ti++) for (let tj = a.tj; tj <= b.tj; tj++) tiles.push([ti, tj]);
-    return { i0, i1, j0, j1, tiles };
+    // the blocks those tiles are in, and their cells (what loading them costs)
+    const blocks: Block[] = [];
+    let cells = 0;
+    const ba = blockOf(a.ti, a.tj);
+    for (let bi = ba.ti0; bi <= b.ti; bi += per)
+      for (let bj = ba.tj0; bj <= b.tj; bj += per) {
+        const blk = blockOf(bi, bj);
+        const r = blockRect(blk);
+        blocks.push(blk);
+        cells += (r.r1 - r.r0) * (r.c1 - r.c0);
+      }
+    return { i0, i1, j0, j1, tiles, blocks, cells };
   }
 
   // ---------- drawing ----------
@@ -369,8 +445,8 @@
     const X = (j: number) => AXIS + (j - 1 - view.ox) * s; // left edge of column j
     const Y = (i: number) => AXIS + (i - 1 - view.oy) * s; // top edge of row i
     const vis = visibleTiles();
-    const cellMode = s >= CELL_MODE && run.interactive && vis.tiles.length <= MAX_VISIBLE;
-    const over = s >= CELL_MODE && run.interactive && vis.tiles.length > MAX_VISIBLE;
+    const cellMode = s >= CELL_MODE && run.interactive && vis.cells <= MAX_VISIBLE_CELLS;
+    const over = s >= CELL_MODE && run.interactive && vis.cells > MAX_VISIBLE_CELLS;
     if (over !== tooManyTiles) tooManyTiles = over;
 
     ctx.save();
@@ -401,11 +477,10 @@
     // recomputed tiles on top
     if (cellMode) {
       ctx.imageSmoothingEnabled = false;
-      for (const [ti, tj] of vis.tiles) {
-        const t = touch(`${ti}_${tj}`);
+      for (const b of vis.blocks) {
+        const t = touch(b.key);
         if (!t) continue;
-        const c = t.cells;
-        ctx.drawImage(t.img, X(c.c0), Y(c.r0), (c.c1 - c.c0) * s, (c.r1 - c.r0) * s);
+        ctx.drawImage(t.img, X(t.c0), Y(t.r0), (t.c1 - t.c0) * s, (t.r1 - t.r0) * s);
       }
     }
 
@@ -469,9 +544,8 @@
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       for (const [ti, tj] of vis.tiles) {
-        const t = cache.get(`${ti}_${tj}`);
-        if (!t) continue;
-        const c = t.cells;
+        const c = cellsOf(ti, tj);
+        if (!c) continue;
         const w = c.c1 - c.c0;
         for (let i = Math.max(vis.i0, c.r0); i <= Math.min(vis.i1, c.r1 - 1); i++)
           for (let j = Math.max(vis.j0, c.c0); j <= Math.min(vis.j1, c.c1 - 1); j++) {
@@ -570,24 +644,20 @@
     if (cellMode) loadVisible(vis);
   }
 
-  /** Loads the visible tiles that are missing, nearest to the view centre first, a few at a time. */
+  /** Loads the visible blocks that are missing, nearest to the view centre first, a few at a time. */
   function loadVisible(vis: ReturnType<typeof visibleTiles>) {
     const ci = (vis.i0 + vis.i1) / 2;
     const cj = (vis.j0 + vis.j1) / 2;
-    const want = vis.tiles
-      .filter(([ti, tj]) => {
-        const k = `${ti}_${tj}`;
-        return !cache.has(k) && !loading.has(k) && !failed.has(k) && isComputed(ti, tj);
+    const want = vis.blocks
+      .filter((b) => !cache.has(b.key) && !loading.has(b.key) && !failed.has(b.key) && blockComputed(b))
+      .map((b) => {
+        const r = blockRect(b);
+        return { b, d: Math.hypot((r.r0 + r.r1) / 2 - ci, (r.c0 + r.c1) / 2 - cj) };
       })
-      .map(([ti, tj]) => {
-        const r = tileRect(ti, tj);
-        const d = Math.hypot((r.r0 + r.r1) / 2 - ci, (r.c0 + r.c1) / 2 - cj);
-        return { ti, tj, d };
-      })
-      .sort((a, b) => a.d - b.d);
+      .sort((x, y) => x.d - y.d);
     for (const t of want) {
       if (loading.size >= MAX_INFLIGHT) break;
-      load(t.ti, t.tj);
+      load(t.b);
     }
   }
 
@@ -653,6 +723,8 @@
     if (cacheRun !== r.run_id) {
       cacheRun = r.run_id;
       cache = new Map();
+      cachedCells = 0;
+      loadedCells = 0;
       loading = new Set();
       failed = new Set();
       loadedKeys = '';
@@ -746,12 +818,12 @@
     if (!c) return '';
     const [i, j] = c;
     const t = tileOf(i, j);
-    const ld = cache.get(`${t.ti}_${t.tj}`);
+    const ld = cellsOf(t.ti, t.tj);
     let val: string;
     if (ld && view.scale >= CELL_MODE) {
-      const w = ld.cells.c1 - ld.cells.c0;
-      const k = (i - ld.cells.r0) * w + (j - ld.cells.c0);
-      val = `H = ${ld.cells.h[k] / 4}`;
+      const w = ld.c1 - ld.c0;
+      const k = (i - ld.r0) * w + (j - ld.c0);
+      val = `H = ${ld.h[k] / 4}`;
     } else {
       const b = binValue(i, j);
       val = b === null ? 'not computed' : `≈ ${b.toFixed(1)} (tile summary)`;
@@ -849,10 +921,28 @@
   if (typeof window !== 'undefined') {
     (window as any).__awPlayback = {
       tile: (ti: number, tj: number) => {
-        const t = cache.get(`${ti}_${tj}`);
-        return t ? { ...t.cells, h: Array.from(t.cells.h), e: Array.from(t.cells.e), f: Array.from(t.cells.f) } : null;
+        const t = cellsOf(ti, tj);
+        return t ? { ...t, h: Array.from(t.h), e: Array.from(t.e), f: Array.from(t.f) } : null;
       },
-      state: () => ({ recomputeRequests, visibleTiles: visibleTiles().tiles.length, step, total: timeline.total, phase: cur.phase, cell: currentCell, scale: view.scale, run: run.run_id }),
+      state: () => {
+        const vis = visibleTiles();
+        return {
+          recomputeRequests,
+          visibleTiles: vis.tiles.length,
+          visibleBlocks: vis.blocks.length,
+          visibleCells: vis.cells,
+          maxVisibleCells: MAX_VISIBLE_CELLS,
+          cacheCells: CACHE_CELLS,
+          loadedCells: cachedCells,
+          tooMany: tooManyTiles,
+          step,
+          total: timeline.total,
+          phase: cur.phase,
+          cell: currentCell,
+          scale: view.scale,
+          run: run.run_id,
+        };
+      },
     };
   }
 </script>
@@ -909,6 +999,7 @@
       aria-label="DP matrix of {run.label}: {phaseText}"
       data-testid="playback-canvas"
       data-loaded-tiles={loadedKeys}
+      data-loaded-cells={loadedCells}
       data-scale={view.scale.toFixed(3)}
     ></canvas>
     {#if hoverText}<div class="tip mono" data-testid="playback-hover">{hoverText}</div>{/if}
@@ -956,7 +1047,7 @@
     {/if}
   </div>
   {#if tileErrors}<p class="err small">{tileErrors}</p>{/if}
-  {#if tooManyTiles}<p class="muted small" data-testid="playback-too-many">More than {MAX_VISIBLE} tiles in view: zoom in further for cell values.</p>{/if}
+  {#if tooManyTiles}<p class="muted small" data-testid="playback-too-many">More than {formatCount(MAX_VISIBLE_CELLS)} cells in view: zoom in further for cell values.</p>{/if}
   <p class="muted small hint">
     Scroll to zoom, drag to pan, click a tile to focus its cell-diagonal playback, double-click to open it at cell level. Press <kbd>?</kbd> for all shortcuts.
   </p>
