@@ -124,3 +124,64 @@ jobs:
           raw=$(wc -c <"$f"); gz=$(gzip -9 -c "$f" | wc -c)
           echo "alignwave_wasm_bg.wasm: $raw bytes, $gz gzipped"
           echo "alignwave_wasm_bg.wasm: $raw bytes raw, $gz bytes gzip -9" >> "$GITHUB_STEP_SUMMARY"
+
+  # The browser app end to end (web/tests, Playwright) in Chromium, Firefox
+  # and WebKit: the wasm module, the single-file build, the CLI embedding
+  # it (`alignwave serve` is Playwright's web server), then the tests.
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install wasm-bindgen-cli (Cargo.lock version)
+        run: |
+          v=$(cargo metadata --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version' | sort -u)
+          cargo install wasm-bindgen-cli --version "$v" --locked
+      - name: Install binaryen (wasm-opt)
+        run: |
+          v=version_123
+          curl -sSfL -o "$RUNNER_TEMP/binaryen.tar.gz" \
+            "https://github.com/WebAssembly/binaryen/releases/download/$v/binaryen-$v-x86_64-linux.tar.gz"
+          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-$v/bin" >> "$GITHUB_PATH"
+      - name: build the browser module
+        run: scripts/build-wasm.sh
+      - name: build the web app
+        working-directory: web
+        run: |
+          npm ci
+          npm run check
+          npm run build
+          ls -l dist
+      - name: build the CLI with the web app embedded
+        env:
+          ALIGNWAVE_WEB_DIST: web/dist
+        run: |
+          cargo build --release -p alignwave-cli
+          # the native reference of the 20 kb x 20 kb playback test
+          cargo build --release -p alignwave-core --example tile_cells
+      - name: install the browsers
+        working-directory: web
+        run: npx playwright install --with-deps chromium firefox webkit
+      - name: Playwright (Chromium, Firefox, WebKit)
+        working-directory: web
+        env:
+          ALIGNWAVE_E2E_WEBKIT: "1"
+        run: npm run test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: |
+            web/playwright-report
+            web/test-results
+          retention-days: 7

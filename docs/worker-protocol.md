@@ -63,6 +63,7 @@ where the sender does not need them again.
 
 | type | direction | payload |
 |---|---|---|
+| `boot` | orchestrator → pool | `{id, module}`: the compiled `WebAssembly.Module` (compiled once by the page from the inlined bytes and passed down); the worker instantiates it and answers `result`. |
 | `init` | orchestrator → pool | `{id, spec}`: the job spec from `job_spec`. The worker calls `job_from_spec(spec)` and answers `result` with `{job}` (its local handle). |
 | `compute_tile` | orchestrator → pool | `{id, job_id, ti, tj, top, left, diag}`: boundaries as `Int32Array` or `null`, exactly as `tile_deps` says. The worker calls `compute_tile(handle, ti, tj, top, left, diag)`. |
 | `recompute_tile` | orchestrator → pool | `{id, job_id, ti, tj, top, left, diag}`: for DP playback; `recompute_tile(...)`. |
@@ -70,9 +71,38 @@ where the sender does not need them again.
 | `error` | any → requester | `{id, message}`: the thrown `Error`'s message, the core error text (`invalid input: ...`, `store error: ...`, `unsupported: ...`). The job is left as it was; the orchestrator cancels the run. |
 | `progress` | orchestrator → UI | `{job_id, event}`: one progress event, `{type: "stage_start", id, label, total}`, `{type: "advance", id, n}` or `{type: "stage_end", id}`. The tile schedule reports stage `dp.forward` (one advance per wavefront), as the native engine does; whole-job calls forward the module's own events through their `on_progress` callback. |
 
-The UI → orchestrator commands (`run_pairwise`, `run_msa`, `cancel`,
-`export_bundle`, `open_bundle`, `render_plot`) are Task 19's; they map onto
-the exports below one to one.
+### UI ↔ orchestrator
+
+The page (`web/src/lib/client.ts`) talks to the orchestrator
+(`web/src/workers/orchestrator.worker.ts`) with the same envelope: a
+command `{type, id, ...payload}`, answered by `result` `{id, value}` or
+`error` `{id, message}`. A command that failed because the run was
+cancelled answers `{type: "error", id, message: "cancelled", cancelled:
+true}`. Unprompted messages: `progress` (above) and `status`
+`{workers, active}` (live pool workers, run in progress) after every
+command and whenever the pool changes.
+
+| command | payload | value |
+|---|---|---|
+| `boot` | `{module}`: the compiled `WebAssembly.Module`, `limited` | `{version, kernel, poolSize, storage: "opfs" \| "memory", libraryMaxBytes}` |
+| `parse` | `{files: [{name, bytes}]}` | `parse_inputs`'s `{records, warnings}`; a parse failure is an `error` with core's text |
+| `library_check` | `{records, tile}` | `{recommended, estimate}` (`library_recommended`, `library_memory_estimate`) |
+| `reference_gaps` | `{matrix}` | `reference_gaps(matrix)` |
+| `run_pairwise` | `{inputs, input_warnings, a, b, opts}` | the pairwise result plus its playback run (mosaic, path, wavefront order) |
+| `run_msa` | `{inputs, input_warnings, records, opts}` | the MSA result plus one playback run per merge step of the chosen builder |
+| `recompute` | `{run_id, ti, tj}` | `{r0, r1, c0, c1, h, e, f}`: the tile's cells for DP playback (boundaries read from the store, `recompute_tile` on the pool) |
+| `render_plot` | `{kind, data}` | SVG text |
+| `prepare_bundle` (alias `export_bundle`) | `{viewer, created_utc, command, png, no_inputs, bundle_name, timings_ms}` | `{name, size, files}`: builds the `.awb` of the last run (`build_bundle`, with its stored tiles), keeps the bytes and opens it for the gallery |
+| `bundle_bytes` | none | the bundle's bytes (a copy, transferred) |
+| `open_bundle` | `{name, bytes}` | the imported result (alignment, tree, identity, stats, plots, files); a pairwise bundle with `dp/` tiles gets its playback back |
+| `bundle_file` | `{path}` | one file of the current bundle, as bytes |
+| `cancel` | none | aborts the run: no more `compute_tile`, the pool is terminated, the job freed, its tile directory removed |
+| `cleanup` | none | ends the session and removes stale tile directories (below) |
+| `status` | none | `{workers, storage}` |
+
+If the orchestrator has not acknowledged `cancel` within 600 ms the page
+terminates it (which ends its nested pool workers too), starts a new one,
+boots it and sends `cleanup`, so no worker outlives a cancel.
 
 Cancel: the orchestrator stops sending `compute_tile`, ignores late results,
 calls `free_job` on its handle and tells the pool to `free_job` theirs (an
@@ -82,8 +112,13 @@ from OPFS.
 ## OPFS layout
 
 ```
-/<job_id>/<run_id>/t_<ti>_<tj>.bin
+/aw-<job_id>/<run_id>/t_<ti>_<tj>.bin
 ```
+
+The app prefixes the job directory with `aw-` and holds the Web Lock
+`alignwave-opfs-<job_id>` while it is in use; at start-up and on `cleanup`
+it removes every `aw-*` directory whose lock nobody holds (a tab that was
+closed mid-run), so tiles do not pile up in the origin's storage.
 
 - `<job_id>`: the app's id of one run (one pairwise alignment or one MSA).
 - `<run_id>`: the DP run: `pair-<mode>-<a>-<b>` for pairwise

@@ -1,0 +1,72 @@
+// The pool side of the worker protocol (docs/worker-protocol.md): `init`,
+// `compute_tile`, `recompute_tile`. Shared by the pool worker
+// (workers/tile.worker.ts) and the in-process pool of limited mode, so both
+// run exactly the same calls.
+import * as aw from '../wasm/alignwave_wasm.js';
+
+export type TileMsg =
+  | { type: 'init'; id: number; job_id: string; spec: unknown }
+  | { type: 'init'; id: number; free: string }
+  | {
+      type: 'compute_tile' | 'recompute_tile';
+      id: number;
+      job_id: string;
+      ti: number;
+      tj: number;
+      top: Int32Array | null;
+      left: Int32Array | null;
+      diag: Int32Array | null;
+    };
+
+/** Local job handles of this instance, by the orchestrator's job id. */
+export class TileWorkerState {
+  private jobs = new Map<string, number>();
+
+  /** Runs one message; returns its value and the buffers to transfer. */
+  handle(msg: TileMsg): { value: unknown; transfer: Transferable[] } {
+    if (msg.type === 'init') {
+      if ('free' in msg) {
+        this.free(msg.free);
+        return { value: null, transfer: [] };
+      }
+      this.free(msg.job_id);
+      const plan = aw.job_from_spec(msg.spec);
+      this.jobs.set(msg.job_id, plan.job as number);
+      return { value: { job: plan.job }, transfer: [] };
+    }
+    const h = this.jobs.get(msg.job_id);
+    if (h === undefined) throw new Error(`invalid input: job '${msg.job_id}' is not initialised in this worker`);
+    if (msg.type === 'compute_tile') {
+      const r = aw.compute_tile(h, msg.ti, msg.tj, msg.top ?? undefined, msg.left ?? undefined, msg.diag ?? undefined);
+      return { value: r, transfer: [r.bottom.buffer, r.right.buffer, r.lod.buffer] };
+    }
+    const c = aw.recompute_tile(h, msg.ti, msg.tj, msg.top ?? undefined, msg.left ?? undefined, msg.diag ?? undefined);
+    return { value: c, transfer: [c.h.buffer, c.e.buffer, c.f.buffer] };
+  }
+
+  free(jobId: string): void {
+    const h = this.jobs.get(jobId);
+    if (h !== undefined) {
+      this.jobs.delete(jobId);
+      try {
+        aw.free_job(h);
+      } catch {
+        /* already gone */
+      }
+    }
+  }
+
+  freeAll(): void {
+    for (const k of [...this.jobs.keys()]) this.free(k);
+  }
+}
+
+export function errorMessage(e: unknown): string {
+  if (e instanceof Error) return e.message;
+  if (typeof e === 'string') return e;
+  try {
+    return JSON.stringify(e);
+  } catch {
+    return String(e);
+  }
+}

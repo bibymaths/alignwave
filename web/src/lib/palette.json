@@ -1,0 +1,30 @@
+{
+  "categorical": [
+    "#000000",
+    "#e69f00",
+    "#56b4e9",
+    "#009e73",
+    "#f0e442",
+    "#0072b2",
+    "#d55e00",
+    "#cc79a7"
+  ],
+  "categorical_name": "okabe-ito",
+  "font_family": "Inter",
+  "ink": "#222222",
+  "missing": "#d9d9d9",
+  "overlay": "#d55e00",
+  "sequential": [
+    "#440154",
+    "#482878",
+    "#3e4989",
+    "#31688e",
+    "#26828e",
+    "#1f9e89",
+    "#35b779",
+    "#6ece58",
+    "#b5de2b",
+    "#fde725"
+  ],
+  "sequential_name": "viridis"
+}

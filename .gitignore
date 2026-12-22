@@ -32,3 +32,5 @@ web/dist
 !crates/alignwave-wasm/tests/data/*.awb
 # Output of scripts/build-wasm.sh
 web/src/wasm/
+web/test-results
+web/playwright-report
