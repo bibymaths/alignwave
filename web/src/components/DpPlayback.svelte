@@ -19,12 +19,16 @@
     selected?: number;
   } = $props();
 
-  // The recomputed-cell cache is bounded in cells (H, E, F and a pixel:
-  // 16 bytes each), whatever the tile size: CACHE_CELLS, or the page's
-  // `?playback-cells=<n>` (tests).
+  // The recomputed-cell cache is bounded in cell units, whatever the tile
+  // size: CACHE_CELLS, or the page's `?playback-cells=<n>` (tests). A block
+  // costs its cells (H, E, F and a pixel: 16 bytes each) plus BLOCK_COST
+  // units for its fixed part (objects, array headers, bitmap): about 4.8 KiB
+  // a block measured in Chromium (web/README.md), which at tile size 1, 256
+  // cells a block, is more than the cells themselves.
   const CACHE_CELLS = cacheCells();
+  const BLOCK_COST = 320;
   const CELL_MODE = 3; // px per cell from which tiles are recomputed
-  // Cell-level loading only while the cells of the visible blocks fit the
+  // Cell-level loading only while the cost of the visible blocks fits the
   // cache with room to spare: more would evict blocks still on screen, whose
   // redraw would load them again, forever.
   const MAX_VISIBLE_CELLS = Math.floor(CACHE_CELLS / 2);
@@ -156,7 +160,12 @@
   let view = $state({ scale: 1, ox: 0, oy: 0 });
   let hoverCell = $state<[number, number] | null>(null);
 
+  /** Whether the view is the fitted one (no zoom, pan or go-to since): a
+   * resize then fits again, otherwise it keeps the view's centre. */
+  let fitted = true;
+
   function fit() {
+    fitted = true;
     const mw = W - AXIS;
     const mh = H - AXIS;
     const s = Math.min(mw / Math.max(1, grid.n), mh / Math.max(1, grid.m));
@@ -174,6 +183,7 @@
     const s = Math.min(maxS, Math.max(minS, s0 * f));
     const cx = view.ox + (px - AXIS) / s0;
     const cy = view.oy + (py - AXIS) / s0;
+    fitted = false;
     view = { scale: s, ox: cx - (px - AXIS) / s, oy: cy - (py - AXIS) / s };
   }
 
@@ -181,6 +191,7 @@
   function centerOn(i: number, j: number, scale = view.scale) {
     const mw = W - AXIS;
     const mh = H - AXIS;
+    fitted = false;
     view = { scale, ox: j - 0.5 - mw / scale / 2, oy: i - 0.5 - mh / scale / 2 };
   }
 
@@ -190,6 +201,7 @@
     focus = { ti, tj };
     const r = tileRect(ti, tj);
     const s = Math.max(CELL_MODE + 1, Math.min((W - AXIS) / (r.c1 - r.c0), (H - AXIS) / (r.r1 - r.r0)));
+    fitted = false;
     view = { scale: s, ox: r.c0 - 1, oy: r.r0 - 1 };
   }
 
@@ -263,20 +275,43 @@
   }
 
   // ---------- recomputed blocks (LRU, bounded in cells) ----------
+  /** One block's cells, packed over its rectangle (one set of arrays per
+   * block, whatever the tile size: 12 bytes per cell plus the image's 4). */
   interface Loaded {
-    /** The block's tiles, by `ti_tj` (uncomputed tiles are absent). */
-    tiles: Map<string, TileCells>;
-    /** The block's cells as one image (transparent where not computed). */
-    img: HTMLCanvasElement;
     r0: number;
     r1: number;
     c0: number;
     c1: number;
+    h: Int32Array;
+    e: Int32Array;
+    f: Int32Array;
+    /** Per tile of the block, row-major: 1 if computed (its cells are valid). */
+    computed: Uint8Array;
+    ti0: number;
+    tj0: number;
+    /** Tiles per row of the block. */
+    bw: number;
+    /** The block's cells as one image (transparent where not computed): a
+     * bitmap, not a canvas, since a canvas and its context cost kilobytes
+     * each, which at tile size 1 (256 cells a block) is most of the cache. */
+    img: ImageBitmap;
     cells: number;
+  }
+  interface Packed {
+    r0: number;
+    r1: number;
+    c0: number;
+    c1: number;
+    h: Int32Array;
+    e: Int32Array;
+    f: Int32Array;
+    computed: Uint8Array;
   }
   /** Blocks by the key of their first tile, least recently drawn first. */
   let cache = new Map<string, Loaded>();
   let cachedCells = 0;
+  /** The cache's cost: its cells plus BLOCK_COST per block. */
+  let cachedCost = 0;
   let loading = new Set<string>();
   let tileErrors = $state<string | null>(null);
   let loadedKeys = $state('');
@@ -284,6 +319,8 @@
   let cacheRun = '';
   let recomputeRequests = 0;
   let tooManyTiles = $state(false);
+  /** Whether the last frame was at cell level (tests). */
+  let lastCellMode = false;
   let failed = new Set<string>(); // not retried until the run changes
 
   /** The block holding tile (ti, tj): its first tile and its tile range. */
@@ -300,14 +337,47 @@
     return { r0: a.r0, r1: z.r1, c0: a.c0, c1: z.c1 };
   }
 
+  /** Per block (row-major over the block grid): whether any of its tiles
+   * is computed. Built once per run, so drawing never scans a block's tiles. */
+  let blockFlags = $derived.by(() => {
+    const br = Math.ceil(grid.tiles_r / per);
+    const bc = Math.ceil(grid.tiles_c / per);
+    const out = new Uint8Array(br * bc);
+    for (let ti = 0; ti < grid.tiles_r; ti++)
+      for (let tj = 0; tj < grid.tiles_c; tj++) if (isComputed(ti, tj)) out[Math.floor(ti / per) * bc + Math.floor(tj / per)] = 1;
+    return { bc, out };
+  });
+
   function blockComputed(b: Block): boolean {
-    for (let ti = b.ti0; ti < b.ti1; ti++) for (let tj = b.tj0; tj < b.tj1; tj++) if (isComputed(ti, tj)) return true;
-    return false;
+    return blockFlags.out[(b.ti0 / per) * blockFlags.bc + b.tj0 / per] === 1;
   }
 
-  /** The recomputed cells of tile (ti, tj), if its block is loaded. */
+  /** The loaded block holding cell (i, j), if that cell's tile is computed. */
+  function blockAt(i: number, j: number): Loaded | undefined {
+    const t = tileOf(i, j);
+    const b = cache.get(blockOf(t.ti, t.tj).key);
+    return b && b.computed[(t.ti - b.ti0) * b.bw + (t.tj - b.tj0)] ? b : undefined;
+  }
+
+  /** H of cell (i, j) in quarter units, if its block is loaded. */
+  function hAt(i: number, j: number): number | undefined {
+    const b = blockAt(i, j);
+    return b ? b.h[(i - b.r0) * (b.c1 - b.c0) + (j - b.c0)] : undefined;
+  }
+
+  /** The recomputed cells of tile (ti, tj), copied out of its block (tests). */
   function cellsOf(ti: number, tj: number): TileCells | undefined {
-    return cache.get(blockOf(ti, tj).key)?.tiles.get(`${ti}_${tj}`);
+    const r = tileRect(ti, tj);
+    const b = blockAt(r.r0, r.c0);
+    if (!b) return undefined;
+    const w = r.c1 - r.c0;
+    const W = b.c1 - b.c0;
+    const pick = (a: Int32Array) => {
+      const out = new Int32Array((r.r1 - r.r0) * w);
+      for (let i = r.r0; i < r.r1; i++) out.set(a.subarray((i - b.r0) * W + (r.c0 - b.c0), (i - b.r0) * W + (r.c0 - b.c0) + w), (i - r.r0) * w);
+      return out;
+    };
+    return { ...r, h: pick(b.h), e: pick(b.e), f: pick(b.f) };
   }
 
   function touch(key: string) {
@@ -319,31 +389,28 @@
     return v;
   }
 
-  function blockImage(rect: { r0: number; r1: number; c0: number; c1: number }, tiles: TileCells[]): HTMLCanvasElement {
-    const W = rect.c1 - rect.c0;
-    const cv = document.createElement('canvas');
-    cv.width = Math.max(1, W);
-    cv.height = Math.max(1, rect.r1 - rect.r0);
-    const ctx = cv.getContext('2d')!;
-    const img = ctx.createImageData(cv.width, cv.height); // transparent: the mosaic shows through
+  function blockImage(p: Packed, b: Block): Promise<ImageBitmap> {
+    const W = p.c1 - p.c0;
+    const img = new ImageData(Math.max(1, W), Math.max(1, p.r1 - p.r0)); // transparent: the mosaic shows through
     const mi = mosaicImg;
     const lo = mi?.lo ?? 0;
     const hi = mi?.hi ?? 1;
-    for (const c of tiles) {
-      const w = c.c1 - c.c0;
-      for (let r = c.r0; r < c.r1; r++)
-        for (let q = c.c0; q < c.c1; q++) {
-          const v = c.h[(r - c.r0) * w + (q - c.c0)] / 4;
-          const col = viridis((v - lo) / (hi - lo));
-          const k = ((r - rect.r0) * W + (q - rect.c0)) * 4;
-          img.data[k] = col[0];
-          img.data[k + 1] = col[1];
-          img.data[k + 2] = col[2];
-          img.data[k + 3] = 255;
-        }
-    }
-    ctx.putImageData(img, 0, 0);
-    return cv;
+    const bw = b.tj1 - b.tj0;
+    for (let ti = b.ti0; ti < b.ti1; ti++)
+      for (let tj = b.tj0; tj < b.tj1; tj++) {
+        if (!p.computed[(ti - b.ti0) * bw + (tj - b.tj0)]) continue;
+        const t = tileRect(ti, tj);
+        for (let r = t.r0; r < t.r1; r++)
+          for (let q = t.c0; q < t.c1; q++) {
+            const at = (r - p.r0) * W + (q - p.c0);
+            const col = viridis((p.h[at] / 4 - lo) / (hi - lo));
+            img.data[at * 4] = col[0];
+            img.data[at * 4 + 1] = col[1];
+            img.data[at * 4 + 2] = col[2];
+            img.data[at * 4 + 3] = 255;
+          }
+      }
+    return createImageBitmap(img);
   }
 
   async function load(b: Block) {
@@ -353,20 +420,29 @@
     loading.add(key);
     recomputeRequests++;
     try {
-      const got = (await orch.call<TileCells[]>('recompute_block', { run_id: runId, ti0: b.ti0, tj0: b.tj0, ti1: b.ti1, tj1: b.tj1 })) as TileCells[];
+      const got = await orch.call<Packed | null>('recompute_block', { run_id: runId, ti0: b.ti0, tj0: b.tj0, ti1: b.ti1, tj1: b.tj1 });
       if (run.run_id !== runId) return;
-      const rect = blockRect(b);
-      const tiles = new Map<string, TileCells>();
-      for (const c of got) tiles.set(`${Math.floor((c.r0 - 1) / grid.tile)}_${Math.floor((c.c0 - 1) / grid.tile)}`, c);
-      const cells = (rect.r1 - rect.r0) * (rect.c1 - rect.c0);
-      cache.set(key, { tiles, img: blockImage(rect, got), ...rect, cells });
+      if (!got) {
+        failed.add(key); // nothing computed in it after all: don't ask again
+        return;
+      }
+      const img = await blockImage(got, b);
+      if (run.run_id !== runId) {
+        img.close();
+        return;
+      }
+      const cells = (got.r1 - got.r0) * (got.c1 - got.c0);
+      cache.set(key, { ...got, ti0: b.ti0, tj0: b.tj0, bw: b.tj1 - b.tj0, img, cells });
       cachedCells += cells;
+      cachedCost += cells + BLOCK_COST;
       // evict least recently drawn blocks down to the budget (the visible
       // ones fit in half of it, so they stay)
-      while (cachedCells > CACHE_CELLS && cache.size > 1) {
+      while (cachedCost > CACHE_CELLS && cache.size > 1) {
         const [k, v] = cache.entries().next().value!;
         cache.delete(k);
+        v.img.close();
         cachedCells -= v.cells;
+        cachedCost -= v.cells + BLOCK_COST;
       }
       loadedKeys = [...cache.keys()].sort().join(' ');
       loadedCells = cachedCells;
@@ -385,12 +461,12 @@
     const j0 = Math.max(1, Math.floor(view.ox) + 1);
     const i1 = Math.min(grid.m, Math.ceil(view.oy + (H - AXIS) / view.scale));
     const j1 = Math.min(grid.n, Math.ceil(view.ox + (W - AXIS) / view.scale));
-    if (i1 < i0 || j1 < j0) return { i0, i1, j0, j1, tiles: [] as [number, number][], blocks: [] as Block[], cells: 0 };
+    if (i1 < i0 || j1 < j0) return { i0, i1, j0, j1, tiles: 0, blocks: [] as Block[], cells: 0, cost: 0 };
     const a = tileOf(i0, j0);
     const b = tileOf(i1, j1);
-    const tiles: [number, number][] = [];
-    for (let ti = a.ti; ti <= b.ti; ti++) for (let tj = a.tj; tj <= b.tj; tj++) tiles.push([ti, tj]);
-    // the blocks those tiles are in, and their cells (what loading them costs)
+    // a count, not a list: at tile size 1 a view holds tens of thousands
+    const tiles = (b.ti - a.ti + 1) * (b.tj - a.tj + 1);
+    // the blocks those tiles are in, their cells and what loading them costs
     const blocks: Block[] = [];
     let cells = 0;
     const ba = blockOf(a.ti, a.tj);
@@ -401,7 +477,7 @@
         blocks.push(blk);
         cells += (r.r1 - r.r0) * (r.c1 - r.c0);
       }
-    return { i0, i1, j0, j1, tiles, blocks, cells };
+    return { i0, i1, j0, j1, tiles, blocks, cells, cost: cells + blocks.length * BLOCK_COST };
   }
 
   // ---------- drawing ----------
@@ -445,9 +521,10 @@
     const X = (j: number) => AXIS + (j - 1 - view.ox) * s; // left edge of column j
     const Y = (i: number) => AXIS + (i - 1 - view.oy) * s; // top edge of row i
     const vis = visibleTiles();
-    const cellMode = s >= CELL_MODE && run.interactive && vis.cells <= MAX_VISIBLE_CELLS;
-    const over = s >= CELL_MODE && run.interactive && vis.cells > MAX_VISIBLE_CELLS;
+    const cellMode = s >= CELL_MODE && run.interactive && vis.cost <= MAX_VISIBLE_CELLS;
+    const over = s >= CELL_MODE && run.interactive && vis.cost > MAX_VISIBLE_CELLS;
     if (over !== tooManyTiles) tooManyTiles = over;
+    lastCellMode = cellMode;
 
     ctx.save();
     ctx.beginPath();
@@ -543,18 +620,16 @@
       ctx.font = `${Math.min(13, s / 3.2)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      for (const [ti, tj] of vis.tiles) {
-        const c = cellsOf(ti, tj);
-        if (!c) continue;
-        const w = c.c1 - c.c0;
-        for (let i = Math.max(vis.i0, c.r0); i <= Math.min(vis.i1, c.r1 - 1); i++)
-          for (let j = Math.max(vis.j0, c.c0); j <= Math.min(vis.j1, c.c1 - 1); j++) {
-            const v = c.h[(i - c.r0) * w + (j - c.c0)] / 4;
-            const t01 = mi ? (v - mi.lo) / (mi.hi - mi.lo) : 0.5;
-            ctx.fillStyle = t01 > 0.6 ? '#1d2128' : '#ffffff';
-            ctx.fillText(Number.isInteger(v) ? String(v) : v.toFixed(2), X(j) + s / 2, Y(i) + s / 2);
-          }
-      }
+      // at least 30 px per cell: a few hundred cells at most
+      for (let i = vis.i0; i <= vis.i1; i++)
+        for (let j = vis.j0; j <= vis.j1; j++) {
+          const q = hAt(i, j);
+          if (q === undefined) continue;
+          const v = q / 4;
+          const t01 = mi ? (v - mi.lo) / (mi.hi - mi.lo) : 0.5;
+          ctx.fillStyle = t01 > 0.6 ? '#1d2128' : '#ffffff';
+          ctx.fillText(Number.isInteger(v) ? String(v) : v.toFixed(2), X(j) + s / 2, Y(i) + s / 2);
+        }
     }
 
     // highlights of the current step
@@ -722,8 +797,10 @@
     const r = run;
     if (cacheRun !== r.run_id) {
       cacheRun = r.run_id;
+      for (const v of cache.values()) v.img.close();
       cache = new Map();
       cachedCells = 0;
+      cachedCost = 0;
       loadedCells = 0;
       loading = new Set();
       failed = new Set();
@@ -762,10 +839,15 @@
       const w = host!.clientWidth;
       const h = Math.max(360, Math.min(680, Math.round(window.innerHeight * 0.62)));
       if (w !== W || h !== H) {
-        const first = W === 800 && H === 520;
+        // The first size can come after a go-to or zoom (WebKit delivers it
+        // later than Chromium): fit only a view nobody has moved, and keep
+        // the centre of one they have.
+        const dx = (w - W) / 2 / view.scale;
+        const dy = (h - H) / 2 / view.scale;
         W = w;
         H = h;
-        if (first) fit();
+        if (fitted) fit();
+        else view = { scale: view.scale, ox: view.ox - dx, oy: view.oy - dy };
       }
     });
     ro.observe(host);
@@ -799,6 +881,7 @@
       const dx = e.clientX - drag.x;
       const dy = e.clientY - drag.y;
       if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+      if (drag.moved) fitted = false;
       if (drag.moved) view = { scale: view.scale, ox: drag.ox - dx / view.scale, oy: drag.oy - dy / view.scale };
     }
     hoverCell = cellAt(e);
@@ -818,12 +901,10 @@
     if (!c) return '';
     const [i, j] = c;
     const t = tileOf(i, j);
-    const ld = cellsOf(t.ti, t.tj);
+    const q = hAt(i, j);
     let val: string;
-    if (ld && view.scale >= CELL_MODE) {
-      const w = ld.c1 - ld.c0;
-      const k = (i - ld.r0) * w + (j - ld.c0);
-      val = `H = ${ld.h[k] / 4}`;
+    if (q !== undefined && view.scale >= CELL_MODE) {
+      val = `H = ${q / 4}`;
     } else {
       const b = binValue(i, j);
       val = b === null ? 'not computed' : `≈ ${b.toFixed(1)} (tile summary)`;
@@ -924,22 +1005,37 @@
         const t = cellsOf(ti, tj);
         return t ? { ...t, h: Array.from(t.h), e: Array.from(t.e), f: Array.from(t.f) } : null;
       },
+      /** Client coordinates of the centre of cell (i, j) as drawn now. */
+      cellCenter: (i: number, j: number) => {
+        const r = canvas!.getBoundingClientRect();
+        return {
+          x: r.left + AXIS + (j - 1 - view.ox) * view.scale + view.scale / 2,
+          y: r.top + AXIS + (i - 1 - view.oy) * view.scale + view.scale / 2,
+        };
+      },
       state: () => {
         const vis = visibleTiles();
         return {
           recomputeRequests,
-          visibleTiles: vis.tiles.length,
+          visibleTiles: vis.tiles,
           visibleBlocks: vis.blocks.length,
           visibleCells: vis.cells,
-          maxVisibleCells: MAX_VISIBLE_CELLS,
+          visibleCost: vis.cost,
+          maxVisibleCost: MAX_VISIBLE_CELLS,
           cacheCells: CACHE_CELLS,
+          blockCost: BLOCK_COST,
           loadedCells: cachedCells,
+          loadedCost: cachedCost,
+          loadedBlocks: cache.size,
           tooMany: tooManyTiles,
+          cellMode: lastCellMode,
           step,
           total: timeline.total,
           phase: cur.phase,
           cell: currentCell,
           scale: view.scale,
+          width: W,
+          height: H,
           run: run.run_id,
         };
       },
@@ -1047,7 +1143,7 @@
     {/if}
   </div>
   {#if tileErrors}<p class="err small">{tileErrors}</p>{/if}
-  {#if tooManyTiles}<p class="muted small" data-testid="playback-too-many">More than {formatCount(MAX_VISIBLE_CELLS)} cells in view: zoom in further for cell values.</p>{/if}
+  {#if tooManyTiles}<p class="muted small" data-testid="playback-too-many">Too many cells in view (the limit is about {formatCount(MAX_VISIBLE_CELLS)}): zoom in further for cell values.</p>{/if}
   <p class="muted small hint">
     Scroll to zoom, drag to pan, click a tile to focus its cell-diagonal playback, double-click to open it at cell level. Press <kbd>?</kbd> for all shortcuts.
   </p>

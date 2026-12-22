@@ -340,7 +340,8 @@ test('above the automatic limit the bundle is built on request', async ({ page }
 
 test('playback: recompute requests stop once the view settles, at every zoom', async ({ page }) => {
   // 600 x 600 in 16-cell tiles: 38 x 38 tiles. The cache is cut to 16 384
-  // cells (64 of these tiles) so that zooming out passes its limit, as a
+  // cell units (28 of these tiles at 256 cells + 320 per block) so that
+  // zooming out passes its limit, as a
   // large matrix does with the default cache.
   const dir = tmp('lru');
   const a = synthDna(600, 21);
@@ -362,9 +363,16 @@ test('playback: recompute requests stop once the view settles, at every zoom', a
   const requests = async () => (await state()).recomputeRequests as number;
   const loadedCells = async () => Number((await page.getByTestId('playback-canvas').getAttribute('data-loaded-cells')) ?? '0');
   const hint = page.getByTestId('playback-too-many');
+  // the go-to's zoom: 34 px per cell (and it stays, whenever the canvas
+  // gets its first size: WebKit can size it after the go-to)
+  await expect.poll(async () => (await state()).scale).toBe(34);
   let over = false;
   for (let k = 0; k <= 5; k++) {
-    if (k) await page.keyboard.press('x'); // zoom out by 1.5
+    if (k) {
+      await page.keyboard.press('x'); // zoom out by 1.5
+      // the zoom has landed: each step is exactly one key press
+      await expect.poll(async () => (await state()).scale, `zoom step ${k}`).toBeCloseTo(34 / 1.5 ** k, 6);
+    }
     // settle: no new requests over 1 s
     let prev = -1;
     await expect
@@ -379,16 +387,53 @@ test('playback: recompute requests stop once the view settles, at every zoom', a
     await page.waitForTimeout(1500);
     expect(await requests(), `zoom step ${k}: requests keep coming`).toBe(r0);
     const st = await state();
-    expect(st.maxVisibleCells).toBe(8192);
+    expect(st.maxVisibleCost).toBe(8192);
     expect(await loadedCells()).toBeLessThanOrEqual(16384);
-    // the hint follows the view's actual state: shown exactly when the
-    // visible blocks' cells pass the limit at cell level
-    over = st.scale >= 3 && st.visibleCells > st.maxVisibleCells;
-    if (over) await expect(hint, `zoom step ${k}`).toBeVisible();
-    else await expect(hint, `zoom step ${k}`).toHaveCount(0);
+    // the budget counts each block's fixed cost too
+    expect(st.loadedCost).toBe(st.loadedCells + st.loadedBlocks * st.blockCost);
+    expect(st.loadedCost).toBeLessThanOrEqual(16384);
+    // the hint follows the component's own state: shown exactly when it
+    // is past the limit, which is when it is not at cell level (and the
+    // limit is in cell units: the visible blocks' cost is over it then)
+    over = st.tooMany;
+    if (over) {
+      await expect(hint, `zoom step ${k}`).toBeVisible();
+      expect(st.cellMode).toBe(false);
+      expect(st.visibleCost).toBeGreaterThan(st.maxVisibleCost);
+    } else {
+      await expect(hint, `zoom step ${k}`).toHaveCount(0);
+    }
   }
   // five zoom-outs from 34 px per cell end at about 4.5 px, past the limit
+  expect((await state()).scale).toBeCloseTo(34 / 1.5 ** 5, 6);
   expect(over).toBe(true);
+});
+
+test('playback: a resize keeps the zoom and the centred cell', async ({ page }) => {
+  // WebKit can give the canvas its first size after a go-to: a resize must
+  // neither fit the view again nor move its centre.
+  const dir = tmp('resize');
+  const a = synthDna(300, 41);
+  const fa = writeFasta(dir, 'r_a.fasta', 'r_a', a);
+  const fb = writeFasta(dir, 'r_b.fasta', 'r_b', mutate(a, 42));
+  await page.goto('/');
+  await ready(page);
+  await page.getByTestId('file-input').setInputFiles([fa, fb]);
+  await runAndWait(page);
+  await page.getByTestId('tab-playback').click();
+  await page.getByTestId('playback-goto').fill('150, 150');
+  await page.getByTestId('playback-goto').press('Enter');
+  await page.getByTestId('playback-goto').blur();
+  const state = () => page.evaluate(() => (window as any).__awPlayback.state());
+  await expect.poll(async () => (await state()).scale).toBe(34);
+  const w0 = (await state()).width;
+  await page.setViewportSize({ width: 1000, height: 800 });
+  await expect.poll(async () => (await state()).width).not.toBe(w0);
+  expect((await state()).scale).toBe(34);
+  // the plot area's centre is still on cell (150, 150)
+  const box = (await page.getByTestId('playback-canvas').boundingBox())!;
+  await page.mouse.move(box.x + 34 + (box.width - 34) / 2, box.y + 34 + (box.height - 34) / 2);
+  await expect(page.getByTestId('playback-hover')).toContainText('cell (150, 150)');
 });
 
 test('a tile-worker trap during .awb import is shown, and a later error keeps the imported result', async ({ page }, info) => {
@@ -476,10 +521,11 @@ for (const tile of [1, 4]) {
     const state = () => page.evaluate(() => (window as any).__awPlayback.state());
     const requests = async () => (await state()).recomputeRequests as number;
     // zoom in to the cap (80 px per cell), checking values at each step
+    await expect.poll(async () => (await state()).scale).toBe(34);
     for (let k = 0; k < 6; k++) {
-      const box = (await canvas.boundingBox())!;
-      // the view stays centred on (45, 45): hover the centre cell
-      await page.mouse.move(box.x + 34 + (box.width - 34) / 2, box.y + 34 + (box.height - 34) / 2);
+      // hover the centre of cell (45, 45) as the component draws it
+      const at = await page.evaluate(() => (window as any).__awPlayback.cellCenter(45, 45));
+      await page.mouse.move(at.x, at.y);
       const hover = page.getByTestId('playback-hover');
       await expect(hover).toContainText('cell (45, 45)');
       await expect(hover).toContainText(/H = -?\d/);
@@ -489,8 +535,11 @@ for (const tile of [1, 4]) {
       const v = cells.h[(45 - cells.r0) * (cells.c1 - cells.c0) + (45 - cells.c0)] / 4;
       await expect(hover).toContainText(`H = ${v}`);
       await expect(page.getByTestId('playback-too-many')).toHaveCount(0);
-      if ((await state()).scale >= 80) break;
+      expect((await state()).cellMode).toBe(true);
+      const before = (await state()).scale;
+      if (before >= 80) break;
       await page.keyboard.press('z');
+      await expect.poll(async () => (await state()).scale, `zoom step ${k}`).toBeCloseTo(Math.min(80, before * 1.5), 6);
     }
     expect((await state()).scale).toBe(80);
     // settled: no new requests over 1.5 s

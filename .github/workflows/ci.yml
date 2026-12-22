@@ -186,7 +186,7 @@ jobs:
             web/test-results
           retention-days: 7
 
-  # The playback settle test 20 times on WebKit, no retries (a flake on
+  # The playback zoom tests (settle, tile sizes 1 and 4, resize) 20 times on WebKit, no retries (a flake on
   # WebKit shows here as a failure). Opt-in: runs only for a pushed head
   # commit whose message contains [e2e-stress].
   e2e-stress:
@@ -232,13 +232,13 @@ jobs:
       - name: install WebKit
         working-directory: web
         run: npx playwright install --with-deps webkit
-      - name: Playwright (WebKit, settle test x 20, no retries)
+      - name: Playwright (WebKit, playback zoom tests x 20, no retries)
         working-directory: web
         env:
           ALIGNWAVE_E2E_WEBKIT: "1"
         run: >-
           npx playwright test --project=webkit --repeat-each=20 --retries=0
-          -g "recompute requests stop once the view settles"
+          -g "recompute requests stop once the view settles|playback at tile size|a resize keeps the zoom"
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

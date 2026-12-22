@@ -87,12 +87,12 @@ command and whenever the pool changes.
 |---|---|---|
 | `boot` | `{module}`: the compiled `WebAssembly.Module`, `limited` | `{version, kernel, poolSize, storage: "opfs" \| "memory", libraryMaxBytes, environment: {cross_origin_isolated, opfs, workers, simd}}` (the about panel's Environment line; `opfs`: tiles in OPFS, `workers`: `poolSize`, `simd`: the kernel is `simd128`) |
 | `parse` | `{files: [{name, bytes}]}` | `parse_inputs`'s `{records, warnings}`; a parse failure is an `error` with core's text |
-| `library_check` | `{records, tile}` | `{recommended, estimate}` (`library_recommended`, `library_memory_estimate`: the expected-case model times 2, see the MSA flow) |
+| `library_check` | `{records, tile}` | `{recommended, estimate}` (`library_recommended`, `library_memory_estimate`: the expected-case model times 2, capped by the worst-case bound `library_memory_worst_case`; see the MSA flow) |
 | `reference_gaps` | `{matrix}` | `reference_gaps(matrix)` |
 | `run_pairwise` | `{inputs, input_warnings, a, b, opts}` | the pairwise result plus its playback run (mosaic, path, wavefront order) |
 | `run_msa` | `{inputs, input_warnings, records, opts}` | the MSA result plus one playback run per merge step of the chosen builder |
 | `recompute` | `{run_id, ti, tj}` | `{r0, r1, c0, c1, h, e, f}`: the tile's cells for DP playback (boundaries read from the store, `recompute_tile` on the pool) |
-| `recompute_block` | `{run_id, ti0, tj0, ti1, tj1}` | `[{r0, r1, c0, c1, h, e, f}, ...]`: the cells of every computed tile of tiles `[ti0, ti1) × [tj0, tj1)` (at most 4096), uncomputed tiles left out. Each boundary is read from the store once and the tiles are split over the pool (`recompute_tiles`). Playback fetches small tiles this way, in blocks about 16 cells wide (tile size 1: 16 × 16 tiles per request) |
+| `recompute_block` | `{run_id, ti0, tj0, ti1, tj1}` | `null` if no tile of `[ti0, ti1) × [tj0, tj1)` (at most 4096 tiles) is computed, else `{r0, r1, c0, c1, h, e, f, computed}`: the block's cells packed over its rectangle (row-major `Int32Array`s, transferred; cells of uncomputed tiles are 0) and `computed`, a `Uint8Array` with 1 per computed tile of the block, row-major. One set of arrays per block, not per tile. Each boundary is read from the store once and the tiles are split over the pool (`recompute_tiles`). Playback fetches small tiles this way, in blocks about 16 cells wide (tile size 1: 16 × 16 tiles per request) |
 | `render_plot` | `{kind, data}` | SVG text |
 | `prepare_bundle` (alias `export_bundle`) | `{viewer, created_utc, command, png, no_inputs, bundle_name, timings_ms}` | `{name, size, files}`: builds the `.awb` of the last run (`build_bundle`, with its stored tiles and the boot `environment`; `simd` comes from the run's kernel), keeps the bytes and opens it for the gallery. If it fails, the page offers "Build bundle" again (as for a bundle above the automatic limit) |
 | `bundle_bytes` | none | the built bundle's bytes, transferred, and then forgotten by the orchestrator (`null` once handed off; the page calls `prepare_bundle` again for another copy; an import's bytes stay with the page) |
@@ -301,7 +301,7 @@ boundary values outside the DP range) never panics.
 | `msa_next_merge(msa, builder)` | merge job plan or `null` |
 | `msa_complete_merge(msa, builder, job)` | `{index, score, completed, merges}` |
 | `msa_finish(msa, on_progress)` | MSA result + `result` handle |
-| `library_memory_estimate(n, total_len, tile)` | bytes: the expected-case peak × 2 (core's `library_memory_estimate`) |
+| `library_memory_estimate(n, total_len, tile)` | bytes: the expected-case peak × 2, capped by the worst-case bound (core's `library_memory_estimate`; the bound alone is `library_memory_worst_case`) |
 | `library_recommended(records, tile)` | boolean |
 | `library_default_max_bytes()` | bytes (1 GiB) |
 | `reference_gaps(matrix)` | `{open, extend}` or `null` |

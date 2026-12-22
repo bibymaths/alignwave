@@ -470,10 +470,13 @@ async function recompute(msg: { run_id: string; ti: number; tj: number }) {
   return p.run({ type: 'recompute_tile', job_id: r.job.key, ti: msg.ti, tj: msg.tj, top, left, diag });
 }
 
-/** The cells of every computed tile of tiles `[ti0, ti1) x [tj0, tj1)` of
- * a run (playback of small tiles fetches blocks, not single tiles): one
- * `recompute_tiles` call per pool worker, each tile's boundaries read from
- * the store once. Uncomputed tiles are left out. */
+/** The cells of tiles `[ti0, ti1) x [tj0, tj1)` of a run, packed (playback
+ * of small tiles fetches blocks, not single tiles): one `recompute_tiles`
+ * call per pool worker, each tile's boundaries read from the store once.
+ * Returns `null` if no tile of the block is computed, else `{r0, r1, c0,
+ * c1, h, e, f, computed}` over the block's rectangle (row-major
+ * `Int32Array`s; cells of uncomputed tiles are 0) with `computed` a
+ * `Uint8Array` per tile of the block, row-major. */
 async function recomputeBlock(msg: { run_id: string; ti0: number; tj0: number; ti1: number; tj1: number }) {
   const s = session;
   if (!s) throw new Error('invalid input: no run to play back');
@@ -521,7 +524,7 @@ async function recomputeBlock(msg: { run_id: string; ti0: number; tj0: number; t
       );
     }
   const items = await Promise.all(reads);
-  if (!items.length) return [];
+  if (!items.length) return null;
   const p = await ensurePool();
   await ensureInit(s, r, p);
   const n = Math.min(p.size, items.length);
@@ -531,7 +534,31 @@ async function recomputeBlock(msg: { run_id: string; ti0: number; tj0: number; t
       p.run<unknown[]>({ type: 'recompute_tiles', id: 0, job_id: r.job.key, tiles: items.slice(k * per, (k + 1) * per) }),
     ),
   );
-  return parts.flat();
+  // pack the tiles into one rectangle: one set of arrays per block, not
+  // per tile (at tile size 1 a tile is one cell)
+  const tile = g.tile;
+  const r0 = ti0 * tile + 1;
+  const c0 = tj0 * tile + 1;
+  const r1 = Math.min(g.m, ti1 * tile) + 1;
+  const c1 = Math.min(g.n, tj1 * tile) + 1;
+  const W = c1 - c0;
+  const size = (r1 - r0) * W;
+  const H = new Int32Array(size);
+  const E = new Int32Array(size);
+  const F = new Int32Array(size);
+  const computed = new Uint8Array((ti1 - ti0) * (tj1 - tj0));
+  for (const c of parts.flat() as { r0: number; r1: number; c0: number; c1: number; h: Int32Array; e: Int32Array; f: Int32Array }[]) {
+    const w = c.c1 - c.c0;
+    for (let r = c.r0; r < c.r1; r++) {
+      const from = (r - c.r0) * w;
+      const to = (r - r0) * W + (c.c0 - c0);
+      H.set(c.h.subarray(from, from + w), to);
+      E.set(c.e.subarray(from, from + w), to);
+      F.set(c.f.subarray(from, from + w), to);
+    }
+    computed[(Math.floor((c.r0 - 1) / tile) - ti0) * (tj1 - tj0) + (Math.floor((c.c0 - 1) / tile) - tj0)] = 1;
+  }
+  return { r0, r1, c0, c1, h: H, e: E, f: F, computed };
 }
 
 function renderPlot(msg: { kind: string; format: string; run_id?: string }): Uint8Array {
@@ -667,6 +694,7 @@ async function importPairPlayback(
   s: Session,
   files: string[],
   manifest: any,
+  trap = false,
 ): Promise<{ runs: PlaybackRun[]; crash: string | null }> {
   const none = { runs: [], crash: null };
   const opts = manifest?.options ?? {};
@@ -710,8 +738,8 @@ async function importPairPlayback(
       const job: TileJob = { handle: plan.job, key: `${s.jobId}/${plan.run_id}`, runId: plan.run_id, plan, mosaic };
       const path = await traceJob(job, s.store);
       const p = await ensurePool();
-      if (trapNextImport) {
-        trapNextImport = false;
+      if (trap) {
+        trap = false;
         await p.run({ type: 'debug_trap', id: 0 });
       }
       await p.broadcast({ type: 'init', job_id: job.key, spec: aw.job_spec(plan.job) });
@@ -737,7 +765,6 @@ async function importPairPlayback(
         // a tile worker trapped: replace the pool now (no broken pool is
         // left for a later command to trip over) and stop replaying
         dropPool();
-        s.runs.delete(run.run_id);
         return { runs: out, crash: e.message };
       }
       /* playback unavailable for this run: the figures remain */
@@ -747,6 +774,9 @@ async function importPairPlayback(
 }
 
 async function openBundle(msg: { bytes: Uint8Array; name: string }): Promise<ImportedBundle> {
+  // the test hook is for this import only, whether or not it has playback
+  const trap = trapNextImport;
+  trapNextImport = false;
   const opened = aw.open_bundle(msg.bytes) as { handle: number; manifest: any; files: string[] };
   const s = await newSession([], []);
   s.imported = true;
@@ -772,7 +802,7 @@ async function openBundle(msg: { bytes: Uint8Array; name: string }): Promise<Imp
   let runs: PlaybackRun[] = [];
   let crash: string | null = null;
   try {
-    ({ runs, crash } = await importPairPlayback(s, files, opened.manifest));
+    ({ runs, crash } = await importPairPlayback(s, files, opened.manifest, trap));
   } catch (e) {
     if (isFatal(e)) throw e;
     runs = [];
@@ -855,6 +885,11 @@ const handlers: Record<string, (msg: any) => unknown> = {
 
 function transferables(v: unknown): Transferable[] {
   if (v instanceof Uint8Array || v instanceof Int32Array || v instanceof Float32Array) return [v.buffer];
+  // a packed playback block (recompute_block)
+  if (v && typeof v === 'object' && (v as { h?: unknown }).h instanceof Int32Array) {
+    const b = v as { h: Int32Array; e: Int32Array; f: Int32Array; computed?: Uint8Array };
+    return [b.h.buffer, b.e.buffer, b.f.buffer, ...(b.computed ? [b.computed.buffer] : [])];
+  }
   return [];
 }
 

@@ -78,11 +78,27 @@ binary is `ALIGNWAVE_BIN`, default `target/release/alignwave`; the port is `ALIG
 - **Bundles of large runs** are built on request (above 64 MiB of DP tiles),
   since building one holds the tiles and the zip in memory more than once.
 - **Limited mode** (`file://`) keeps all tiles in memory with one worker.
-- **DP playback at cell level** keeps at most 4,194,304 recomputed cells
-  (about 64 MiB) and loads cells only while the view covers at most half of
-  that; zoomed out further it shows the tile summaries and says so. Small
-  tiles are fetched in blocks about 16 cells wide (tile size 1: 256 tiles
-  per request).
+- **DP playback at cell level** keeps a cache of 4,194,304 cell units and
+  loads cells only while the view's blocks cost at most half of that;
+  zoomed out further it shows the tile summaries and says so. Small tiles
+  are fetched in blocks about 16 cells wide (tile size 1: 256 tiles per
+  request), each block packed into one set of H/E/F arrays and one bitmap.
+  A block costs its cells plus 320 units for its fixed part. Measured with
+  the cache full in headless Chromium 159 (Playwright 1.65.2) on an AMD
+  EPYC 7451, as the JS heap plus array buffers plus Blink's heap (CDP
+  `Runtime.getHeapUsage` after a forced GC, against the same page before
+  playback):
+  - default tile size 256, 2100 × 2100 cells: 4,146,688 cells in 70 blocks,
+    48.3 MiB (12.2 bytes per cell);
+  - tile size 1, 400 × 400 cells, with the cache cut to 131,072 units
+    (`?playback-cells=131072`): 56,592 cells in 225 blocks, 1.87 MiB, that
+    is 15.2 bytes per unit, of which about 5.7 KiB per block is the fixed
+    part. At the default budget that is about 61 MiB for about 1.8 million
+    cells. (A tile-size-1 run big enough to fill the default budget takes
+    hours in the browser.)
+
+  The bitmaps add 4 bytes per cell outside these heaps (about 16 MiB at the
+  default tile size), so a full cache is about 64 MiB at either tile size.
 
 The about panel (ⓘ in the header) shows the version, the kernel and an
 Environment line (cross-origin isolated, OPFS, worker count, SIMD), which

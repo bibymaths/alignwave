@@ -1294,6 +1294,13 @@ fn manifest_environment_round_trips_and_is_optional() {
             .environment,
         None
     );
+    // The committed CLI bundle from before `environment` (the wasm tests'
+    // fixture) still opens, with no environment.
+    let old = Bundle::open(include_bytes!("../../alignwave-wasm/tests/data/small.awb")).unwrap();
+    assert_eq!(old.manifest().environment, None);
+    assert!(!String::from_utf8(old.file("manifest.json").unwrap())
+        .unwrap()
+        .contains("environment"));
     // A browser bundle: all four keys.
     m.environment = Some(Environment {
         cross_origin_isolated: Some(true),
