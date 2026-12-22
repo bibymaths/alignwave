@@ -143,8 +143,9 @@
       </div>
       {#if library && !library.recommended}
         <Banner kind="warn" testid="library-warning" title="Library builder off by default">
-          It needs about <strong>≈{formatBytes(library.estimate)}</strong> for these sequences, above the
-          {formatBytes(library.maxBytes)} limit this page keeps to. Tick <em>Library</em> above to run it anyway.
+          It may need up to <strong>≈{formatBytes(library.estimate)}</strong> for these sequences (the
+          measured typical peak with a 2× safety margin), above the {formatBytes(library.maxBytes)} limit this
+          page keeps to. Tick <em>Library</em> above to run it anyway.
         </Banner>
       {/if}
       {#if !msa.builders.progressive && !msa.builders.fft && !msa.builders.library}

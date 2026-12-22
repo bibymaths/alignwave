@@ -101,7 +101,9 @@ pub fn parse_inputs(files: JsValue, kind: &str) -> Result<JsValue, JsError> {
 
 /// [`alignwave_core::msa::library_memory_estimate`]: estimated peak bytes
 /// of the Library builder for `n_seqs` sequences of `total_len` residues in
-/// all at tile side `tile` (a JS number, exact below 2^53).
+/// all at tile side `tile` (a JS number, exact below 2^53): the
+/// expected-case model fitted to the measured peaks (docs/benchmarks.md)
+/// times a 2x safety margin, capped by the derived worst-case bound.
 #[wasm_bindgen]
 pub fn library_memory_estimate(n_seqs: u32, total_len: f64, tile: u32) -> f64 {
     let total = if total_len.is_finite() && total_len > 0.0 {

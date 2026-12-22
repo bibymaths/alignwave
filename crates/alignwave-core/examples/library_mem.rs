@@ -1,8 +1,9 @@
 //! Peak heap of the Library MSA builder against sequence count.
 //!
 //! Run: `cargo run --release -p alignwave-core --example library_mem`
-//! (optional arguments: the short-set sequence counts, default 4 8 16 32
-//! 64 128 256; with arguments the long set is left out).
+//! (optional arguments: `--len L`, the short-set sequence length, default
+//! 300, then the short-set sequence counts, default 4 8 16 32 64 128 256;
+//! with any argument the long set is left out).
 //!
 //! A counting `#[global_allocator]` tracks live heap bytes. For each N it
 //! builds N sequences of 300 residues from `tests/data/prot3.fasta`
@@ -11,8 +12,9 @@
 //! matrix and UPGMA tree, then resets the peak and runs
 //! `build(Builder::Library, ..)` alone on a one-thread rayon pool (the
 //! browser runs single-threaded). It prints N, total length, peak bytes
-//! above the live bytes at the start of the build, the estimate of
-//! `library_memory_estimate` and the build time.
+//! above the live bytes at the start of the build, `library_memory_estimate`
+//! (the expected-case model x 2), `library_memory_worst_case` and the build
+//! time.
 //!
 //! Two short sets per N: `family` (the copies above) and `random`
 //! (unrelated uniform random sequences of 300 residues), the worst case for
@@ -26,7 +28,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
-use alignwave_core::msa::{build, library_memory_estimate, Builder, MsaDp, MSA_TILE};
+use alignwave_core::msa::{
+    build, library_memory_estimate, library_memory_worst_case, Builder, MsaDp, MSA_TILE,
+};
 use alignwave_core::*;
 
 struct Counting;
@@ -89,7 +93,6 @@ impl SplitMix64 {
     }
 }
 
-const LEN: usize = 300;
 const AA: &[u8] = b"ACDEFGHIKLMNPQRSTVWY";
 
 fn record(id: String, seq: Vec<u8>) -> SeqRecord {
@@ -120,10 +123,10 @@ fn family(anc: &[u8], n: usize, rng: &mut SplitMix64) -> Vec<SeqRecord> {
         .collect()
 }
 
-fn random(n: usize, rng: &mut SplitMix64) -> Vec<SeqRecord> {
+fn random(n: usize, len: usize, rng: &mut SplitMix64) -> Vec<SeqRecord> {
     (0..n)
         .map(|k| {
-            let seq = (0..LEN).map(|_| AA[(rng.next() % 20) as usize]).collect();
+            let seq = (0..len).map(|_| AA[(rng.next() % 20) as usize]).collect();
             record(format!("r{k}"), seq)
         })
         .collect()
@@ -164,29 +167,46 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 fn main() {
-    let counts: Vec<usize> = std::env::args()
-        .skip(1)
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let long = args.is_empty();
+    let mut len = 300;
+    if args.first().map(String::as_str) == Some("--len") {
+        len = args.get(1).and_then(|a| a.parse().ok()).expect("--len L");
+        args.drain(..2);
+    }
+    let counts: Vec<usize> = args
+        .iter()
         .map(|a| a.parse().expect("sequence count"))
         .collect();
-    let long = counts.is_empty();
     let counts = if counts.is_empty() {
         vec![4, 8, 16, 32, 64, 128, 256]
     } else {
         counts
     };
-    let anc = fixture("prot3")[..LEN].to_vec();
+    let joined: Vec<u8> = ["prot1", "prot2", "prot3", "prot4"]
+        .iter()
+        .flat_map(|f| fixture(f))
+        .collect();
+    // 300 residues: residues 1-300 of prot3 (the recorded rows); other
+    // lengths: prot1-prot4 joined and repeated, as the long set.
+    let anc: Vec<u8> = if len == 300 {
+        fixture("prot3")[..300].to_vec()
+    } else {
+        joined.iter().cycle().take(len).copied().collect()
+    };
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
         .unwrap();
-    println!("set\tN\ttotal_len\tpeak_bytes\testimate_bytes\tseconds");
+    println!("set\tN\ttotal_len\tpeak_bytes\testimate_bytes\tworst_case_bytes\tseconds");
     let row = |set: &str, seqs: &[SeqRecord]| {
         let n = seqs.len();
         let total: usize = seqs.iter().map(|s| s.seq.len()).sum();
         let (peak, secs) = pool.install(|| measure(seqs));
         println!(
-            "{set}\t{n}\t{total}\t{peak}\t{}\t{secs:.2}",
-            library_memory_estimate(n, total, MSA_TILE)
+            "{set}\t{n}\t{total}\t{peak}\t{}\t{}\t{secs:.2}",
+            library_memory_estimate(n, total, MSA_TILE),
+            library_memory_worst_case(n, total, MSA_TILE)
         );
     };
     for &n in &counts {
@@ -194,16 +214,12 @@ fn main() {
             let mut rng = SplitMix64(42);
             let seqs = match set {
                 "family" => family(&anc, n, &mut rng),
-                _ => random(n, &mut rng),
+                _ => random(n, len, &mut rng),
             };
             row(set, &seqs);
         }
     }
     if long {
-        let joined: Vec<u8> = ["prot1", "prot2", "prot3", "prot4"]
-            .iter()
-            .flat_map(|f| fixture(f))
-            .collect();
         for len in [2_000, 5_000, 10_000] {
             let big: Vec<u8> = joined.iter().cycle().take(len).copied().collect();
             for n in [2, 3, 4] {

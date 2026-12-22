@@ -1,10 +1,12 @@
-//! Library builder memory: `library_memory_estimate` bounds the measured
-//! peak heap of `build(Builder::Library, ..)` (counting global allocator,
-//! one-thread pool as in the browser), including long pairs where the
-//! merge checkpoint store dominates; it is at least `merge_store_bytes` of
-//! the largest merge; and `library_recommended` applies
-//! `LIBRARY_DEFAULT_MAX_BYTES`. The measured table is in
-//! docs/benchmarks.md (`examples/library_mem.rs`).
+//! Library builder memory: `library_memory_estimate` (the expected-case
+//! model times the 2x margin, capped by the worst-case bound) and
+//! `library_memory_worst_case` cover the peak of `build(Builder::Library,
+//! ..)` measured here (counting global allocator, one-thread pool as in the
+//! browser), including long pairs where the merge checkpoint store
+//! dominates; the worst case is at least `merge_store_bytes` of the largest
+//! merge; and `library_recommended` applies `LIBRARY_DEFAULT_MAX_BYTES`.
+//! The recorded table (docs/benchmarks.md) is checked in
+//! `tests/library_estimate.rs`.
 //!
 //! This binary has one test so no other test allocates while it measures.
 
@@ -12,8 +14,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use alignwave_core::msa::{
-    build, library_memory_estimate, library_recommended, merge_store_bytes, Builder, MsaDp,
-    LIBRARY_DEFAULT_MAX_BYTES, MSA_TILE,
+    build, library_memory_estimate, library_memory_expected, library_memory_worst_case,
+    library_recommended, merge_store_bytes, Builder, MsaDp, LIBRARY_DEFAULT_MAX_BYTES, MSA_TILE,
 };
 use alignwave_core::*;
 
@@ -141,22 +143,26 @@ fn library_memory_estimate_bounds_peak_and_sets_the_default() {
                 peak <= est,
                 "n {n}, len {len}, related {related}: peak {peak} > estimate {est}"
             );
+            assert!(peak <= library_memory_worst_case(n, n * len, MSA_TILE));
         }
     }
 
     // Monotone in both arguments.
-    let mut prev = 0;
-    for n in [0, 1, 2, 3, 8, 64, 512, 4096] {
-        let e = library_memory_estimate(n, n * 300, MSA_TILE);
-        assert!(e >= prev, "n {n}");
-        assert!(library_memory_estimate(n, n * 301, MSA_TILE) >= e);
-        prev = e;
+    for f in [
+        library_memory_estimate,
+        library_memory_worst_case,
+        library_memory_expected,
+    ] {
+        let mut prev = 0;
+        for n in [0, 1, 2, 3, 8, 64, 512, 4096] {
+            let e = f(n, n * 300, MSA_TILE);
+            assert!(e >= prev, "n {n}");
+            assert!(f(n, n * 301, MSA_TILE) >= e);
+            prev = e;
+        }
+        // No overflow for absurd inputs: saturates.
+        assert_eq!(f(usize::MAX, usize::MAX, MSA_TILE), u64::MAX);
     }
-    // No overflow for absurd inputs: saturates.
-    assert_eq!(
-        library_memory_estimate(usize::MAX, usize::MAX, MSA_TILE),
-        u64::MAX
-    );
 
     // The default threshold is a browser tab's budget.
     assert_eq!(LIBRARY_DEFAULT_MAX_BYTES, 1 << 30);
@@ -171,11 +177,11 @@ fn library_memory_estimate_bounds_peak_and_sets_the_default() {
     // Long inputs: the merge's checkpoint store (every TileResult until the
     // merge ends) dominates, and the estimate covers it at any tile.
     for tile in [16, 64, 256] {
-        assert!(library_memory_estimate(2, 6000, tile) >= merge_store_bytes(3000, 3000, tile));
+        assert!(library_memory_worst_case(2, 6000, tile) >= merge_store_bytes(3000, 3000, tile));
         // The dna3 + dna4 fixtures: 51 473 and 65 794 residues.
         let (a, b) = (51_473, 65_794);
         let store = merge_store_bytes(a, b, tile);
-        assert!(library_memory_estimate(2, a + b, tile) >= store);
+        assert!(library_memory_worst_case(2, a + b, tile) >= store);
         if tile <= 64 {
             assert!(store > LIBRARY_DEFAULT_MAX_BYTES, "tile {tile}: {store}");
         }

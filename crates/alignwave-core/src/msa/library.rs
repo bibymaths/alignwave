@@ -52,8 +52,15 @@ pub const STAGE_LIBRARY_PAIRS: &str = "msa.library.pairs";
 /// default.
 pub const LIBRARY_DEFAULT_MAX_BYTES: u64 = 1 << 30;
 
-/// Fixed part of [`library_memory_estimate`]: 4 MiB.
+/// Safety margin of [`library_memory_estimate`] over the expected-case
+/// model [`library_memory_expected`]: 2.
+pub const LIBRARY_ESTIMATE_MARGIN: u64 = 2;
+
+/// Fixed part of [`library_memory_worst_case`]: 4 MiB.
 const LIBRARY_BASE_BYTES: u128 = 4 << 20;
+
+/// Fixed part of [`library_memory_expected`] (fitted): 75 000 bytes.
+const EXPECTED_BASE_BYTES: f64 = 75_000.0;
 
 /// Upper bound on the heap bytes of one `m x n` merge's private
 /// [`MemStore`] at tile side `tile` (a merge keeps every tile's
@@ -74,10 +81,12 @@ const LIBRARY_BASE_BYTES: u128 = 4 << 20;
 ///
 /// 0 when `m == 0`, `n == 0` or `tile == 0`. Saturates at `u64::MAX`.
 pub fn merge_store_bytes(m: usize, n: usize, tile: usize) -> u64 {
-    u64::try_from(store_bytes(m as u128, n as u128, tile as u128)).unwrap_or(u64::MAX)
+    u64::try_from(store_bytes(m as u128, n as u128, tile as u128, 4)).unwrap_or(u64::MAX)
 }
 
-fn store_bytes(m: u128, n: u128, t: u128) -> u128 {
+/// [`merge_store_bytes`] with `entries` hash-map slots per tile (4: the
+/// bound; 2: the expected case, a table about 8/7 full plus growth).
+fn store_bytes(m: u128, n: u128, t: u128, entries: u128) -> u128 {
     if m == 0 || n == 0 || t == 0 {
         return 0;
     }
@@ -87,8 +96,65 @@ fn store_bytes(m: u128, n: u128, t: u128) -> u128 {
     let entry = std::mem::size_of::<((usize, usize), crate::TileResult)>() as u128 + 1;
     let tiles = tr.saturating_mul(tc);
     tiles
-        .saturating_mul(heap + 4 * entry)
+        .saturating_mul(heap + entries * entry)
         .saturating_add(tr.min(tc).saturating_mul(heap))
+}
+
+/// Expected peak heap bytes of [`super::Builder::Library`]
+/// ([`super::build`]) on `n_seqs` sequences of `total_len` residues in
+/// all, merge tile side `tile`, one thread: a model fitted to the peaks
+/// measured with `examples/library_mem.rs` (docs/benchmarks.md, "Library
+/// builder memory"), not a bound. With `n = n_seqs`, `k = n − 1`,
+/// `T = total_len`, `L = T / n` (the mean length):
+///
+/// `75 000 + 170 T + 7.5 n² L · k κ / (k + κ) + S(⌈L⌉, ⌈L⌉, tile)`,
+/// `κ = 1.9 L^0.75`,
+///
+/// where the third term is the consistency library (each residue gains up
+/// to `k` extended partners per other sequence; the fit's `k κ / (k + κ)`
+/// saturates toward `κ` partners for many sequences) and `S` is the
+/// largest merge's checkpoint store, [`merge_store_bytes`] with two hash
+/// map slots per tile instead of four, for a merge of two profiles of the
+/// mean length. Fitted to the unrelated (`random`) sets, the larger peak
+/// at every count, and the long sets: within 0.85–1.20× of each measured
+/// peak (docs/benchmarks.md). Related sequences (`family`) need less.
+///
+/// Assumes sequences of similar length (a merge of one long sequence with
+/// a profile of short ones is larger than `S`) and native 64-bit sizes
+/// (wasm32's are smaller). 75 000 for `n_seqs < 2`. Saturates at
+/// `u64::MAX`.
+pub fn library_memory_expected(n_seqs: usize, total_len: usize, tile: usize) -> u64 {
+    if n_seqs < 2 {
+        return EXPECTED_BASE_BYTES as u64;
+    }
+    let (n, t) = (n_seqs as f64, total_len as f64);
+    let k = n - 1.0;
+    let len = t / n;
+    // L^0.75 as sqrt(L sqrt(L)): sqrt is correctly rounded everywhere, so
+    // native and wasm agree to the byte.
+    let kappa = 1.9 * (len * len.sqrt()).sqrt();
+    let library = if kappa > 0.0 {
+        7.5 * n * n * len * k * kappa / (k + kappa)
+    } else {
+        0.0
+    };
+    let side = total_len.div_ceil(n_seqs) as u128;
+    let store = store_bytes(side, side, tile as u128, 2) as f64;
+    // `as` saturates (and maps NaN to 0, which cannot occur here)
+    (EXPECTED_BASE_BYTES + 170.0 * t + library + store) as u64
+}
+
+/// Estimated peak heap bytes of [`super::Builder::Library`]: the
+/// expected-case model [`library_memory_expected`] times
+/// [`LIBRARY_ESTIMATE_MARGIN`] (2), but never above the derived bound
+/// [`library_memory_worst_case`] (which is the smaller of the two for a
+/// few long sequences). This is the threshold's input
+/// ([`library_recommended`]). Every measured peak in docs/benchmarks.md is
+/// below it. Saturates at `u64::MAX`.
+pub fn library_memory_estimate(n_seqs: usize, total_len: usize, tile: usize) -> u64 {
+    library_memory_expected(n_seqs, total_len, tile)
+        .saturating_mul(LIBRARY_ESTIMATE_MARGIN)
+        .min(library_memory_worst_case(n_seqs, total_len, tile))
 }
 
 /// Upper bound on the peak heap bytes of [`super::Builder::Library`]
@@ -131,11 +197,10 @@ fn store_bytes(m: u128, n: u128, t: u128) -> u128 {
 /// allocator (no allocator rounding or fragmentation); the input
 /// sequences, distance matrix and tree, allocated before the build, are
 /// not counted. Every point measured with `examples/library_mem.rs`
-/// (docs/benchmarks.md, "Library builder memory": 2 to 256 sequences,
-/// 300 residues to 10 kb, related and unrelated) is below the bound; for
+/// (docs/benchmarks.md, "Library builder memory") is below the bound; for
 /// many short related sequences it is far above the peak, because the
 /// worst case allows `k` partners per residue.
-pub fn library_memory_estimate(n_seqs: usize, total_len: usize, tile: usize) -> u64 {
+pub fn library_memory_worst_case(n_seqs: usize, total_len: usize, tile: usize) -> u64 {
     if n_seqs < 2 {
         return LIBRARY_BASE_BYTES as u64;
     }
@@ -150,14 +215,16 @@ pub fn library_memory_estimate(n_seqs: usize, total_len: usize, tile: usize) -> 
             k.saturating_mul(t)
                 .saturating_mul(k.saturating_mul(80).saturating_add(64)),
         )
-        .saturating_add(store_bytes(half, half, tl));
+        .saturating_add(store_bytes(half, half, tl, 4));
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
 /// Whether the Library builder is expected to fit the default budget:
 /// [`library_memory_estimate`] of `seqs` (their count and total length)
 /// at merge tile side `tile` (pass [`super::MsaOptions::tile`]; the default
-/// is [`super::MSA_TILE`]) is at most [`LIBRARY_DEFAULT_MAX_BYTES`].
+/// is [`super::MSA_TILE`]) is at most [`LIBRARY_DEFAULT_MAX_BYTES`]. At
+/// tile 64 that is up to 71 sequences of 300 residues, and two sequences
+/// up to 34 176 residues each.
 pub fn library_recommended(seqs: &[SeqRecord], tile: usize) -> bool {
     let total = seqs
         .iter()
