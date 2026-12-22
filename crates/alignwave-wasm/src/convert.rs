@@ -2,7 +2,6 @@
 //! options, matrices, warnings, progress and the JS callback slots.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io::Read;
 
 use alignwave_core::msa::{Builder, GapGrid, MsaOptions, TreeMethod};
@@ -353,40 +352,6 @@ pub(crate) fn warnings_json(ws: &[Warning]) -> Value {
     Value::Array(ws.iter().map(warning_json).collect())
 }
 
-/// Warning codes core emits, so that JS-supplied warnings map back to the
-/// same `&'static str` without allocating.
-const KNOWN_CODES: &[&str] = &[
-    "invalid_utf8_header",
-    "lowercase",
-    "gap_in_input",
-    "unknown_residue",
-    "duplicate_id",
-    "ignored_records",
-    "gap_search",
-    "refine_no_improvement",
-    "anchored_alignment",
-    "anchoring_fallback",
-    "anchoring_unsupported_mode",
-    "seed_kmers_filtered",
-];
-
-thread_local! {
-    static CODES: RefCell<HashMap<String, &'static str>> = RefCell::new(HashMap::new());
-}
-
-/// A warning code as `&'static str`: a known code, or (once per distinct
-/// code, so the memory is bounded by the codes seen) a leaked copy.
-pub(crate) fn intern(code: &str) -> &'static str {
-    if let Some(k) = KNOWN_CODES.iter().find(|k| **k == code) {
-        return k;
-    }
-    CODES.with(|c| {
-        *c.borrow_mut()
-            .entry(code.to_string())
-            .or_insert_with(|| Box::leak(code.to_string().into_boxed_str()))
-    })
-}
-
 #[derive(Deserialize)]
 pub(crate) struct WarningIn {
     code: String,
@@ -394,11 +359,19 @@ pub(crate) struct WarningIn {
 }
 
 impl WarningIn {
-    pub(crate) fn to_warning(&self) -> Warning {
-        Warning {
-            code: intern(&self.code),
+    /// The warning, for one of core's [`alignwave_core::WARNING_CODES`]
+    /// (so nothing is leaked or interned); any other code is an error.
+    pub(crate) fn to_warning(&self) -> Result<Warning> {
+        let code = Warning::known_code(&self.code).ok_or_else(|| {
+            invalid(format!(
+                "unknown warning code '{}' (input_warnings come from parse_inputs)",
+                self.code
+            ))
+        })?;
+        Ok(Warning {
+            code,
             message: self.message.clone(),
-        }
+        })
     }
 }
 
@@ -454,7 +427,7 @@ pub(crate) fn grid_json(g: &GapGrid) -> Value {
 
 // ---------- parse_inputs ----------
 
-pub(crate) fn parse_inputs(files: JsValue) -> Result<JsValue> {
+pub(crate) fn parse_inputs(files: JsValue, across_files: bool) -> Result<JsValue> {
     if !Array::is_array(&files) {
         return Err(invalid("files must be an array of {name, bytes}"));
     }
@@ -480,8 +453,11 @@ pub(crate) fn parse_inputs(files: JsValue) -> Result<JsValue> {
         records.extend(recs);
         warnings.extend(ws);
     }
-    // Ids are unique per file; records of different files may still clash.
-    make_ids_unique(&mut records, &mut warnings);
+    // Ids are unique per file; for an MSA records of different files may
+    // not clash either (the CLI's `msa`; its `align` keeps per-file ids).
+    if across_files {
+        make_ids_unique(&mut records, &mut warnings);
+    }
     let all: Vec<u8> = records.iter().flat_map(|r| r.seq.iter().copied()).collect();
     let recs: Vec<Value> = records
         .iter()

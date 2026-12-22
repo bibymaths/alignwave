@@ -976,3 +976,52 @@ fn stepwise_build_rejects_a_foreign_path() {
     // finish before every merge is done is refused too.
     assert!(sb.finish().is_err());
 }
+
+#[test]
+fn stepwise_build_cancel_gives_the_same_task_back() {
+    use alignwave_core::msa::StepwiseBuild;
+    let seqs = prot_set();
+    let (m, g) = (blosum(), gaps());
+    let t = tree_for(&seqs, &m, g);
+    let mut sb = StepwiseBuild::new(
+        Builder::Library,
+        &seqs,
+        &t,
+        &m,
+        g,
+        MsaDp::default(),
+        &NoProgress,
+    )
+    .unwrap();
+    let task = sb.next_task().unwrap().unwrap();
+    let bad = Path {
+        start: (0, 0),
+        end: (1, 1),
+        ops: vec![Op::Diag],
+    };
+    assert!(task.check_path(&bad).is_err());
+    let (idx, a, b, bonus) = (
+        task.index,
+        task.a.rows.clone(),
+        task.b.rows.clone(),
+        task.bonus.clone(),
+    );
+    sb.cancel(task).unwrap();
+    let again = sb.next_task().unwrap().unwrap();
+    assert_eq!(
+        (again.index, &again.a.rows, &again.b.rows, &again.bonus),
+        (idx, &a, &b, &bonus)
+    );
+    // Not the pending task: refused.
+    let mut other = StepwiseBuild::new(
+        Builder::Library,
+        &seqs,
+        &t,
+        &m,
+        g,
+        MsaDp::default(),
+        &NoProgress,
+    )
+    .unwrap();
+    assert!(other.cancel(again).is_err());
+}

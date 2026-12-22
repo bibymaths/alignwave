@@ -122,12 +122,51 @@ pub(crate) fn result_from_js(v: &JsValue, t: &TileCoords) -> Result<TileResult> 
     if score.fract() != 0.0 || !(NEG_INF as f64..=MAX_ABS as f64).contains(&score) {
         return Err(invalid(format!("{}: bad score {score}", what("best"))));
     }
-    Ok(TileResult {
+    let r = TileResult {
         bottom,
         right,
         best: (score as i32, coord(best[1])?, coord(best[2])?),
         lod,
-    })
+    };
+    check_best(&r, t)?;
+    Ok(r)
+}
+
+/// `best` must name a cell of the tile or of its top/left boundary
+/// (`r0 - 1 <= i < r1`, `c0 - 1 <= j < c1`): a cell outside it would move
+/// the job's end cell somewhere the tile never computed.
+fn check_best(r: &TileResult, t: &TileCoords) -> Result<()> {
+    let (_, i, j) = r.best;
+    if !(t.r0.saturating_sub(1) <= i && i < t.r1 && t.c0.saturating_sub(1) <= j && j < t.c1) {
+        return Err(invalid(format!(
+            "tile ({},{}) best cell ({i},{j}) lies outside rows {}..{} and columns {}..{}",
+            t.ti,
+            t.tj,
+            t.r0.saturating_sub(1),
+            t.r1,
+            t.c0.saturating_sub(1),
+            t.c1
+        )));
+    }
+    Ok(())
+}
+
+/// A decoded dpbin tile gets the checks a JS result object gets: boundary
+/// values in the DP range and `best` inside the tile.
+fn check_decoded(r: &TileResult, t: &TileCoords) -> Result<()> {
+    for (name, b) in [("bottom", &r.bottom), ("right", &r.right)] {
+        if let Some(x) = [&b.h, &b.e, &b.f]
+            .into_iter()
+            .flatten()
+            .find(|&&x| !(NEG_INF..=MAX_ABS).contains(&x))
+        {
+            return Err(AwError::Store(format!(
+                "tile ({},{}) {name} value {x} is outside the DP range",
+                t.ti, t.tj
+            )));
+        }
+    }
+    check_best(r, t).map_err(|e| AwError::Store(e.to_string()))
 }
 
 /// Tile coordinates of `(ti, tj)` on `grid`, or an error.
@@ -212,6 +251,7 @@ pub(crate) fn decode_for(
             "tile ({ti},{tj}): header has {hm:?}, the run is {meta:?}"
         )));
     }
+    check_decoded(&r, &t)?;
     Ok(r)
 }
 

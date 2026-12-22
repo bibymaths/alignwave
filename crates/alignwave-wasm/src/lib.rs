@@ -29,6 +29,7 @@ mod job;
 mod msa;
 mod registry;
 mod tile;
+mod walk;
 
 pub use bundle::{build_bundle, bundle_file, open_bundle, render_plot};
 pub use job::{
@@ -37,6 +38,9 @@ pub use job::{
 };
 pub use msa::{msa_complete_merge, msa_finish, msa_next_merge, plan_msa};
 pub use tile::{decode_tile, encode_tile};
+pub use walk::{
+    mosaic_add, mosaic_begin, mosaic_missing, mosaic_values, traceback_begin, traceback_step,
+};
 
 use alignwave_core::{AwError, KernelKind};
 use wasm_bindgen::prelude::*;
@@ -69,9 +73,11 @@ pub fn free_job(handle: u32) -> Result<(), JsError> {
 }
 
 /// Read FASTA inputs: `files` is `Array<{name: string, bytes: Uint8Array}>`
-/// (plain or gzip, by magic bytes), as the CLI reads them. Ids are made
-/// unique within each file and then across files, with a warning per
-/// rename.
+/// (plain or gzip, by magic bytes), as the CLI reads them, for `kind`
+/// `"pairwise"` or `"msa"`. Ids are made unique within each file and, for
+/// `"msa"` only, then across files, with a `duplicate_id` warning per
+/// rename: as the CLI's `align` (whose run ids and file names use the
+/// per-file ids) and `msa` do.
 ///
 /// Returns `{records, warnings, alphabet}`: each record
 /// `{id, description, original_header, seq, source_file, length,
@@ -80,8 +86,17 @@ pub fn free_job(handle: u32) -> Result<(), JsError> {
 /// detected over every record. A file without records is an error naming
 /// it.
 #[wasm_bindgen]
-pub fn parse_inputs(files: JsValue) -> Result<JsValue, JsError> {
-    convert::parse_inputs(files).map_err(err)
+pub fn parse_inputs(files: JsValue, kind: &str) -> Result<JsValue, JsError> {
+    let across = match kind {
+        "pairwise" => false,
+        "msa" => true,
+        _ => {
+            return Err(err(AwError::InvalidInput(format!(
+                "parse_inputs kind '{kind}' (pairwise or msa)"
+            ))))
+        }
+    };
+    convert::parse_inputs(files, across).map_err(err)
 }
 
 /// [`alignwave_core::msa::library_memory_estimate`]: estimated peak bytes

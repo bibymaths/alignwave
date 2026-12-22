@@ -55,3 +55,38 @@ pub struct Warning {
     pub code: &'static str,
     pub message: String,
 }
+
+/// Every [`Warning::code`] alignwave emits: core's, plus `ignored_records`
+/// (the CLI's and the browser's input readers, for records beyond the two
+/// a pairwise run takes). Bindings that take warnings back from their host
+/// (the browser's bundle request) accept exactly these codes. A test
+/// checks that every `code: "..."` in core's sources is listed.
+pub const WARNING_CODES: &[&str] = &[
+    "invalid_utf8_header",
+    "lowercase",
+    "gap_in_input",
+    "unknown_residue",
+    "duplicate_id",
+    "ignored_records",
+    "gap_search",
+    "refine_no_improvement",
+    "anchored_alignment",
+    "anchoring_fallback",
+    "anchoring_unsupported_mode",
+    "seed_kmers_filtered",
+    "local_support_approx",
+    // Bundle writer notes (manifest only).
+    "dp_tiles_skipped_no_store",
+    "dp_heatmap_skipped_no_store",
+    "dp_heatmap_skipped_large",
+    "dp_heatmap_skipped_replay_mismatch",
+    "full_matrix_skipped",
+];
+
+impl Warning {
+    /// `code` as the `&'static str` of [`WARNING_CODES`], or `None` for a
+    /// code alignwave never emits.
+    pub fn known_code(code: &str) -> Option<&'static str> {
+        WARNING_CODES.iter().copied().find(|k| *k == code)
+    }
+}

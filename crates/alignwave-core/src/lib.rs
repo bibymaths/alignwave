@@ -28,17 +28,19 @@ pub use dp::{
     fill_tile, fill_tile_scalar, initial_left, initial_top, left_for, recompute_tile, run_forward,
     run_forward_masked, top_for, traceback, traceback_masked, Boundary, CellScorer,
     CheckpointStore, DirStore, DpProblem, ForwardSummary, FullMatrix, KernelKind, LcsScorer,
-    MemStore, Mode, Op, Path, ResidueScorer, TileCells, TileCoords, TileGrid, TileMask, TileResult,
-    NEG_INF,
+    MemStore, Mode, Op, Path, ResidueScorer, Resume, TileCells, TileCoords, TileGrid, TileMask,
+    TileResult, TracebackWalk, NEG_INF,
 };
-pub use error::{AwError, Result, Warning};
+pub use error::{AwError, Result, Warning, WARNING_CODES};
 pub use io::{make_ids_unique, parse_fasta, read_fasta, SeqRecord};
 pub use msa::{
     best_of, build_tree, distance_matrix, sp_score, Builder, MergeStep, Msa, Profile,
     ProfileScorer, Tree, TreeMethod, TreeNode, GAP_SLOT, PROFILE_SLOTS, STAGE_DISTANCES,
 };
 pub use progress::{NoProgress, ProgressEvent, ProgressSink};
-pub use scoring::{default_matrix, from_units, to_units, GapModel, SubstMatrix, SCALE};
+pub use scoring::{
+    default_matrix, from_units, to_units, GapModel, SubstMatrix, MAX_GAP_UNITS, SCALE,
+};
 
 /// Crate version, as recorded in result manifests.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

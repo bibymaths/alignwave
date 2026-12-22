@@ -197,88 +197,198 @@ pub fn traceback_masked(
     store: &dyn CheckpointStore,
     mask: Option<&TileMask>,
 ) -> Result<Path> {
-    check_summary_kernel(s.kernel)?;
-    let grid = s.grid;
-    check_scorer(p, grid)?;
-    if grid.tile == 0 {
-        return Err(AwError::InvalidInput("tile size must be >= 1".into()));
+    let mut walk = TracebackWalk::new(p, s, mask)?;
+    match walk.run(p, s, store, mask, false)? {
+        Resume::Done(path) => Ok(path),
+        Resume::Need(_) => unreachable!("run without precheck never asks for tiles"),
     }
-    check_mask(mask, grid)?;
-    let end = s.end;
-    if end.0 > grid.m || end.1 > grid.n {
-        return Err(AwError::InvalidInput(format!(
-            "end cell {end:?} outside the {}x{} DP",
-            grid.m, grid.n
-        )));
+}
+
+/// What [`TracebackWalk::resume`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resume {
+    /// The walk is about to enter a tile and the store lacks some of the
+    /// stored tiles it is recomputed from: these `(ti, tj)` (the tile above
+    /// or, below a skipped tile, the diagonal one, and the tile to the
+    /// left). Add them to the store and resume.
+    Need(Vec<(usize, usize)>),
+    /// The finished path, as [`traceback_masked`] gives it.
+    Done(Path),
+}
+
+/// [`traceback_masked`] as a resumable walk, for a caller whose tiles
+/// arrive asynchronously (the browser reads them from OPFS with promises):
+/// [`TracebackWalk::resume`] walks until it needs a tile the store does not
+/// hold ([`CheckpointStore::contains`]), returns [`Resume::Need`] with the
+/// walk's state kept, and continues from there on the next call. The path
+/// is exactly [`traceback_masked`]'s (it is the same walk; that function is
+/// this one run with a store that holds everything).
+pub struct TracebackWalk {
+    i: usize,
+    j: usize,
+    end: (usize, usize),
+    layer: Layer,
+    ops: Vec<Op>,
+    view: Option<TileView>,
+    done: bool,
+}
+
+/// The stored tiles that tile `(ti, tj)` is recomputed from (see
+/// [`super::top_for_masked`] / [`super::left_for_masked`]).
+pub fn tile_sources(mask: Option<&TileMask>, ti: usize, tj: usize) -> Vec<(usize, usize)> {
+    let computed = |a: usize, b: usize| mask.is_none_or(|mk| mk.computed(a, b));
+    let mut v = Vec::new();
+    if ti > 0 {
+        if computed(ti - 1, tj) {
+            v.push((ti - 1, tj));
+        } else if tj > 0 && computed(ti - 1, tj - 1) {
+            v.push((ti - 1, tj - 1));
+        }
     }
-    if let Some(mk) = mask {
-        check_reachable(p.mode, s, mk)?;
+    if tj > 0 && computed(ti, tj - 1) {
+        v.push((ti, tj - 1));
+    }
+    v
+}
+
+impl TracebackWalk {
+    /// Start the walk of `s` (checks and errors as [`traceback_masked`],
+    /// before any store access).
+    pub fn new(
+        p: &DpProblem,
+        s: &ForwardSummary,
+        mask: Option<&TileMask>,
+    ) -> Result<TracebackWalk> {
+        check_summary_kernel(s.kernel)?;
+        let grid = s.grid;
+        check_scorer(p, grid)?;
+        if grid.tile == 0 {
+            return Err(AwError::InvalidInput("tile size must be >= 1".into()));
+        }
+        check_mask(mask, grid)?;
+        let end = s.end;
+        if end.0 > grid.m || end.1 > grid.n {
+            return Err(AwError::InvalidInput(format!(
+                "end cell {end:?} outside the {}x{} DP",
+                grid.m, grid.n
+            )));
+        }
+        if let Some(mk) = mask {
+            check_reachable(p.mode, s, mk)?;
+        }
+        Ok(TracebackWalk {
+            i: end.0,
+            j: end.1,
+            end,
+            layer: Layer::H,
+            ops: Vec::new(),
+            view: None,
+            done: false,
+        })
     }
 
-    let (mut i, mut j) = end;
-    let mut layer = Layer::H;
-    let mut ops = Vec::new();
-    let mut srow = [0i32; 1];
-    // The only recomputed tile kept across iterations. Replacing it builds
-    // the new view first and then drops the old one, so at most two exist.
-    let mut view: Option<TileView> = None;
-    loop {
-        if i == 0 || j == 0 {
-            match p.mode {
-                Mode::Global | Mode::Lcs => {
-                    // Forced moves along row 0 / col 0 back to the corner.
-                    ops.extend(std::iter::repeat_n(Op::Up, i));
-                    ops.extend(std::iter::repeat_n(Op::Left, j));
-                    i = 0;
-                    j = 0;
-                }
-                Mode::Local | Mode::SemiGlobal => {}
-            }
-            break;
-        }
-        if !view.as_ref().is_some_and(|v| v.contains(i, j)) {
-            view = Some(TileView::load(p, s, store, mask, i, j)?);
-        }
-        let v = view.as_ref().expect("view loaded above");
-        let (hv, ev, fv) = v.at(i, j);
-        match layer {
-            Layer::H => {
-                if local_stop(p.mode, hv) {
-                    break;
-                }
-                p.scorer.fill_row(i - 1, j - 1, &mut srow);
-                let diag = sat_add(v.h(i - 1, j - 1), srow[0]);
-                let mv = h_move(p.mode, hv, diag, fv, ev, p.scorer.is_match(i - 1, j - 1));
-                match mv {
-                    Op::Diag => {
-                        ops.push(Op::Diag);
-                        i -= 1;
-                        j -= 1;
-                    }
-                    Op::Up => layer = Layer::F,
-                    Op::Left => layer = Layer::E,
-                }
-            }
-            Layer::F => {
-                ops.push(Op::Up);
-                if f_from_open(fv, v.h(i - 1, j), p.gaps) {
-                    layer = Layer::H;
-                }
-                i -= 1;
-            }
-            Layer::E => {
-                ops.push(Op::Left);
-                if e_from_open(ev, v.h(i, j - 1), p.gaps) {
-                    layer = Layer::H;
-                }
-                j -= 1;
-            }
-        }
+    /// Continue the walk with `store` (`p`, `s` and `mask` as given to
+    /// [`TracebackWalk::new`]). Errors as [`traceback_masked`];
+    /// `InvalidInput` after the walk is done.
+    pub fn resume(
+        &mut self,
+        p: &DpProblem,
+        s: &ForwardSummary,
+        store: &dyn CheckpointStore,
+        mask: Option<&TileMask>,
+    ) -> Result<Resume> {
+        self.run(p, s, store, mask, true)
     }
-    ops.reverse();
-    Ok(Path {
-        start: (i, j),
-        end,
-        ops,
-    })
+
+    fn run(
+        &mut self,
+        p: &DpProblem,
+        s: &ForwardSummary,
+        store: &dyn CheckpointStore,
+        mask: Option<&TileMask>,
+        precheck: bool,
+    ) -> Result<Resume> {
+        if self.done {
+            return Err(AwError::InvalidInput(
+                "the traceback is already done".into(),
+            ));
+        }
+        let mut srow = [0i32; 1];
+        loop {
+            let (i, j) = (self.i, self.j);
+            if i == 0 || j == 0 {
+                match p.mode {
+                    Mode::Global | Mode::Lcs => {
+                        // Forced moves along row 0 / col 0 back to the corner.
+                        self.ops.extend(std::iter::repeat_n(Op::Up, i));
+                        self.ops.extend(std::iter::repeat_n(Op::Left, j));
+                        self.i = 0;
+                        self.j = 0;
+                    }
+                    Mode::Local | Mode::SemiGlobal => {}
+                }
+                break;
+            }
+            // The only recomputed tile kept across iterations. Replacing it
+            // builds the new view first and then drops the old one, so at
+            // most two exist.
+            if !self.view.as_ref().is_some_and(|v| v.contains(i, j)) {
+                if precheck {
+                    let (ti, tj) = ((i - 1) / s.grid.tile, (j - 1) / s.grid.tile);
+                    let need: Vec<(usize, usize)> = tile_sources(mask, ti, tj)
+                        .into_iter()
+                        .filter(|&(a, b)| !store.contains(a, b))
+                        .collect();
+                    if !need.is_empty() {
+                        return Ok(Resume::Need(need));
+                    }
+                }
+                self.view = Some(TileView::load(p, s, store, mask, i, j)?);
+            }
+            let v = self.view.as_ref().expect("view loaded above");
+            let (hv, ev, fv) = v.at(i, j);
+            match self.layer {
+                Layer::H => {
+                    if local_stop(p.mode, hv) {
+                        break;
+                    }
+                    p.scorer.fill_row(i - 1, j - 1, &mut srow);
+                    let diag = sat_add(v.h(i - 1, j - 1), srow[0]);
+                    let mv = h_move(p.mode, hv, diag, fv, ev, p.scorer.is_match(i - 1, j - 1));
+                    match mv {
+                        Op::Diag => {
+                            self.ops.push(Op::Diag);
+                            self.i -= 1;
+                            self.j -= 1;
+                        }
+                        Op::Up => self.layer = Layer::F,
+                        Op::Left => self.layer = Layer::E,
+                    }
+                }
+                Layer::F => {
+                    self.ops.push(Op::Up);
+                    if f_from_open(fv, v.h(i - 1, j), p.gaps) {
+                        self.layer = Layer::H;
+                    }
+                    self.i -= 1;
+                }
+                Layer::E => {
+                    self.ops.push(Op::Left);
+                    if e_from_open(ev, v.h(i, j - 1), p.gaps) {
+                        self.layer = Layer::H;
+                    }
+                    self.j -= 1;
+                }
+            }
+        }
+        self.done = true;
+        self.view = None;
+        let mut ops = std::mem::take(&mut self.ops);
+        ops.reverse();
+        Ok(Resume::Done(Path {
+            start: (self.i, self.j),
+            end: self.end,
+            ops,
+        }))
+    }
 }

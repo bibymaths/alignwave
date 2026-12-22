@@ -11,8 +11,16 @@ runs in workers, and the module makes no network requests.
   `wasm32-unknown-unknown` with `-C target-feature=+simd128`, then runs
   `wasm-bindgen --target web --out-dir web/src/wasm` (the default `OUT_DIR`).
   It needs wasm-bindgen-cli at the `Cargo.lock` version of wasm-bindgen
-  (the script checks). wasm-pack is not used. wasm-opt is optional: when it
-  is on `PATH` the module is also optimised with `-O3`.
+  (the script checks). wasm-pack is not used. wasm-opt (binaryen) is
+  optional but recommended: when it is on `PATH` the module is also
+  optimised with `-O3`, otherwise the script warns. It prints the module's
+  size raw and gzipped; CI's wasm job installs binaryen and reports the size
+  in the job summary.
+- The workspace `[profile.release]` is `lto = "fat"`, `codegen-units = 1`,
+  `strip = true`. The wasm build overrides `strip` to `debuginfo`
+  (`CARGO_PROFILE_RELEASE_STRIP`): a full strip drops the `target_features`
+  section that wasm-bindgen reads to see simd128. wasm-bindgen removes the
+  name and producers sections instead.
 - Tests: `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner
   RUSTFLAGS="-C target-feature=+simd128" cargo test -p alignwave-wasm
   --target wasm32-unknown-unknown` runs `crates/alignwave-wasm/tests/web.rs`
@@ -39,7 +47,13 @@ means nothing in another. The orchestrator sends a job's **spec**
 
 Degraded mode (`file://`, no cross-origin isolation, no OPFS): one worker
 does everything, and tiles are kept in memory (a `Map` of `compute_tile`
-results that `fetch_tile` reads) with the size warning of spec §9.
+results) with the size warning of spec §9. This is the **memstore path**:
+the synchronous `traceback(job, fetch_tile)` and `render_plot("dp_heatmap",
+{job, fetch_tile})` read the `Map` from the callback. With OPFS, whose reads
+are promises, the orchestrator uses the **async path**:
+`traceback_begin` / `traceback_step` and `mosaic_begin` / `mosaic_add`
+(below), which ask for the tiles they need and are fed between awaits. Both
+paths give the same path and the same heatmap.
 
 ## Messages
 
@@ -77,8 +91,9 @@ from OPFS.
   (`msa_next_merge`'s `run_id`).
 - Each file is one tile in the **dpbin** format (`docs/formats.md`, the
   CLI's `.awdp` files): the bytes `encode_tile(job, ti, tj, result)` returns,
-  unchanged. `decode_tile(bytes)` reads them back; `traceback` and
-  `render_plot("dp_heatmap")` accept them directly from `fetch_tile`.
+  unchanged. `decode_tile(bytes)` reads them back; `traceback_step` and
+  `mosaic_add` take them as they are (as do `traceback` and
+  `render_plot("dp_heatmap")` from `fetch_tile`).
 - Export copies them into the bundle under `dp/<run>/t_<ti>_<tj>.awdp`
   (`build_bundle` with keys `tiles/<run_id>/t_<ti>_<tj>.bin`).
 
@@ -98,12 +113,38 @@ from OPFS.
    next wavefront needs them, post a `progress` advance after the wavefront.
 3. `forward_summary(job)` → `{score, end, kernel}` once every tile is
    recorded.
-4. `traceback(job, fetch_tile)`: `fetch_tile(ti, tj)` returns the tile's
-   OPFS bytes (`Uint8Array`) or `null`. It is called synchronously: read
-   OPFS with a `FileSystemSyncAccessHandle` in the orchestrator worker. The
+4. The traceback, with tiles read asynchronously from OPFS:
+
+   ```js
+   const tb = traceback_begin(job);
+   let tiles = [];
+   for (;;) {
+     const r = traceback_step(tb, tiles);        // walks until it needs a tile
+     if (r.done) { path = r.path; break; }      // {start, end, ops}; also kept in the job
+     tiles = await Promise.all(r.need.map(async ([ti, tj]) => ({
+       ti, tj, bytes: await readOpfs(`/${jobId}/${runId}/t_${ti}_${tj}.bin`),
+     })));
+   }
+   free_job(tb);
+   ```
+
+   Each step asks for at most the two stored neighbours of the
+   next tile the walk enters (above or, below a skipped tile, diagonal, and
+   left), never for a tile twice and never for a tile the band skips. The
    walk recomputes only the tiles on the path, so it reads a small part of
-   the store.
-5. `finish_pairwise(job)` → the result object plus a `result` handle (for
+   the store, and it keeps only the tiles it was handed (dropped at the
+   end). Memstore path: `traceback(job, fetch_tile)` with `fetch_tile(ti,
+   tj)` returning the `Map`'s result object (or dpbin bytes), or `null`;
+   called synchronously.
+5. The DP heatmap (optional, for the viewer): `mosaic_begin(job)`, then
+   `mosaic_add(mosaic, ti, tj, bytes)` for every computed tile in any order
+   (`mosaic_missing(mosaic)` lists those not yet added; only each tile's
+   LOD summary is kept), then `render_plot("dp_heatmap", {mosaic}, format)`
+   once the job is traced, or `mosaic_values(mosaic)` for the raw bins.
+   Bins of tiles the band skips are `NaN`; any other tile not added is an
+   error naming it. `free_job(mosaic)`. Memstore path:
+   `render_plot("dp_heatmap", {job, fetch_tile}, format)`.
+6. `finish_pairwise(job)` → the result object plus a `result` handle (for
    `build_bundle`, `render_plot`). `free_job(job)` when done.
 
 What the tile path does not cover, `align_pairwise(recA, recB, opts,
@@ -129,14 +170,20 @@ and one hit.
    computed_tiles}`. Drive its tiles exactly as in the pairwise flow
    (`init` the pool with `job_spec(job)`, the wavefronts through
    `compute_tile`, `record_tile`, OPFS under `/<job_id>/<run_id>/`, then
-   `traceback(job, fetch_tile)`). An `fft` merge computes only the tiles of
+   the `traceback_begin` / `traceback_step` loop, or `traceback` on the
+   memstore path). An `fft` merge computes only the tiles of
    its band: `wavefront` lists only those and `tile_deps` names the `diag`
    neighbour below a skipped tile. Then `msa_complete_merge(msa, builder,
    job)` records the path and score and builds the merged profile;
-   `free_job(job)`.
+   `free_job(job)`. A merge whose job cannot be set up goes back to its
+   builder (the call throws, the session stays usable); a job without a
+   path, or with one that does not span the merge, is refused and the merge
+   stays out.
 3. `msa_finish(msa, on_progress)`: the best builder by SP score, refinement
    (whole job, stage `msa.refine`), identity, consensus. Returns the result
-   object and a `result` handle. `free_job(msa)`.
+   object and a `result` handle. `free_job(msa)`. Once it gets past its
+   checks (every merge complete) the session is finished, also if
+   refinement fails.
 
 The result equals native `run_msa` for the same options: `plan_msa`,
 `msa_next_merge`/`msa_complete_merge` and `msa_finish` are core's
@@ -159,7 +206,7 @@ boundary values outside the DP range) never panics.
 |---|---|
 | `version()` | crate version |
 | `kernel_name()` | `"simd128"` (release build) or `"scalar"` |
-| `parse_inputs(files: [{name, bytes}])` | `{records, warnings, alphabet}` |
+| `parse_inputs(files: [{name, bytes}], kind)` | `{records, warnings, alphabet}`; `kind` `"pairwise"` (ids unique per file, as the CLI's `align`) or `"msa"` (also across files) |
 | `plan_pairwise(recA, recB, opts)` | job plan |
 | `job_spec(job)` / `job_from_spec(spec)` | spec / job plan in this worker |
 | `wavefront(job, d)` | `[[ti, tj], ...]` computed tiles of wavefront `d` |
@@ -168,7 +215,13 @@ boundary values outside the DP range) never panics.
 | `record_tile(job, ti, tj, result)` | — |
 | `forward_summary(job)` | `{score, score_units, end, kernel, computed_tiles}` |
 | `recompute_tile(job, ti, tj, top, left, diag)` | `{r0, r1, c0, c1, h, e, f}` |
-| `traceback(job, fetch_tile)` | `{start, end, ops}` |
+| `traceback(job, fetch_tile)` | `{start, end, ops}` (memstore path) |
+| `traceback_begin(job)` | traceback handle |
+| `traceback_step(tb, [{ti, tj, bytes}])` | `{done: false, need: [[ti, tj], ...]}` or `{done: true, path: {start, end, ops}}` |
+| `mosaic_begin(job)` | mosaic handle |
+| `mosaic_add(mosaic, ti, tj, bytes)` | — |
+| `mosaic_missing(mosaic)` | `[[ti, tj], ...]` |
+| `mosaic_values(mosaic)` | `{rows, cols, m, n, row_start, col_start, values: Float32Array}` |
 | `encode_tile(job, ti, tj, result)` / `decode_tile(bytes)` | dpbin bytes / tile object |
 | `finish_pairwise(job)` | pairwise result + `result` handle |
 | `align_pairwise(recA, recB, opts, on_progress)` | pairwise result + `result` handle |
@@ -184,7 +237,7 @@ boundary values outside the DP range) never panics.
 | `open_bundle(bytes)` | `{handle, manifest, files}` |
 | `bundle_file(handle, rel)` | entry bytes |
 | `render_plot(kind, data, format)` | PDF, SVG or PNG bytes |
-| `free_job(handle)` | frees any handle |
+| `free_job(handle)` | frees any handle (job, msa session, result, bundle, traceback, mosaic) |
 
 Options. Pairwise: `{mode, matrix?, alphabet?, gap_open?, gap_extend?,
 tile?, kernel?, anchoring?, local_hits?}` (defaults as the CLI's `align`).
@@ -194,9 +247,11 @@ kernel?, playback?}` (defaults as the CLI's `msa`). `matrix` is a built-in
 name or `{name, text}` with an NCBI matrix file's text.
 
 `build_bundle(request, files)`: `request = {results: [handle...],
-created_utc, command, png?, no_inputs?, bundle_name?, timings_ms?,
-input_warnings?}` (`created_utc` and `command` come from JS; the module
-never reads the clock); `files` maps `inputs/<name>`, `viewer.html` and
+created_utc, command, input_warnings, png?, no_inputs?, bundle_name?,
+timings_ms?}` (`created_utc` and `command` come from JS; the module never
+reads the clock). `input_warnings` is required: the `warnings` that
+`parse_inputs` returned (`[]` if none), so every input change reaches
+`manifest.json`; a code core never emits is refused; `files` maps `inputs/<name>`, `viewer.html` and
 `tiles/<run_id>/t_<ti>_<tj>.bin` to bytes. The bundle has the CLI's layout
 (core's `write_pairwise_bundle_pairs` / `write_msa_bundle` into the
 in-memory `BundleBuilder`).
@@ -204,7 +259,8 @@ in-memory `BundleBuilder`).
 `render_plot(kind, data, format)`: `kind` one of `identity_heatmap`,
 `dendrogram`, `conservation`, `gap_grid`, `builder_comparison`,
 `refine_trace` (`data = {result, title?}` with an MSA result handle) or
-`dp_heatmap` (`data = {job, fetch_tile, title?}` for a traced tile job);
+`dp_heatmap` (`data = {mosaic, title?}` with a filled mosaic of a traced
+job, or `data = {job, fetch_tile, title?}` on the memstore path);
 `format` `pdf`, `svg` or `png`.
 
 Callbacks (`fetch_tile`, `on_progress`) are called synchronously during the

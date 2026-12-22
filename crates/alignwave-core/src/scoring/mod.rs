@@ -5,7 +5,7 @@
 mod gaps;
 mod matrix;
 
-pub use gaps::GapModel;
+pub use gaps::{GapModel, MAX_GAP_UNITS};
 pub use matrix::SubstMatrix;
 
 use crate::{Alphabet, AwError, Result};

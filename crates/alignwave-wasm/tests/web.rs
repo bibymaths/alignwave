@@ -401,8 +401,24 @@ fn seqs_of(records: &Value) -> Vec<SeqRecord> {
 
 /// Drive a whole MSA through the tile API; returns `msa_finish`'s result.
 fn drive_msa(records: &Value, opts: &Value, events: Option<&Function>) -> JsValue {
+    drive_msa_full(records, opts, events, false).0
+}
+
+/// The dpbin tiles of one merge, by run id.
+type MergeTiles = Vec<(String, Vec<((u32, u32), Vec<u8>)>)>;
+
+/// [`drive_msa`], also returning every merge's dpbin tiles. With
+/// `resumable` each merge is traced with `traceback_begin` /
+/// `traceback_step` as well, which must give the sync path.
+fn drive_msa_full(
+    records: &Value,
+    opts: &Value,
+    events: Option<&Function>,
+    resumable: bool,
+) -> (JsValue, MergeTiles) {
     let plan = plan_msa(js(records.clone()), js(opts.clone()), events.cloned()).unwrap();
     let msa = num(&plan, "msa") as u32;
+    let mut kept = Vec::new();
     for b in Array::from(&get(&plan, "builders")).iter() {
         let name = get(&b, "name").as_string().unwrap();
         let mut k = 0;
@@ -415,7 +431,17 @@ fn drive_msa(records: &Value, opts: &Value, events: Option<&Function>) -> JsValu
             let job = num(&task, "job") as u32;
             let tiles = drive(job, num(&task, "wavefronts") as u32);
             let fetch = fetcher(job, &tiles, true);
-            traceback(job, as_fn(&fetch)).unwrap();
+            let sync = rs(&traceback(job, as_fn(&fetch)).unwrap());
+            if resumable {
+                assert_eq!(resume_trace(job, &tiles), sync, "{name} merge {k}");
+            }
+            let mut bins: Vec<((u32, u32), Vec<u8>)> = tiles
+                .borrow()
+                .iter()
+                .map(|(&(ti, tj), r)| ((ti, tj), encode_tile(job, ti, tj, r.clone()).unwrap()))
+                .collect();
+            bins.sort();
+            kept.push((get(&task, "run_id").as_string().unwrap(), bins));
             let done = msa_complete_merge(msa, &name, job).unwrap();
             assert_eq!(num(&done, "completed") as usize, k + 1);
             free_job(job).unwrap();
@@ -425,7 +451,72 @@ fn drive_msa(records: &Value, opts: &Value, events: Option<&Function>) -> JsValu
     }
     let r = msa_finish(msa, events.cloned()).unwrap();
     free_job(msa).unwrap();
-    r
+    (r, kept)
+}
+
+/// Trace `job` with `traceback_begin` / `traceback_step`, handing in the
+/// dpbin of exactly the tiles each step asks for; returns the path.
+fn resume_trace(job: u32, tiles: &Tiles) -> Value {
+    let h = traceback_begin(job).unwrap();
+    let mut given = std::collections::HashSet::new();
+    let mut batch = Array::new();
+    loop {
+        let out = traceback_step(h, batch.into()).unwrap();
+        if get(&out, "done").as_bool() == Some(true) {
+            let path = rs(&get(&out, "path"));
+            assert!(
+                traceback_step(h, Array::new().into()).is_err(),
+                "done twice"
+            );
+            free_job(h).unwrap();
+            return path;
+        }
+        batch = Array::new();
+        let need: Vec<[u32; 2]> = serde_json::from_value(rs(&get(&out, "need"))).unwrap();
+        assert!(!need.is_empty());
+        for [ti, tj] in need {
+            assert!(given.insert((ti, tj)), "asked twice for ({ti},{tj})");
+            let r = tiles.borrow()[&(ti, tj)].clone();
+            let o = js(json!({"ti": ti, "tj": tj}));
+            let bytes = Uint8Array::from(&encode_tile(job, ti, tj, r).unwrap()[..]);
+            Reflect::set(&o, &"bytes".into(), &bytes).unwrap();
+            batch.push(&o);
+        }
+    }
+}
+
+/// Three ~170-residue protein records: long enough that the FFT band
+/// (half-width max(50, len / 4)) leaves tiles out at tile 16.
+fn fft_records() -> Value {
+    let mut next = 12345u64;
+    let mut rnd = move || {
+        next = next
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (next >> 33) as usize
+    };
+    let aa = b"ARNDCQEGHILKMFPSTWYV";
+    let anc: Vec<u8> = (0..170).map(|_| aa[rnd() % 20]).collect();
+    let recs: Vec<Value> = (0..3)
+        .map(|k| {
+            let s: String = anc
+                .iter()
+                .map(|&c| {
+                    if rnd() % 7 == 0 {
+                        aa[rnd() % 20] as char
+                    } else {
+                        c as char
+                    }
+                })
+                .collect();
+            record(&format!("s{k}"), &s)
+        })
+        .collect();
+    Value::Array(recs)
+}
+
+fn fft_opts() -> Value {
+    json!({"gap_open": -6, "gap_extend": -1, "tile": 16, "builders": ["fft"], "refine_rounds": 0})
 }
 
 fn native_msa(records: &Value, f: impl FnOnce(&mut MsaOptions)) -> alignwave_core::msa::MsaResult {
@@ -508,34 +599,8 @@ fn stepwise_msa_equals_native_fixture_and_run_msa_for_every_builder() {
 
 #[test]
 fn stepwise_fft_banded_msa_skips_tiles_and_equals_run_msa() {
-    // Long enough that the band (half-width max(50, len / 4)) leaves tiles
-    // out at tile 16.
-    let mut next = 12345u64;
-    let mut rnd = move || {
-        next = next
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (next >> 33) as usize
-    };
-    let aa = b"ARNDCQEGHILKMFPSTWYV";
-    let anc: Vec<u8> = (0..170).map(|_| aa[rnd() % 20]).collect();
-    let recs: Vec<Value> = (0..3)
-        .map(|k| {
-            let s: String = anc
-                .iter()
-                .map(|&c| {
-                    if rnd() % 7 == 0 {
-                        aa[rnd() % 20] as char
-                    } else {
-                        c as char
-                    }
-                })
-                .collect();
-            record(&format!("s{k}"), &s)
-        })
-        .collect();
-    let records = Value::Array(recs);
-    let opts = json!({"gap_open": -6, "gap_extend": -1, "tile": 16, "builders": ["fft"], "refine_rounds": 0});
+    let records = fft_records();
+    let opts = fft_opts();
     let plan = plan_msa(js(records.clone()), js(opts.clone()), None).unwrap();
     let msa = num(&plan, "msa") as u32;
     let task = msa_next_merge(msa, "fft").unwrap();
@@ -545,7 +610,8 @@ fn stepwise_fft_banded_msa_skips_tiles_and_equals_run_msa() {
     free_job(num(&task, "job") as u32).unwrap();
     free_job(msa).unwrap();
 
-    let r = drive_msa(&records, &opts, None);
+    // Each merge traced both ways (resumable == sync), the MSA == native.
+    let (r, _) = drive_msa_full(&records, &opts, None, true);
     let native = native_msa(&records, |op| {
         op.gaps = Some(GapModel::new(-6.0, -1.0).unwrap());
         op.builders = vec![Builder::FftBanded];
@@ -669,14 +735,18 @@ fn parse_inputs_returns_records_warnings_and_alphabet() {
         Reflect::set(&o, &"bytes".into(), &Uint8Array::from(&bytes[..])).unwrap();
         files.push(&o);
     }
-    let out = parse_inputs(files.into()).unwrap();
+    let ids_of = |out: &JsValue| -> Vec<String> {
+        rs(&get(out, "records"))
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // msa: unique across files, as the CLI's msa.
+    let out = parse_inputs(files.clone().into(), "msa").unwrap();
     let recs = rs(&get(&out, "records"));
-    let ids: Vec<&str> = recs
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["id"].as_str().unwrap())
-        .collect();
+    let ids = ids_of(&out);
     assert_eq!(ids.len(), 3);
     assert_eq!(ids[0], "s1");
     assert!(
@@ -690,7 +760,42 @@ fn parse_inputs_returns_records_warnings_and_alphabet() {
         w.as_array().unwrap().len() >= 2,
         "renames and case folding: {w}"
     );
-    let e = parse_inputs(js(json!([{"name": "x.fa", "bytes": []}]))).unwrap_err();
+    // pairwise: unique per file only, as the CLI's align, so the run id of
+    // a.fasta's first record against b.fasta's is the CLI's.
+    let out = parse_inputs(files.into(), "pairwise").unwrap();
+    let ids = ids_of(&out);
+    assert_eq!(ids[0], "s1");
+    assert_ne!(ids[1], "s1");
+    assert_eq!(ids[2], "s1", "no cross-file rename for pairwise");
+    let recs = rs(&get(&out, "records"));
+    let plan = plan_pairwise(
+        js(recs[0].clone()),
+        js(recs[2].clone()),
+        js(json!({"mode": "global", "tile": 8})),
+    )
+    .unwrap();
+    let rec = |id: &str| SeqRecord {
+        id: id.into(),
+        description: String::new(),
+        original_header: id.into(),
+        seq: Vec::new(),
+        source_file: String::new(),
+    };
+    assert_eq!(
+        get(&plan, "run_id").as_string().unwrap(),
+        alignwave_core::align::pairwise_run_id(
+            alignwave_core::Mode::Global,
+            &rec("s1"),
+            &rec("s1")
+        )
+    );
+    assert_eq!(
+        get(&plan, "run_id").as_string().unwrap(),
+        "pair-global-s1-s1"
+    );
+    free_job(job_of(&plan)).unwrap();
+    assert!(parse_inputs(js(json!([])), "nonsense").is_err());
+    let e = parse_inputs(js(json!([{"name": "x.fa", "bytes": []}])), "msa").unwrap_err();
     assert!(err_text(e).contains("x.fa"));
 }
 
@@ -737,9 +842,12 @@ fn build_bundle_pairwise_has_the_cli_layout() {
         include_bytes!("data/small_a.fasta").as_slice(),
         include_bytes!("data/small_b.fasta").as_slice(),
     );
-    let parsed = parse_inputs(js(json!([
-        {"name": "small_a.fasta", "bytes": fa}, {"name": "small_b.fasta", "bytes": fb}
-    ])))
+    let parsed = parse_inputs(
+        js(json!([
+            {"name": "small_a.fasta", "bytes": fa}, {"name": "small_b.fasta", "bytes": fb}
+        ])),
+        "pairwise",
+    )
     .unwrap();
     let recs = rs(&get(&parsed, "records"));
     let plan = plan_pairwise(
@@ -815,8 +923,8 @@ fn build_bundle_msa_and_render_plots() {
     let case = &f["cases"][1];
     let r = drive_msa(&f["records"], &case["opts"], None);
     let res = num(&r, "result") as u32;
-    let req =
-        json!({"kind": "msa", "results": [res], "created_utc": "t", "command": "browser: msa"});
+    let req = json!({"kind": "msa", "results": [res], "created_utc": "t",
+                     "command": "browser: msa", "input_warnings": []});
     let zip = build_bundle(js(req), &files_map(&[])).unwrap();
     let ob = open_bundle(&zip).unwrap();
     let files: Vec<String> = serde_json::from_value(rs(&get(&ob, "files"))).unwrap();
@@ -854,4 +962,420 @@ fn build_bundle_msa_and_render_plots() {
     for x in [job, res, num(&ob, "handle") as u32] {
         free_job(x).unwrap();
     }
+}
+
+// ---------- the asynchronous traceback and mosaic ----------
+
+#[test]
+fn resumable_traceback_equals_sync_and_native() {
+    for mode in ["global", "local", "semiglobal", "lcs"] {
+        let f = fixture(mode);
+        let plan = plan_fixture(&f);
+        let job = job_of(&plan);
+        let tiles = drive(job, num(&plan, "wavefronts") as u32);
+        // Resumable first, on its own: it must set the job's path.
+        let path = resume_trace(job, &tiles);
+        assert_eq!(path, f["path"], "{mode}");
+        let r = finish_pairwise(job).unwrap();
+        assert_eq!(rs(&get(&r, "path")), f["path"], "{mode}");
+        let fetch = fetcher(job, &tiles, true);
+        assert_eq!(rs(&traceback(job, as_fn(&fetch)).unwrap()), path, "{mode}");
+        free_job(num(&r, "result") as u32).unwrap();
+        free_job(job).unwrap();
+    }
+    // (The banded FFT merge: stepwise_fft_banded_msa_skips_tiles_and_equals_run_msa.)
+}
+
+#[test]
+fn resumable_traceback_refuses_bad_tiles() {
+    let f = fixture("global");
+    let plan = plan_fixture(&f);
+    let job = job_of(&plan);
+    // Before the forward pass is complete: refused.
+    assert!(traceback_begin(job).is_err());
+    let tiles = drive(job, num(&plan, "wavefronts") as u32);
+    let h = traceback_begin(job).unwrap();
+    let item = |ti: u32, tj: u32, bytes: Vec<u8>| {
+        let o = js(json!({"ti": ti, "tj": tj}));
+        Reflect::set(&o, &"bytes".into(), &Uint8Array::from(&bytes[..])).unwrap();
+        Array::of1(&o)
+    };
+    let good = encode_tile(job, 0, 0, tiles.borrow()[&(0, 0)].clone()).unwrap();
+    // The bytes of (0,0) handed in as (1,1): refused, naming both.
+    let e = err_text(traceback_step(h, item(1, 1, good.clone()).into()).unwrap_err());
+    assert!(e.contains("expected"), "{e}");
+    assert!(traceback_step(h, item(0, 0, b"junk".to_vec()).into()).is_err());
+    assert!(traceback_step(h, item(99, 0, good).into()).is_err());
+    assert!(traceback_step(h, js(json!({"ti": 0}))).is_err());
+    // A job handle is not a traceback handle.
+    let e = err_text(traceback_step(job, Array::new().into()).unwrap_err());
+    assert!(e.contains("is a job, not a traceback"), "{e}");
+    // Still usable after the refusals.
+    assert_eq!(resume_trace(job, &tiles), f["path"]);
+    free_job(h).unwrap();
+    free_job(job).unwrap();
+}
+
+/// A tile result object as core's `TileResult`.
+fn tile_result(r: &JsValue) -> alignwave_core::TileResult {
+    let b = |k: &str| {
+        let v = i32s(&get(r, k));
+        let n = v.len() / 3;
+        alignwave_core::Boundary {
+            h: v[..n].to_vec(),
+            e: v[n..2 * n].to_vec(),
+            f: v[2 * n..].to_vec(),
+        }
+    };
+    let best: Vec<i64> = serde_json::from_value(rs(&get(r, "best"))).unwrap();
+    alignwave_core::TileResult {
+        bottom: b("bottom"),
+        right: b("right"),
+        best: (best[0] as i32, best[1] as usize, best[2] as usize),
+        lod: i32s(&get(r, "lod")),
+    }
+}
+
+/// Fill a mosaic of `job` with every tile (in reverse order) and check it
+/// against core's `lod_mosaic` over the same tiles, and its heatmap against
+/// the fetch_tile one.
+fn check_mosaic(job: u32, plan: &JsValue, tiles: &Tiles, mask: Option<alignwave_core::TileMask>) {
+    let g = get(plan, "grid");
+    let grid = alignwave_core::TileGrid {
+        m: num(&g, "m") as usize,
+        n: num(&g, "n") as usize,
+        tile: num(&g, "tile") as usize,
+    };
+    let mo = mosaic_begin(job).unwrap();
+    let mut keys: Vec<(u32, u32)> = tiles.borrow().keys().copied().collect();
+    keys.sort();
+    let missing: Vec<[u32; 2]> = serde_json::from_value(rs(&mosaic_missing(mo).unwrap())).unwrap();
+    assert_eq!(
+        missing,
+        keys.iter().map(|&(a, b)| [a, b]).collect::<Vec<_>>()
+    );
+    // A computed tile missing is an error naming it.
+    let e = err_text(mosaic_values(mo).unwrap_err());
+    assert!(
+        e.contains(&format!("tile ({},{})", keys[0].0, keys[0].1)),
+        "{e}"
+    );
+    let store = MemStore::new();
+    for &(ti, tj) in keys.iter().rev() {
+        let r = tiles.borrow()[&(ti, tj)].clone();
+        mosaic_add(mo, ti, tj, &encode_tile(job, ti, tj, r.clone()).unwrap()).unwrap();
+        store
+            .put(grid.coords(ti as usize, tj as usize), &tile_result(&r))
+            .unwrap();
+    }
+    assert_eq!(rs(&mosaic_missing(mo).unwrap()), json!([]));
+    let want = alignwave_core::plots::lod_mosaic(&store, grid, mask.as_ref()).unwrap();
+    let got = mosaic_values(mo).unwrap();
+    assert_eq!(num(&got, "rows") as usize, want.rows);
+    assert_eq!(num(&got, "cols") as usize, want.cols);
+    let starts = |k: &str| -> Vec<usize> { serde_json::from_value(rs(&get(&got, k))).unwrap() };
+    assert_eq!(starts("row_start"), want.row_start);
+    assert_eq!(starts("col_start"), want.col_start);
+    let vals = js_sys::Float32Array::from(get(&got, "values")).to_vec();
+    assert_eq!(vals.len(), want.values.len());
+    for (a, b) in vals.iter().zip(&want.values) {
+        assert!(
+            a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+            "{a} vs {b}"
+        );
+    }
+    if mask.is_some() {
+        assert!(vals.iter().any(|v| v.is_nan()), "skipped tiles are NaN");
+    }
+    // The heatmap from the mosaic equals the fetch_tile one.
+    let fetch = fetcher(job, tiles, true);
+    traceback(job, as_fn(&fetch)).unwrap();
+    let data = js(json!({"job": job}));
+    Reflect::set(&data, &"fetch_tile".into(), as_fn(&fetch)).unwrap();
+    let a = render_plot("dp_heatmap", data, "svg").unwrap();
+    let b = render_plot("dp_heatmap", js(json!({"mosaic": mo})), "svg").unwrap();
+    assert_eq!(a, b);
+    free_job(mo).unwrap();
+}
+
+#[test]
+fn mosaic_equals_native_lod_mosaic() {
+    // A full pairwise grid.
+    let f = fixture("local");
+    let plan = plan_fixture(&f);
+    let job = job_of(&plan);
+    let tiles = drive(job, num(&plan, "wavefronts") as u32);
+    // Before the traceback: rendering needs the path.
+    let mo = mosaic_begin(job).unwrap();
+    for (&(ti, tj), r) in tiles.borrow().iter() {
+        mosaic_add(mo, ti, tj, &encode_tile(job, ti, tj, r.clone()).unwrap()).unwrap();
+    }
+    let e = err_text(render_plot("dp_heatmap", js(json!({"mosaic": mo})), "svg").unwrap_err());
+    assert!(e.contains("no path"), "{e}");
+    assert!(mosaic_add(mo, 0, 0, b"junk").is_err());
+    free_job(mo).unwrap();
+    check_mosaic(job, &plan, &tiles, None);
+    free_job(job).unwrap();
+
+    // A banded FFT merge: skipped tiles are NaN, and adding one is refused.
+    let plan = plan_msa(js(fft_records()), js(fft_opts()), None).unwrap();
+    let msa = num(&plan, "msa") as u32;
+    let task = msa_next_merge(msa, "fft").unwrap();
+    let job = num(&task, "job") as u32;
+    let tiles = drive(job, num(&task, "wavefronts") as u32);
+    let g = get(&task, "grid");
+    let grid = alignwave_core::TileGrid {
+        m: num(&g, "m") as usize,
+        n: num(&g, "n") as usize,
+        tile: num(&g, "tile") as usize,
+    };
+    let band: [i64; 2] = serde_json::from_value(rs(&get(&task, "band"))).unwrap();
+    let mask = alignwave_core::TileMask::band(grid, band[0], band[1]);
+    let (ti, tj) = (0..grid.tiles_r())
+        .flat_map(|a| (0..grid.tiles_c()).map(move |b| (a, b)))
+        .find(|&(a, b)| !mask.computed(a, b))
+        .expect("the band skips a tile");
+    let mo = mosaic_begin(job).unwrap();
+    let any = tiles
+        .borrow()
+        .iter()
+        .next()
+        .map(|(k, r)| (*k, r.clone()))
+        .unwrap();
+    let bytes = encode_tile(job, any.0 .0, any.0 .1, any.1).unwrap();
+    let e = err_text(mosaic_add(mo, ti as u32, tj as u32, &bytes).unwrap_err());
+    assert!(e.contains("skipped"), "{e}");
+    free_job(mo).unwrap();
+    check_mosaic(job, &task, &tiles, Some(mask));
+    free_job(job).unwrap();
+    free_job(msa).unwrap();
+}
+
+// ---------- handles, boundaries, bundles ----------
+
+#[test]
+fn a_wrong_kind_of_handle_is_an_error_naming_both_kinds() {
+    let plan = plan_msa(js(fft_records()), js(fft_opts()), None).unwrap();
+    let msa = num(&plan, "msa") as u32;
+    let e = err_text(compute_tile(msa, 0, 0, None, None, None).unwrap_err());
+    assert!(e.contains("is a msa session, not a job"), "{e}");
+    let e = err_text(msa_next_merge(msa + 1000, "fft").unwrap_err());
+    assert!(e.contains("unknown or freed handle"), "{e}");
+    let e = err_text(mosaic_add(msa, 0, 0, b"").unwrap_err());
+    assert!(e.contains("not a mosaic"), "{e}");
+    free_job(msa).unwrap();
+    let e = err_text(compute_tile(msa, 0, 0, None, None, None).unwrap_err());
+    assert!(e.contains("unknown or freed handle"), "{e}");
+}
+
+#[test]
+fn the_diag_boundary_sets_the_corner_below_a_skipped_tile() {
+    let plan = plan_msa(js(fft_records()), js(fft_opts()), None).unwrap();
+    let msa = num(&plan, "msa") as u32;
+    let task = msa_next_merge(msa, "fft").unwrap();
+    let job = num(&task, "job") as u32;
+    let tiles = drive(job, num(&task, "wavefronts") as u32);
+    // A tile that takes a diag boundary (the tile above it is skipped).
+    let mut found = None;
+    let mut keys: Vec<(u32, u32)> = tiles.borrow().keys().copied().collect();
+    keys.sort();
+    for &(ti, tj) in &keys {
+        let d = tile_deps(job, ti, tj).unwrap();
+        if !get(&d, "diag").is_null() {
+            assert!(get(&d, "top").is_null());
+            found = Some((ti, tj, d));
+            break;
+        }
+    }
+    let (ti, tj, deps) = found.expect("some tile sits below a skipped one");
+    let at = |k: &str| -> Option<(u32, u32)> {
+        let v = get(&deps, k);
+        (!v.is_null()).then(|| {
+            let a: [u32; 2] = serde_json::from_value(rs(&v)).unwrap();
+            (a[0], a[1])
+        })
+    };
+    let right = |k: (u32, u32)| i32s(&get(&tiles.borrow()[&k], "right"));
+    let left = at("left").map(right);
+    let diag = right(at("diag").unwrap());
+    let want = tiles.borrow()[&(ti, tj)].clone();
+    let r = compute_tile(job, ti, tj, None, left.clone(), Some(diag.clone())).unwrap();
+    assert_eq!(i32s(&get(&r, "bottom")), i32s(&get(&want, "bottom")));
+    // The corner is the diag tile's last right cell (h layer at k - 1):
+    // changing it changes the tile.
+    let mut bent = diag.clone();
+    let k = bent.len() / 3;
+    bent[k - 1] += 40;
+    let r2 = compute_tile(job, ti, tj, None, left.clone(), Some(bent)).unwrap();
+    assert_ne!(
+        (i32s(&get(&r2, "bottom")), i32s(&get(&r2, "right"))),
+        (i32s(&get(&want, "bottom")), i32s(&get(&want, "right")))
+    );
+    // Leaving it out is an error (not a guess).
+    assert!(compute_tile(job, ti, tj, None, left, None).is_err());
+    free_job(job).unwrap();
+    free_job(msa).unwrap();
+}
+
+#[test]
+fn msa_bundle_with_merge_tiles_has_a_dp_heatmap_per_merge() {
+    let f = fixture("msa");
+    let case = &f["cases"][0];
+    let (r, kept) = drive_msa_full(&f["records"], &case["opts"], None, false);
+    let res = num(&r, "result") as u32;
+    let steps = rs(&get(&r, "steps"));
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let step_runs: Vec<String> = steps
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["run_id"].as_str().unwrap().to_string())
+        .collect();
+    for (run, bins) in &kept {
+        if !step_runs.contains(run) {
+            continue; // a builder that was not chosen
+        }
+        for ((ti, tj), b) in bins {
+            entries.push((format!("tiles/{run}/t_{ti}_{tj}.bin"), b.clone()));
+        }
+    }
+    assert!(!entries.is_empty());
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let req = json!({"kind": "msa", "results": [res], "created_utc": "t",
+                     "command": "browser: msa", "input_warnings": []});
+    let zip = build_bundle(js(req), &files_map(&refs)).unwrap();
+    let ob = open_bundle(&zip).unwrap();
+    let files: Vec<String> = serde_json::from_value(rs(&get(&ob, "files"))).unwrap();
+    for run in &step_runs {
+        let dir = run.replace(['/', ':'], "_");
+        for ext in ["svg", "pdf"] {
+            assert!(
+                files
+                    .iter()
+                    .any(|p| p.starts_with("plots/dp_heatmap_merge_")
+                        && p.contains(&dir)
+                        && p.ends_with(ext)),
+                "heatmap of {run} ({ext}) in {files:?}"
+            );
+        }
+        assert!(
+            files.iter().any(|p| p.starts_with(&format!("dp/{dir}/"))),
+            "tiles of {run}"
+        );
+    }
+    let man = rs(&get(&ob, "manifest"));
+    let codes: Vec<&str> = man["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["code"].as_str().unwrap())
+        .collect();
+    assert!(!codes.contains(&"dp_heatmap_skipped_no_store"), "{codes:?}");
+    free_job(res).unwrap();
+    free_job(num(&ob, "handle") as u32).unwrap();
+}
+
+#[test]
+fn every_parse_inputs_warning_reaches_the_manifest() {
+    let file = |name: &str, text: &str| {
+        let o = js(json!({ "name": name }));
+        Reflect::set(&o, &"bytes".into(), &Uint8Array::from(text.as_bytes())).unwrap();
+        o
+    };
+    let check = |man: &Value, parsed: &JsValue| {
+        let want = rs(&get(parsed, "warnings"));
+        assert!(want.as_array().unwrap().len() >= 2, "{want}");
+        let got = man["warnings"].as_array().unwrap();
+        for w in want.as_array().unwrap() {
+            assert!(
+                got.iter()
+                    .any(|g| g["code"] == w["code"] && g["message"] == w["message"]),
+                "{w} not in {got:?}"
+            );
+        }
+    };
+
+    // Pairwise.
+    let files = Array::of2(
+        &file("q.fasta", ">q1 x\nacgtacgtacgtnnacgt\n>q1\nACGT\n"),
+        &file("t.fasta", ">t1\nACGTACGGACGTTACGT\n"),
+    );
+    let parsed = parse_inputs(files.into(), "pairwise").unwrap();
+    let recs = rs(&get(&parsed, "records"));
+    let plan = plan_pairwise(
+        js(recs[0].clone()),
+        js(recs[2].clone()),
+        js(json!({"mode": "global", "tile": 8})),
+    )
+    .unwrap();
+    let job = job_of(&plan);
+    let tiles = drive(job, num(&plan, "wavefronts") as u32);
+    resume_trace(job, &tiles);
+    let r = finish_pairwise(job).unwrap();
+    let mut req = json!({"kind": "pairwise", "results": [num(&r, "result")],
+                         "created_utc": "t", "command": "browser: align"});
+    // input_warnings is required.
+    assert!(build_bundle(js(req.clone()), &files_map(&[])).is_err());
+    req["input_warnings"] = rs(&get(&parsed, "warnings"));
+    let zip = build_bundle(js(req.clone()), &files_map(&[])).unwrap();
+    let ob = open_bundle(&zip).unwrap();
+    check(&rs(&get(&ob, "manifest")), &parsed);
+    // A code core never emits is refused.
+    req["input_warnings"] = json!([{"code": "made_up", "message": "x"}]);
+    let e = err_text(build_bundle(js(req), &files_map(&[])).unwrap_err());
+    assert!(e.contains("made_up"), "{e}");
+    for h in [job, num(&r, "result") as u32, num(&ob, "handle") as u32] {
+        free_job(h).unwrap();
+    }
+
+    // MSA.
+    let files = Array::of2(
+        &file(
+            "a.fasta",
+            ">s1\nmktayiakqrqisfvk\n>s2\nMKTAYIAKQRQISFVKSHFSRQ\n",
+        ),
+        &file(
+            "b.fasta",
+            ">s1\nMKTAYIAKQRQLSFVKSHF\n>s3\nMKTAHIAKQRQISFVKSHFS\n",
+        ),
+    );
+    let parsed = parse_inputs(files.into(), "msa").unwrap();
+    let records = rs(&get(&parsed, "records"));
+    let r = drive_msa(
+        &records,
+        &json!({"gap_open": -6, "gap_extend": -1, "tile": 8, "builders": ["progressive"],
+                "refine_rounds": 0}),
+        None,
+    );
+    let res = num(&r, "result") as u32;
+    let req = json!({"kind": "msa", "results": [res], "created_utc": "t",
+                     "command": "browser: msa", "input_warnings": rs(&get(&parsed, "warnings"))});
+    let zip = build_bundle(js(req), &files_map(&[])).unwrap();
+    let ob = open_bundle(&zip).unwrap();
+    check(&rs(&get(&ob, "manifest")), &parsed);
+    free_job(res).unwrap();
+    free_job(num(&ob, "handle") as u32).unwrap();
+}
+
+#[test]
+fn a_merge_whose_path_is_refused_stays_out_and_the_session_continues() {
+    let f = fixture("msa");
+    let opts = &f["cases"][0]["opts"];
+    let plan = plan_msa(js(f["records"].clone()), js(opts.clone()), None).unwrap();
+    let msa = num(&plan, "msa") as u32;
+    let name = "progressive";
+    let task = msa_next_merge(msa, name).unwrap();
+    let job = num(&task, "job") as u32;
+    // Not traced: refused, the merge stays out.
+    let tiles = drive(job, num(&task, "wavefronts") as u32);
+    assert!(msa_complete_merge(msa, name, job).is_err());
+    assert!(msa_next_merge(msa, name).is_err(), "still out");
+    assert!(msa_finish(msa, None).is_err());
+    resume_trace(job, &tiles);
+    msa_complete_merge(msa, name, job).unwrap();
+    free_job(job).unwrap();
+    free_job(msa).unwrap();
 }

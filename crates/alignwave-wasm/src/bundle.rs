@@ -16,7 +16,7 @@ use alignwave_core::plots::{
     builder_comparison, conservation_track, dendrogram, dp_heatmap, gap_grid_surface,
     identity_heatmap, lod_mosaic, refine_trace, PlotFormat,
 };
-use alignwave_core::{from_units, AwError, CheckpointStore, MemStore, Mode, Result};
+use alignwave_core::{from_units, AwError, CheckpointStore, MemStore, Mode, Result, SeqRecord};
 use js_sys::{Function, Map};
 use serde::Deserialize;
 use serde_json::json;
@@ -45,7 +45,8 @@ struct BundleRequest {
     bundle_name: String,
     #[serde(default)]
     timings_ms: BTreeMap<String, u64>,
-    #[serde(default)]
+    /// Required (pass `[]` for none): the `parse_inputs` warnings of the
+    /// inputs, which must reach the manifest.
     input_warnings: Vec<WarningIn>,
 }
 
@@ -64,8 +65,10 @@ fn tile_key(k: &str) -> Option<(&str, usize, usize)> {
 /// (`docs/formats.md`).
 ///
 /// `request`: `{results: [handle, ...], created_utc, command, png?,
-/// no_inputs?, bundle_name?, timings_ms?: {stage: ms}, input_warnings?:
-/// [{code, message}]}`. `results` are handles from `finish_pairwise` /
+/// no_inputs?, bundle_name?, timings_ms?: {stage: ms}, input_warnings:
+/// [{code, message}]}`; `input_warnings` is required: the `warnings` that
+/// `parse_inputs` returned for these inputs (`[]` if none), each of them
+/// with one of core's codes. `results` are handles from `finish_pairwise` /
 /// `align_pairwise` (one or more pairwise results, consecutive results of
 /// the same pair grouped as the CLI's `--pair-all` does; the options of the
 /// first go to the manifest) or exactly one from `msa_finish`.
@@ -140,7 +143,7 @@ pub fn build_bundle(request: JsValue, files: &Map) -> JsResult<Vec<u8>> {
                 .input_warnings
                 .iter()
                 .map(WarningIn::to_warning)
-                .collect(),
+                .collect::<Result<Vec<_>>>()?,
             timings_ms: req.timings_ms,
             viewer_html: viewer,
             bundle_name: req.bundle_name,
@@ -209,35 +212,21 @@ pub fn build_bundle(request: JsValue, files: &Map) -> JsResult<Vec<u8>> {
                 write_msa_bundle(result, opts, &stores, &bo)?
             }
             ResultEntry::Pair { opts, .. } => {
-                let mut groups: Vec<(usize, Vec<alignwave_core::PairwiseResult>)> = Vec::new();
-                for (k, e) in entries.iter().enumerate() {
+                // Consecutive results of the same two records form one pair.
+                let mut groups: Vec<(&SeqRecord, &SeqRecord, Vec<alignwave_core::PairwiseResult>)> =
+                    Vec::new();
+                for e in &entries {
                     let ResultEntry::Pair { a, b, result, .. } = &**e else {
                         return Err(invalid("a bundle cannot mix pairwise and msa results"));
                     };
-                    let same = groups.last().is_some_and(|(g, _)| {
-                        let ResultEntry::Pair { a: ga, b: gb, .. } = &*entries[*g] else {
-                            unreachable!("groups hold pairwise entries")
-                        };
-                        ga == a && gb == b
-                    });
-                    if same {
-                        groups
-                            .last_mut()
-                            .expect("checked")
-                            .1
-                            .push((**result).clone());
-                    } else {
-                        groups.push((k, vec![(**result).clone()]));
+                    match groups.last_mut() {
+                        Some((ga, gb, rs)) if *ga == a && *gb == b => rs.push((**result).clone()),
+                        _ => groups.push((a, b, vec![(**result).clone()])),
                     }
                 }
                 let pairs: Vec<PairResults> = groups
                     .iter()
-                    .map(|(g, rs)| {
-                        let ResultEntry::Pair { a, b, .. } = &*entries[*g] else {
-                            unreachable!("groups hold pairwise entries")
-                        };
-                        PairResults { a, b, results: rs }
-                    })
+                    .map(|(a, b, rs)| PairResults { a, b, results: rs })
                     .collect();
                 write_pairwise_bundle_pairs(&pairs, opts, &stores, &bo)?
             }
@@ -291,9 +280,12 @@ fn format_of(s: &str) -> Result<PlotFormat> {
 /// - `identity_heatmap`, `dendrogram`, `conservation`, `gap_grid`,
 ///   `builder_comparison`, `refine_trace`: `{result, title?}` with an
 ///   `msa_finish` result handle (`gap_grid` needs a gap search);
-/// - `dp_heatmap`: `{job, fetch_tile, title?}` for a traced tile job; its
-///   LOD summaries are read through `fetch_tile(ti, tj)` as in
-///   `traceback`.
+/// - `dp_heatmap`: `{mosaic, title?}` with a [`crate::mosaic_begin`]
+///   handle whose tiles were added (the OPFS path), or `{job, fetch_tile,
+///   title?}`, the LOD summaries read synchronously through
+///   `fetch_tile(ti, tj)` as in `traceback` (the in-memory path). The job
+///   must be traced. Tiles the band skips are blank; any other missing
+///   tile is an error naming it.
 #[wasm_bindgen]
 pub fn render_plot(kind: &str, data: JsValue, format: &str) -> JsResult<Vec<u8>> {
     let run = || -> Result<Vec<u8>> {
@@ -302,28 +294,39 @@ pub fn render_plot(kind: &str, data: JsValue, format: &str) -> JsResult<Vec<u8>>
         let title = get(&data, "title").as_string();
         let t = |d: &str| title.clone().unwrap_or_else(|| d.to_string());
         let set = if kind == "dp_heatmap" {
-            let job = get(&data, "job")
-                .as_f64()
-                .ok_or_else(|| invalid("dp_heatmap needs {job, fetch_tile}"))?
-                as u32;
-            let fetch: Function = get(&data, "fetch_tile")
-                .dyn_into()
-                .map_err(|_| invalid("dp_heatmap needs a fetch_tile function"))?;
-            with_job(job, |j| {
+            let heat = |j: &crate::job::Job, mosaic: &alignwave_core::plots::LodMosaic| {
                 let path = j.path.as_ref().ok_or_else(|| {
-                    invalid(format!("job {job} has no path yet: run traceback first"))
+                    invalid(format!(
+                        "job of {} has no path yet: run the traceback first",
+                        j.run_id
+                    ))
                 })?;
-                let _guard = with_fetch(fetch);
-                let store = FetchStore::new(j.grid, j.meta());
-                let mosaic = lod_mosaic(&store as &dyn CheckpointStore, j.grid, j.mask.as_ref())?;
                 dp_heatmap(
-                    &mosaic,
+                    mosaic,
                     path,
                     j.mode,
                     &t(&format!("DP matrix ({})", j.run_id)),
                     &fmts,
                 )
-            })?
+            };
+            if let Some(h) = get(&data, "mosaic").as_f64() {
+                crate::walk::assemble(h as u32, heat)?
+            } else {
+                let job = get(&data, "job")
+                    .as_f64()
+                    .ok_or_else(|| invalid("dp_heatmap needs {mosaic} or {job, fetch_tile}"))?
+                    as u32;
+                let fetch: Function = get(&data, "fetch_tile")
+                    .dyn_into()
+                    .map_err(|_| invalid("dp_heatmap with {job} needs a fetch_tile function"))?;
+                with_job(job, |j| {
+                    let _guard = with_fetch(fetch);
+                    let store = FetchStore::new(j.grid, j.meta());
+                    let mosaic =
+                        lod_mosaic(&store as &dyn CheckpointStore, j.grid, j.mask.as_ref())?;
+                    heat(j, &mosaic)
+                })?
+            }
         } else {
             let h = get(&data, "result")
                 .as_f64()

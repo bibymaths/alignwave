@@ -309,6 +309,28 @@ pub struct MergeTask {
 }
 
 impl MergeTask {
+    /// `InvalidInput` unless `path` leads from `(0, 0)` to
+    /// `(a.len(), b.len())` with ops that fit those lengths (what
+    /// [`StepwiseBuild::complete`] requires).
+    pub fn check_path(&self, path: &Path) -> Result<()> {
+        let (la, lb) = (self.a.len(), self.b.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        for op in &path.ops {
+            match op {
+                Op::Diag => (i, j) = (i + 1, j + 1),
+                Op::Up => i += 1,
+                Op::Left => j += 1,
+            }
+        }
+        if path.start != (0, 0) || path.end != (la, lb) || (i, j) != (la, lb) {
+            return Err(AwError::InvalidInput(format!(
+                "merge {}: the path does not lead from (0, 0) to ({la}, {lb})",
+                self.index
+            )));
+        }
+        Ok(())
+    }
+
     /// The merge's tile grid at tile side `tile`: `a.len() x b.len()`.
     pub fn grid(&self, tile: usize) -> TileGrid {
         TileGrid {
@@ -466,6 +488,24 @@ impl StepwiseBuild {
         }))
     }
 
+    /// Give back `task` (the pending one) without completing it, as if
+    /// [`StepwiseBuild::next_task`] had not been called: for a caller whose
+    /// DP for it could not be set up. `InvalidInput` (and `task` dropped)
+    /// unless it is the pending task.
+    pub fn cancel(&mut self, task: MergeTask) -> Result<()> {
+        if !self.pending || task.index != self.steps.len() {
+            return Err(AwError::InvalidInput(format!(
+                "merge {} of {} is not the pending merge",
+                task.index,
+                self.builder.name()
+            )));
+        }
+        self.nodes[task.left] = Some((task.a, task.ta));
+        self.nodes[task.right] = Some((task.b, task.tb));
+        self.pending = false;
+        Ok(())
+    }
+
     /// Complete `task` (the last one [`StepwiseBuild::next_task`] gave)
     /// with its DP's path and internal score: records its [`MergeStep`]
     /// and merges the two MSAs along `path`.
@@ -473,7 +513,8 @@ impl StepwiseBuild {
     /// Errors (`InvalidInput`, the build is unchanged and `task` is
     /// dropped, so the build cannot continue): no task is pending, `task`
     /// is not the pending one, or `path` does not lead from `(0, 0)` to
-    /// `(a.len(), b.len())` with ops that fit those lengths.
+    /// `(a.len(), b.len())` with ops that fit those lengths (check that
+    /// first with [`MergeTask::check_path`] to keep the task).
     pub fn complete(&mut self, task: MergeTask, path: Path, score: i32) -> Result<()> {
         if !self.pending || task.index != self.steps.len() {
             return Err(AwError::InvalidInput(format!(
@@ -482,21 +523,8 @@ impl StepwiseBuild {
                 self.builder.name()
             )));
         }
+        task.check_path(&path)?;
         let (la, lb) = (task.a.len(), task.b.len());
-        let (mut i, mut j) = (0usize, 0usize);
-        for op in &path.ops {
-            match op {
-                Op::Diag => (i, j) = (i + 1, j + 1),
-                Op::Up => i += 1,
-                Op::Left => j += 1,
-            }
-        }
-        if path.start != (0, 0) || path.end != (la, lb) || (i, j) != (la, lb) {
-            return Err(AwError::InvalidInput(format!(
-                "merge {}: the path does not lead from (0, 0) to ({la}, {lb})",
-                task.index
-            )));
-        }
         let node = self.order[task.index];
         let merged = apply_path(&task.a, &task.b, &path);
         self.steps.push(MergeStep {

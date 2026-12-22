@@ -25,7 +25,7 @@ pub use kernel::{fill_tile, fill_tile_scalar, KernelKind};
 pub use mask::TileMask;
 pub use scorer::{CellScorer, LcsScorer, ResidueScorer};
 pub use store::{CheckpointStore, DirStore, MemStore};
-pub use traceback::{traceback, traceback_masked, Path};
+pub use traceback::{tile_sources, traceback, traceback_masked, Path, Resume, TracebackWalk};
 pub use types::{
     initial_left, initial_top, Boundary, Mode, Op, TileCells, TileCoords, TileResult, NEG_INF,
 };

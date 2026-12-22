@@ -159,3 +159,57 @@ fn gap_open_must_not_exceed_extend() {
     assert!(GapModel::new(0.0, 0.0).is_ok());
     assert!(GapModel::linear(-3.0).is_ok());
 }
+
+/// Every warning code core's sources emit (`code: "..."`) is in
+/// `WARNING_CODES`, and the list has no duplicates.
+#[test]
+fn warning_codes_list_every_code_core_emits() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                for part in text.split("code: \"").skip(1) {
+                    let code: String = part
+                        .chars()
+                        .take_while(|c| c.is_ascii_lowercase() || *c == '_' || c.is_ascii_digit())
+                        .collect();
+                    if part[code.len()..].starts_with('"') && !code.is_empty() {
+                        out.push(code);
+                    }
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut found,
+    );
+    assert!(found.len() >= 10, "{found:?}");
+    for c in &found {
+        assert!(
+            alignwave_core::WARNING_CODES.contains(&c.as_str()),
+            "{c} not in WARNING_CODES"
+        );
+    }
+    let mut all = alignwave_core::WARNING_CODES.to_vec();
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), alignwave_core::WARNING_CODES.len());
+    assert_eq!(
+        alignwave_core::Warning::known_code("lowercase"),
+        Some("lowercase")
+    );
+    assert_eq!(alignwave_core::Warning::known_code("nope"), None);
+}
+
+#[test]
+fn gap_magnitudes_are_capped_at_2_pow_20_units() {
+    let max = alignwave_core::MAX_GAP_UNITS as f64 / 4.0;
+    assert_eq!(GapModel::new(-max, -max).unwrap().open, -(1 << 20));
+    assert!(GapModel::new(-max - 0.25, -1.0).is_err());
+    assert!(GapModel::new(-1e9, -1e9).is_err());
+}

@@ -12,7 +12,7 @@ use alignwave_core::msa::{MergeScorer, MsaOptions, MsaResult, RowBonus};
 use alignwave_core::{
     align, from_units, traceback_masked, AnchorPolicy, Boundary, CellScorer, CheckpointStore,
     DpProblem, GapModel, KernelKind, MemStore, Mode, Msa, PairwiseOptions, PairwiseResult, Path,
-    Result, SeqRecord, TileCells, TileCoords, TileGrid, TileMask, TileResult,
+    Result, SeqRecord, TileCells, TileCoords, TileGrid, TileMask, TileResult, MAX_GAP_UNITS,
 };
 use js_sys::{Function, Int32Array, Object};
 use serde::{Deserialize, Serialize};
@@ -161,7 +161,7 @@ impl Job {
         }
     }
 
-    fn problem(&self) -> DpProblem<'_> {
+    pub(crate) fn problem(&self) -> DpProblem<'_> {
         DpProblem {
             mode: self.mode,
             gaps: self.gaps,
@@ -170,7 +170,7 @@ impl Job {
         }
     }
 
-    fn computed(&self, ti: usize, tj: usize) -> bool {
+    pub(crate) fn computed(&self, ti: usize, tj: usize) -> bool {
         self.mask.as_ref().is_none_or(|mk| mk.computed(ti, tj))
     }
 
@@ -312,7 +312,7 @@ fn register(j: Job) -> Result<JsValue> {
 
 fn pairwise_job(spec: JobSpec) -> Result<Job> {
     let JobSpec::Pairwise { a, b, opts } = &spec else {
-        unreachable!("pairwise_job takes a pairwise spec")
+        return Err(invalid("not a pairwise job spec"));
     };
     let (ra, rb) = (a.to_record(), b.to_record());
     let mut o = opts.to_options(&ra, &rb)?;
@@ -375,15 +375,17 @@ pub(crate) fn merge_job(spec: JobSpec) -> Result<Job> {
         bonus,
     } = &spec
     else {
-        unreachable!("merge_job takes a merge spec")
+        return Err(invalid("not a merge job spec"));
     };
     let m = matrix_from_spec(matrix)?;
     let g = GapModel {
         open: gaps.open,
         extend: gaps.extend,
     };
-    if g.open > 0 || g.extend > 0 || g.open > g.extend {
-        return Err(invalid("gap penalties must satisfy open <= extend <= 0"));
+    if g.open > 0 || g.extend > 0 || g.open > g.extend || g.open < -MAX_GAP_UNITS {
+        return Err(invalid(format!(
+            "gap penalties must satisfy -{MAX_GAP_UNITS} <= open <= extend <= 0 (quarter units)"
+        )));
     }
     let (a, b) = (a.to_msa(), b.to_msa());
     let scorer = MergeScorer::new(&a, &b, &m, g, bonus.clone())?;
@@ -699,7 +701,7 @@ fn finish_entry(entry: ResultEntry) -> Result<JsValue> {
     let h = registry::insert(Entry::Result(e.clone()));
     match &*e {
         ResultEntry::Pair { result, .. } => to_js(&pair_result_json(h, result)),
-        ResultEntry::Msa { .. } => unreachable!("pairwise entry"),
+        ResultEntry::Msa { .. } => Err(invalid("not a pairwise result")),
     }
 }
 

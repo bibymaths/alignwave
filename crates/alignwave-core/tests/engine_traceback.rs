@@ -494,3 +494,117 @@ fn unavailable_kernel_is_unsupported() {
         ));
     }
 }
+
+/// A store that copies tiles out of `full` only when the walk asks for them.
+struct Lazy<'a> {
+    full: &'a MemStore,
+    have: MemStore,
+}
+
+fn resumed(
+    p: &DpProblem,
+    sum: &ForwardSummary,
+    full: &MemStore,
+    mask: Option<&TileMask>,
+) -> (Path, usize) {
+    let lazy = Lazy {
+        full,
+        have: MemStore::new(),
+    };
+    let mut walk = TracebackWalk::new(p, sum, mask).unwrap();
+    let mut rounds = 0;
+    loop {
+        match walk.resume(p, sum, &lazy.have, mask).unwrap() {
+            Resume::Done(path) => {
+                assert!(walk.resume(p, sum, &lazy.have, mask).is_err());
+                return (path, rounds);
+            }
+            Resume::Need(need) => {
+                assert!(!need.is_empty());
+                rounds += 1;
+                for (ti, tj) in need {
+                    assert!(!lazy.have.contains(ti, tj), "asked twice for ({ti},{tj})");
+                    if let Some(mk) = mask {
+                        assert!(mk.computed(ti, tj), "asked for skipped ({ti},{tj})");
+                    }
+                    let t = sum.grid.coords(ti, tj);
+                    let r = TileResult {
+                        bottom: lazy.full.bottom(ti, tj).unwrap(),
+                        right: lazy.full.right(ti, tj).unwrap(),
+                        best: (0, 0, 0),
+                        lod: Vec::new(),
+                    };
+                    lazy.have.put(t, &r).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn resumable_walk_equals_traceback() {
+    let g = GapModel::new(-5.0, -1.0).unwrap();
+    let mat = matrix(true);
+    let (a, b) = (pseudo_seq(AA, 53, 11), pseudo_seq(AA, 47, 12));
+    let s = ResidueScorer::new(&a, &b, &mat);
+    let grid = TileGrid {
+        m: 53,
+        n: 47,
+        tile: 8,
+    };
+    for mode in [Mode::Global, Mode::Local, Mode::SemiGlobal] {
+        for mask in [None, Some(TileMask::band(grid, -12, 12))] {
+            let p = problem(mode, g, &s);
+            let full = MemStore::new();
+            let sum = run_forward_masked(&p, grid, &full, &NoProgress, mask.as_ref()).unwrap();
+            let want = traceback_masked(&p, &sum, &full, mask.as_ref()).unwrap();
+            let (got, rounds) = resumed(&p, &sum, &full, mask.as_ref());
+            assert_eq!(got, want, "{mode:?} banded={}", mask.is_some());
+            assert!(rounds > 0 || want.ops.is_empty());
+        }
+    }
+}
+
+/// Corrupt stored boundaries (NEG_INF where the forward pass stored finite
+/// values) can steer the walk into a skipped tile: that is a Store error,
+/// not a panic. LCS on all-mismatch sequences, band [-15, 0] on a 2x2 grid
+/// of 8-tiles: tile (0,1) is skipped. With the left boundary of (1,1) and
+/// the corner of its top set to NEG_INF, every cell of (1,1) is NEG_INF,
+/// Up wins the tie at (16,16) and the walk climbs into (0,1).
+#[test]
+fn corrupt_boundaries_entering_a_skipped_tile_are_a_store_error() {
+    let (a, b) = (vec![b'A'; 16], vec![b'C'; 16]);
+    let s = LcsScorer::new(&a, &b);
+    let grid = TileGrid {
+        m: 16,
+        n: 16,
+        tile: 8,
+    };
+    let mask = TileMask::band(grid, -15, 0);
+    assert!(!mask.computed(0, 1) && mask.computed(1, 0) && mask.computed(1, 1));
+    let p = problem(Mode::Lcs, LCS_GAPS, &s);
+    let full = MemStore::new();
+    let sum = run_forward_masked(&p, grid, &full, &NoProgress, Some(&mask)).unwrap();
+    traceback_masked(&p, &sum, &full, Some(&mask)).unwrap();
+
+    let bad = MemStore::new();
+    for (ti, tj) in [(0, 0), (1, 0), (1, 1)] {
+        let mut right = full.right(ti, tj).unwrap();
+        if tj == 0 {
+            right = Boundary::filled(right.len(), NEG_INF, NEG_INF, NEG_INF);
+        }
+        let r = TileResult {
+            bottom: full.bottom(ti, tj).unwrap(),
+            right,
+            best: (0, 0, 0),
+            lod: Vec::new(),
+        };
+        bad.put(grid.coords(ti, tj), &r).unwrap();
+    }
+    match traceback_masked(&p, &sum, &bad, Some(&mask)) {
+        Err(AwError::Store(msg)) => {
+            assert!(msg.contains("skipped tile (0,1)"), "{msg}")
+        }
+        other => panic!("expected Store error, got {other:?}"),
+    }
+}

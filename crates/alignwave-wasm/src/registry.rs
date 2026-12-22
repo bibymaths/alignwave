@@ -17,12 +17,15 @@ use alignwave_core::{AwError, Result};
 
 use crate::job::{Job, ResultEntry};
 use crate::msa::MsaSession;
+use crate::walk::{MosaicSession, WalkSession};
 
 pub(crate) enum Entry {
     Job(Rc<RefCell<Job>>),
     Msa(Rc<RefCell<MsaSession>>),
     Result(Rc<ResultEntry>),
     Bundle(Rc<Bundle>),
+    Walk(Rc<RefCell<WalkSession>>),
+    Mosaic(Rc<RefCell<MosaicSession>>),
 }
 
 impl Entry {
@@ -32,6 +35,8 @@ impl Entry {
             Entry::Msa(_) => "msa session",
             Entry::Result(_) => "result",
             Entry::Bundle(_) => "bundle",
+            Entry::Walk(_) => "traceback",
+            Entry::Mosaic(_) => "mosaic",
         }
     }
 }
@@ -126,6 +131,28 @@ pub(crate) fn bundle(h: u32) -> Result<Rc<Bundle>> {
             _ => None,
         },
         "bundle",
+    )
+}
+
+pub(crate) fn walk(h: u32) -> Result<Rc<RefCell<WalkSession>>> {
+    with(
+        h,
+        |e| match e {
+            Entry::Walk(w) => Some(w.clone()),
+            _ => None,
+        },
+        "traceback",
+    )
+}
+
+pub(crate) fn mosaic(h: u32) -> Result<Rc<RefCell<MosaicSession>>> {
+    with(
+        h,
+        |e| match e {
+            Entry::Mosaic(m) => Some(m.clone()),
+            _ => None,
+        },
+        "mosaic",
     )
 }
 

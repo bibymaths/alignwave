@@ -107,5 +107,20 @@ jobs:
         run: cargo test -p alignwave-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32)
         run: cargo clippy -p alignwave-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: Install binaryen (wasm-opt)
+        run: |
+          v=version_123
+          curl -sSfL -o "$RUNNER_TEMP/binaryen.tar.gz" \
+            "https://github.com/WebAssembly/binaryen/releases/download/$v/binaryen-$v-x86_64-linux.tar.gz"
+          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-$v/bin" >> "$GITHUB_PATH"
       - name: build the browser module
-        run: scripts/build-wasm.sh
+        run: |
+          wasm-opt --version
+          scripts/build-wasm.sh "$RUNNER_TEMP/wasm-out"
+      - name: module size
+        run: |
+          f="$RUNNER_TEMP/wasm-out/alignwave_wasm_bg.wasm"
+          raw=$(wc -c <"$f"); gz=$(gzip -9 -c "$f" | wc -c)
+          echo "alignwave_wasm_bg.wasm: $raw bytes, $gz gzipped"
+          echo "alignwave_wasm_bg.wasm: $raw bytes raw, $gz bytes gzip -9" >> "$GITHUB_STEP_SUMMARY"

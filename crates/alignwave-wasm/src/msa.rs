@@ -49,6 +49,13 @@ impl MsaSession {
     }
 }
 
+fn build_mut(builds: &mut [Option<StepwiseBuild>], k: usize) -> Result<&mut StepwiseBuild> {
+    builds
+        .get_mut(k)
+        .and_then(Option::as_mut)
+        .ok_or_else(|| invalid("this msa session is already finished"))
+}
+
 fn session(h: u32) -> Result<Rc<std::cell::RefCell<MsaSession>>> {
     registry::msa(h)
 }
@@ -134,8 +141,10 @@ pub fn plan_msa(
 /// as a new tile job, or `null` when the builder has merged everything.
 /// The job scores with native's profile scorer (plus the library bonus) and,
 /// for `fft`, computes only the tiles of the FFT band. Drive its tiles as
-/// for a pairwise job, run [`crate::traceback`], then
-/// [`msa_complete_merge`]. One merge per builder is out at a time; the
+/// for a pairwise job, trace it ([`crate::traceback_begin`] /
+/// [`crate::traceback_step`] or [`crate::traceback`]), then
+/// [`msa_complete_merge`]. If the job cannot be set up the merge goes back
+/// to the builder (the error is thrown and the session stays usable). One merge per builder is out at a time; the
 /// builders are independent and may interleave.
 ///
 /// Returns the job's plan (as `plan_pairwise`) plus `{index, left, right,
@@ -151,10 +160,12 @@ pub fn msa_next_merge(msa: u32, builder: &str) -> JsResult<JsValue> {
                 "a merge of {builder} is out; complete it first"
             )));
         }
-        let prep = s.prep.as_ref().expect("checked by build_index");
-        let (gaps, dp) = (prep.gaps, prep.dp);
+        let (gaps, dp) = match s.prep.as_ref() {
+            Some(p) => (p.gaps, p.dp),
+            None => return Err(invalid("this msa session is already finished")),
+        };
         let matrix = s.matrix.clone();
-        let sb = s.builds[k].as_mut().expect("builds stay until finish");
+        let sb = build_mut(&mut s.builds, k)?;
         let Some(task) = sb.next_task()? else {
             return Ok(JsValue::NULL);
         };
@@ -172,8 +183,15 @@ pub fn msa_next_merge(msa: u32, builder: &str) -> JsResult<JsValue> {
             band: task.band,
             bonus: task.bonus.clone(),
         };
-        let job = merge_job(spec)?;
-        let (h, mut v) = register_job(job)?;
+        // A merge whose job cannot be set up goes back to the build, so
+        // the session stays usable (the same error comes back on retry).
+        let (h, mut v) = match merge_job(spec).and_then(register_job) {
+            Ok(x) => x,
+            Err(e) => {
+                sb.cancel(task)?;
+                return Err(e);
+            }
+        };
         v["index"] = json!(task.index);
         v["left"] = json!(task.left);
         v["right"] = json!(task.right);
@@ -186,7 +204,9 @@ pub fn msa_next_merge(msa: u32, builder: &str) -> JsResult<JsValue> {
 
 /// Complete the merge of `builder` whose tile job is `job` (traced with
 /// [`crate::traceback`]): records its path and score and builds the merged
-/// profile. The job stays allocated; free it with `free_job`. Returns
+/// profile. A job without a path, or with a path that does not span the
+/// merge, is refused and the merge stays out. The job stays allocated;
+/// free it with `free_job`. Returns
 /// `{index, score, completed, merges}`.
 #[wasm_bindgen]
 pub fn msa_complete_merge(msa: u32, builder: &str, job: u32) -> JsResult<JsValue> {
@@ -210,9 +230,16 @@ pub fn msa_complete_merge(msa: u32, builder: &str, job: u32) -> JsResult<JsValue
             })?;
             Ok((sum.score, path))
         })?;
-        let (task, _) = s.pending[k].take().expect("matched above");
+        // Check the path while the task is still pending, so a bad path
+        // leaves the merge out (and the session usable).
+        if let Some((task, _)) = &s.pending[k] {
+            task.check_path(&path)?;
+        }
+        let Some((task, _)) = s.pending[k].take() else {
+            return Err(invalid(format!("no merge of {builder} is out")));
+        };
         let index = task.index;
-        let sb = s.builds[k].as_mut().expect("builds stay until finish");
+        let sb = build_mut(&mut s.builds, k)?;
         sb.complete(task, path, score)?;
         to_js(&json!({
             "index": index,
@@ -263,7 +290,9 @@ pub(crate) fn msa_result_json(h: u32, r: &MsaResult) -> Value {
 /// warnings, kernel}` (SP scores in quarter units, as native's
 /// `builder_scores` / `refine_trace`); `result` is a handle for
 /// [`crate::build_bundle`] and [`crate::render_plot`]. The session cannot
-/// be used afterwards (free it with `free_job`).
+/// be used afterwards, also when refinement or scoring fails (free it with
+/// `free_job`); calls before every merge is complete are refused and leave
+/// it as it was.
 #[wasm_bindgen]
 pub fn msa_finish(msa: u32, on_progress: Option<Function>) -> JsResult<JsValue> {
     let run = || -> Result<JsValue> {
@@ -288,16 +317,19 @@ pub fn msa_finish(msa: u32, on_progress: Option<Function>) -> JsResult<JsValue> 
                 sb.builder().name()
             )));
         }
-        let results = s
-            .builds
-            .iter_mut()
-            .map(|b| {
-                let sb = b.take().expect("builds stay until finish");
+        // Take the plan and every build together: from here the session is
+        // finished, whatever happens.
+        let (Some(prep), true) = (s.prep.take(), s.builds.iter().all(Option::is_some)) else {
+            return Err(invalid("this msa session is already finished"));
+        };
+        let results = std::mem::take(&mut s.builds)
+            .into_iter()
+            .flatten()
+            .map(|sb| {
                 let builder: Builder = sb.builder();
                 sb.finish().map(|(m, st)| (builder, m, st))
             })
             .collect::<Result<Vec<_>>>()?;
-        let prep = s.prep.take().expect("checked above");
         let _guard = with_progress(on_progress);
         let r = finish_msa(prep, results, &s.opts, &JsProgress)?;
         let opts = s.opts.clone();
@@ -306,10 +338,10 @@ pub fn msa_finish(msa: u32, on_progress: Option<Function>) -> JsResult<JsValue> 
             result: Box::new(r),
         });
         let h = registry::insert(Entry::Result(e.clone()));
-        let ResultEntry::Msa { result, .. } = &*e else {
-            unreachable!("msa entry")
-        };
-        to_js(&msa_result_json(h, result))
+        match &*e {
+            ResultEntry::Msa { result, .. } => to_js(&msa_result_json(h, result)),
+            ResultEntry::Pair { .. } => Err(invalid("not an msa result")),
+        }
     };
     run().map_err(err)
 }
