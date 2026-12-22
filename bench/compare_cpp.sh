@@ -15,7 +15,7 @@
 #                       (default: 300) is not repeated (the runs column
 #                       says how many runs a row has)
 #   --mem-cap G         address-space limit per run in GiB (ulimit -v;
-#                       default: 64), so a run cannot exhaust a shared host;
+#                       default: 128), so a run cannot exhaust a shared host;
 #                       a run that hits it fails and is recorded as failed
 #   --work DIR          scratch directory (default: target/bench-cpp)
 #   --quick             only the smallest pairwise and MSA case (to try the
@@ -57,7 +57,7 @@ msa_ref=main
 reps=3
 limit=1800
 once_above=300
-mem_cap=64
+mem_cap=128
 work="$root/target/bench-cpp"
 write=1
 quick=0
@@ -213,8 +213,8 @@ mkdir -p "$runs"
 declare -A timed_out=()
 skip() { [ -n "${timed_out["$1"]:-}" ]; }
 
-record() { # group case tool variant rep meas score extra
-  local st wall rss
+record() { # group case tool variant rep meas score extra stderr
+  local st wall rss extra="$8"
   read -r st wall rss <"$6"
   if [ "$st" = 124 ] || awk -v w="$wall" -v l="$once_above" 'BEGIN { exit !(w > l) }'; then
     timed_out["$2|$3|$4"]=1
@@ -222,7 +222,17 @@ record() { # group case tool variant rep meas score extra
   local status=ok
   [ "$st" = 0 ] || status="exit $st"
   [ "$st" = 124 ] && status="timeout"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$status" "$wall" "$rss" "$7" "$8" >>"$results"
+  # A run that gives no score is not a result, whatever its exit status
+  # (SequenceAligner prints "Error: std::bad_alloc" and exits 0).
+  if [ "$status" = ok ] && [ -z "$7" ]; then
+    status="no result"
+  fi
+  if [ "$status" != ok ]; then
+    local err
+    err=$(grep -i -m1 'error' "$9" 2>/dev/null | cut -c1-100 || true)
+    [ -n "$err" ] && extra="${extra:+$extra; }stderr: $err"
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$status" "$wall" "$rss" "$7" "$extra" >>"$results"
 }
 
 # Pairwise: query target alphabet
@@ -254,7 +264,7 @@ for p in "${pairs[@]}"; do
         else
           score=$(sed -n 's/.*"score":[[:space:]]*\(-\{0,1\}[0-9.]*\).*/\1/p' "$o.d/${mode}_stats.json" 2>/dev/null | head -1 || true)
         fi
-        record pairwise "$case_id" SequenceAligner "aligner --choice $choice" "$rep" "$o.meas" "${score:-}" ""
+        record pairwise "$case_id" SequenceAligner "aligner --choice $choice" "$rep" "$o.meas" "${score:-}" "" "$o.stderr"
         rm -rf "$o.d"
       fi
       variants=("default|" "--no-playback|--no-playback")
@@ -268,7 +278,7 @@ for p in "${pairs[@]}"; do
         # shellcheck disable=SC2086
         measure "$o" "$aw" align "$mode" "$q" "$t" -q $flags --bundle "$o.awb"
         score=$(sed -n 's/.* score \(-\{0,1\}[0-9.]*\) .*/\1/p' "$o.stdout" | head -1 || true)
-        record pairwise "$case_id" alignwave "align $mode${flags:+ $flags}" "$rep" "$o.meas" "${score:-}" ""
+        record pairwise "$case_id" alignwave "align $mode${flags:+ $flags}" "$rep" "$o.meas" "${score:-}" "" "$o.stderr"
         rm -f "$o.awb"
       done
     done
@@ -317,7 +327,7 @@ for s in "${msas[@]}"; do
         score=$("$sp" "$fa" "$matrix" "$ro" "$re" 2>>"$log" || true)
         extra=$(sed -n 's/.*GAP_OPEN=\([-0-9.]*\), GAP_EXTEND=\([-0-9.]*\).*/own gaps \1 \/ \2/p' "$o.stdout" | head -1 || true)
       fi
-      record msa "$name" SequenceMSAligner "msalign --mode $alpha" "$rep" "$o.meas" "$score" "$extra"
+      record msa "$name" SequenceMSAligner "msalign --mode $alpha" "$rep" "$o.meas" "$score" "$extra" "$o.stderr"
       rm -rf "$o.d"
     fi
     for v in "default|" "--no-playback|--no-playback"; do
@@ -333,7 +343,7 @@ for s in "${msas[@]}"; do
         score=$("$sp" "$o.fasta" "$matrix" "$ro" "$re" 2>>"$log" || true)
         extra=$(sed -n 's/.*gaps open \([-0-9.]*\) extend \([-0-9.]*\).*/own gaps \1 \/ \2/p' "$o.stdout" | head -1 || true)
       fi
-      record msa "$name" alignwave "msa${flags:+ $flags}" "$rep" "$o.meas" "$score" "$extra"
+      record msa "$name" alignwave "msa${flags:+ $flags}" "$rep" "$o.meas" "$score" "$extra" "$o.stderr"
       rm -f "$o.awb" "$o.fasta"
     done
   done
@@ -403,13 +413,20 @@ for group, title, scorecol in [("pairwise", "### Pairwise", "score"), ("msa", "#
         ok = [r for r in rs if r["status"] == "ok"]
         statuses = sorted({r["status"] for r in rs})
         status = "ok" if len(ok) == len(rs) else ", ".join(f"{s} ({sum(r['status'] == s for r in rs)}/{len(rs)})" for s in statuses)
-        wall = f"{statistics.median(float(r['wall_s']) for r in ok):.3f}" if ok else "–"
-        rss = fmt_rss(max(int(r["rss_kb"] or 0) for r in ok)) if ok else "–"
+        # Times and peaks of the successful runs; of the failed ones (until
+        # they failed) when none succeeded, in italics.
+        base = ok or rs
+        wall = f"{statistics.median(float(r['wall_s']) for r in base):.3f}"
+        rss = fmt_rss(max(int(r["rss_kb"] or 0) for r in base))
+        if not ok:
+            wall, rss = f"*{wall}*", f"*{rss}*"
         scores = sorted({r["score"] for r in ok if r["score"]})
         score = " / ".join(scores) if scores else "–"
-        extra = "; ".join(sorted({r["extra"] for r in ok if r["extra"]}))
+        extra = "; ".join(sorted({r["extra"] for r in rs if r["extra"]})).replace("|", "\\|")
         w(f"| {case} | {tool} | `{variant}` | {len(rs)} | {status} | {wall} | {rss} | {score} | {extra} |")
     w("")
+w("A status other than ok gives the time and peak memory of the failed runs, in italics, up to the point where they stopped.")
+w("")
 if notes:
     w("Notes from the run:")
     w("")
