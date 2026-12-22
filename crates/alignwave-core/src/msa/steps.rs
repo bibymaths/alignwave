@@ -1,7 +1,7 @@
 //! Builder ids, merge records and the choice between builder results.
 
 use super::{sp_score, Msa};
-use crate::{GapModel, SubstMatrix};
+use crate::{GapModel, Path, SubstMatrix};
 
 /// The three MSA builders (see [`super::build`]). The declaration order is
 /// the tie order of [`best_of`].
@@ -54,6 +54,14 @@ pub struct MergeStep {
     /// `"<builder name>-m<index>"`, e.g. `"progressive-m0"`: the id the
     /// merge's checkpoint store was requested with (with playback).
     pub run_id: String,
+    /// The merge's DP path as the traceback gave it: profile lattice
+    /// coordinates, `(0, 0)` to `(left_len, right_len)` (Global).
+    pub path: Path,
+    /// The diagonal band `(lo, hi)` on `j − i` of an FFT-banded merge
+    /// ([`super::fft_band`]; the DP computed the tiles of
+    /// [`crate::TileMask::band`]`(grid, lo, hi)`), `None` for an unbanded
+    /// merge.
+    pub band: Option<(i64, i64)>,
 }
 
 /// Run id of merge `index` of `builder`.

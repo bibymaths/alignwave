@@ -206,8 +206,10 @@ within a format version. Readers ignore unknown keys and reject another
 Bundle warnings, each with the `run_id` it is about:
 `dp_tiles_skipped_no_store` (a pairwise run, window or MSA merge without a
 checkpoint store: no `dp/<id>/` tiles), `full_matrix_skipped` (anchored, or
-more than 4 000 000 cells), `dp_heatmap_skipped_anchored`,
-`dp_heatmap_skipped_no_store` (no store and too large to recompute);
+more than 4 000 000 cells), `dp_heatmap_skipped_no_store` (a pairwise run
+with no store and too large to recompute, or an anchored run without any
+window store), `dp_heatmap_skipped_large` (an MSA merge with no store and
+more than 4 000 000 cells);
 `local_support_approx` comes from the support analysis.
 
 ### Paths
@@ -230,7 +232,8 @@ Display, `NaN` for undefined scores and `NA` for missing values.
 | `dp/<id>/t_<ti>_<tj>.awdp` | the run's dpbin tiles (and `dp/<window id>/` per window) when a store was kept | per merge step with a store (FFT-banded merges: only band tiles) |
 | `dp/<id>/h.tsv` | full H matrix (`write_full_matrix_tsv`) of a non-anchored run with `(m+1)(n+1) <= 4e6`, recomputed from its tiles, or for a run without a store from a forward pass into a `MemStore` | |
 | `dp/<id>/traceback.tsv` | traceback pointer matrix (`write_traceback_tsv`, below), same runs | |
-| `plots/dp_heatmap_<mode>_<id>.*` | per non-anchored result (its store, or the recomputed one when small) | none (merge paths are not kept) |
+| `plots/dp_heatmap_<mode>_<id>.*` | per result: its store, or the recomputed one when small; an anchored result gets one mosaic stitched from its window stores in global coordinates (`stitched_mosaic`, at most 512 x 512 bins, NaN outside the windows) with the anchors drawn as white diagonal segments under the path | |
+| `plots/dp_heatmap_merge_<id>.*` | | per merge step: its store, or for a merge of at most 4 000 000 cells without one a recompute into a `MemStore` (replayed from the recorded merge paths); FFT-banded merges' skipped tiles are NaN |
 | `plots/residue_support_<id>.*`, `substitution_heatmap_<id>.*` | per result | |
 | `plots/blocks_comparison.*`, `method_comparison.*` | all results | |
 | `plots/identity_heatmap.*`, `dendrogram.*`, `conservation.*`, `gap_grid.*` (grid search only), `builder_comparison.*`, `refine_trace.*` | | `msa_plots` |

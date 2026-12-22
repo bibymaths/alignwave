@@ -870,3 +870,35 @@ fn every_builder_aligns_two_identical_sequences_without_gaps() {
         assert_eq!(out.rows, vec![p.seq.clone(), p.seq.clone()], "{b:?}");
     }
 }
+
+// ---------- merge paths and bands (R69) ----------
+
+#[test]
+fn merge_steps_keep_their_path_and_band() {
+    let mut next = lcg(77);
+    let anc = random_seq(PROT, 260, &mut next);
+    let seqs: Vec<SeqRecord> = (0..4)
+        .map(|k| rec(&format!("s{k}"), &mutate(&anc[k * 5..], PROT, 7, &mut next)))
+        .collect();
+    let m = blosum();
+    for b in ALL {
+        for playback in [false, true] {
+            let (out, steps) = run(b, &seqs, &m, gaps(), playback);
+            assert_eq!(steps.len(), seqs.len() - 1);
+            for s in &steps {
+                assert_eq!(s.path.start, (0, 0), "{b:?}");
+                assert_eq!(s.path.end, (s.left_len, s.right_len), "{b:?}");
+                match (b, s.band) {
+                    (Builder::FftBanded, Some((lo, hi))) => {
+                        let end = s.right_len as i64 - s.left_len as i64;
+                        assert!(lo <= 0 && 0 <= hi && lo <= end && end <= hi);
+                    }
+                    (Builder::FftBanded, None) => panic!("FFT merge without band"),
+                    (_, band) => assert_eq!(band, None, "{b:?}"),
+                }
+            }
+            // The last merge's path spans the final MSA's columns.
+            assert_eq!(steps.last().unwrap().path.ops.len(), out.len(), "{b:?}");
+        }
+    }
+}

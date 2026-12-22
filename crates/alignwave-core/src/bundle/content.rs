@@ -19,7 +19,8 @@ use crate::analysis::{
 };
 use crate::dp::{
     assemble_h, run_forward, traceback_chars, CellScorer, CheckpointStore, DirStore, DpProblem,
-    ForwardSummary, LcsScorer, MemStore, Mode, ResidueScorer, TileGrid, FULL_MATRIX_MAX_CELLS,
+    ForwardSummary, LcsScorer, MemStore, Mode, ResidueScorer, TileGrid, TileMask,
+    FULL_MATRIX_MAX_CELLS,
 };
 use crate::io::dpbin::TileMeta;
 use crate::io::{
@@ -27,10 +28,11 @@ use crate::io::{
     write_pair_stats_json, write_stockholm, write_submission_xml, write_traceback_tsv,
     write_tsv_matrix, SubmissionInfo,
 };
-use crate::msa::{MsaOptions, MsaResult, TreeMethod};
+use crate::msa::{replay_merges, MergeStep, MsaDp, MsaOptions, MsaResult, TreeMethod};
 use crate::plots::{
-    blocks_comparison, dp_heatmap, lod_mosaic, method_comparison, msa_plots, residue_support_panel,
-    substitution_heatmap, PlotFormat, PlotSet,
+    anchor_segments, blocks_comparison, dp_heatmap, dp_heatmap_anchored, lod_mosaic,
+    method_comparison, msa_plots, residue_support_panel, stitched_mosaic, substitution_heatmap,
+    LodMosaic, PlotFormat, PlotSet,
 };
 use crate::{from_units, Alphabet, AnchorPolicy, AwError, NoProgress, Result, SeqRecord, SCALE};
 
@@ -291,9 +293,12 @@ fn support_tsv(rows: &[SupportRow]) -> Vec<u8> {
 ///   with the result's mode, gaps and kernel. Otherwise warning
 ///   `full_matrix_skipped`.
 /// - Per result, `<id>` as suffix: `plots/dp_heatmap_<mode>_<id>.*`
-///   ([`lod_mosaic`] + [`dp_heatmap`], from the same store; anchored
-///   results get warning `dp_heatmap_skipped_anchored`, results with no
-///   store that are too large to recompute `dp_heatmap_skipped_no_store`),
+///   ([`lod_mosaic`] + [`dp_heatmap`], from the same store; for an
+///   anchored result [`stitched_mosaic`] of its windows' stores +
+///   [`dp_heatmap_anchored`] with the [`anchor_segments`], windows without
+///   a store left blank; results with no store that are too large to
+///   recompute, and anchored results without any window store, get
+///   `dp_heatmap_skipped_no_store`),
 ///   `plots/residue_support_<id>.*` and `plots/substitution_heatmap_<id>.*`.
 ///   Over all results: `plots/blocks_comparison.*` and
 ///   `plots/method_comparison.*`. PDF and SVG, plus PNG with `bo.png`.
@@ -499,11 +504,36 @@ pub fn write_pairwise_bundle(
         }
 
         match store {
-            _ if anchored => f.warn(
-                "dp_heatmap_skipped_anchored",
-                format!("{id}: anchored alignment has one tile grid per window; no DP heatmap"),
-                Some(id),
-            ),
+            _ if anchored => {
+                let opened: Vec<Option<Opened>> = r
+                    .windows
+                    .iter()
+                    .map(|w| stores.get(&w.run_id).map(open_store).transpose())
+                    .collect::<Result<_>>()?;
+                if opened.iter().all(Option::is_none) {
+                    f.warn(
+                        "dp_heatmap_skipped_no_store",
+                        format!("{id}: anchored alignment without window stores; no DP heatmap"),
+                        Some(id),
+                    );
+                } else {
+                    let refs: Vec<Option<&dyn CheckpointStore>> =
+                        opened.iter().map(|o| o.as_ref().map(Opened::get)).collect();
+                    let mosaic = stitched_mosaic(m, n, &r.windows, &refs)?;
+                    let anchors = anchor_segments(&r.path, &r.windows);
+                    f.plots(suffixed(
+                        dp_heatmap_anchored(
+                            &mosaic,
+                            &r.path,
+                            &anchors,
+                            r.mode,
+                            &format!("DP matrix ({id})"),
+                            &fmts,
+                        )?,
+                        &dir,
+                    ))?;
+                }
+            }
             None => f.warn(
                 "dp_heatmap_skipped_no_store",
                 format!("{id}: no checkpoint store and too large to recompute; no DP heatmap"),
@@ -628,6 +658,101 @@ pub fn write_pairwise_bundle(
     Ok(contents(f, man, bo))
 }
 
+/// The per-merge DP heatmaps of an MSA bundle (see [`write_msa_bundle`]).
+fn merge_heatmaps(
+    f: &mut Files,
+    r: &MsaResult,
+    opts: &MsaOptions,
+    stores: &RunStores,
+    fmts: &[PlotFormat],
+) -> Result<()> {
+    let grid_of = |s: &MergeStep| TileGrid {
+        m: s.left_len,
+        n: s.right_len,
+        tile: opts.tile,
+    };
+    let small = |s: &MergeStep| {
+        (s.left_len + 1)
+            .checked_mul(s.right_len + 1)
+            .is_some_and(|c| c <= FULL_MATRIX_MAX_CELLS)
+    };
+    let mut mosaics: BTreeMap<usize, LodMosaic> = BTreeMap::new();
+    for s in &r.steps {
+        if let Some(st) = stores.get(&s.run_id) {
+            let o = open_store(st)?;
+            let grid = grid_of(s);
+            let mask = s.band.map(|(lo, hi)| TileMask::band(grid, lo, hi));
+            mosaics.insert(s.index, lod_mosaic(o.get(), grid, mask.as_ref())?);
+        }
+    }
+    let want = |s: &MergeStep| stores.get(&s.run_id).is_none() && small(s);
+    if r.steps.iter().any(want) {
+        let seqs: Vec<SeqRecord> = (0..r.msa.nseq())
+            .map(|k| SeqRecord {
+                id: r.msa.ids[k].clone(),
+                description: String::new(),
+                original_header: r.msa.ids[k].clone(),
+                seq: r.msa.ungapped(k),
+                source_file: String::new(),
+            })
+            .collect();
+        let dp = MsaDp {
+            tile: opts.tile,
+            kernel: r.kernel,
+        };
+        replay_merges(
+            r.chosen,
+            &seqs,
+            &r.tree,
+            &opts.matrix,
+            r.gaps,
+            dp,
+            &r.steps,
+            &want,
+            &mut |s, st, mask| {
+                mosaics.insert(s.index, lod_mosaic(st, grid_of(s), mask)?);
+                Ok(())
+            },
+        )?;
+    }
+    for s in &r.steps {
+        let dir = run_dir(&s.run_id);
+        let Some(mo) = mosaics.get(&s.index) else {
+            f.warn(
+                "dp_heatmap_skipped_large",
+                format!(
+                    "{}: no checkpoint store and the {} x {} merge exceeds the \
+                     {FULL_MATRIX_MAX_CELLS}-cell recompute limit; no DP heatmap",
+                    s.run_id,
+                    s.left_len + 1,
+                    s.right_len + 1
+                ),
+                Some(&s.run_id),
+            );
+            continue;
+        };
+        let set = dp_heatmap(
+            mo,
+            &s.path,
+            Mode::Global,
+            &format!("DP matrix (merge {})", s.run_id),
+            fmts,
+        )?;
+        let prefix = format!("plots/dp_heatmap_{}", Mode::Global.name());
+        f.plots(PlotSet {
+            files: set
+                .files
+                .into_iter()
+                .map(|(p, b)| {
+                    let ext = p.strip_prefix(&prefix).unwrap_or(&p).to_string();
+                    (format!("plots/dp_heatmap_merge_{dir}{ext}"), b)
+                })
+                .collect(),
+        })?;
+    }
+    Ok(())
+}
+
 /// Assemble the bundle of an MSA run. Writes nothing (see
 /// [`write_pairwise_bundle`]).
 ///
@@ -646,9 +771,15 @@ pub fn write_pairwise_bundle(
 ///   `matrices/distances.tsv`.
 /// - `dp/<step id>/t_<ti>_<tj>.awdp` for every merge with a store (an
 ///   FFT-banded merge has only its band's tiles).
-/// - `plots/`: [`msa_plots`] (PDF and SVG, plus PNG with `bo.png`). No DP
-///   heatmap: `plots/dp_heatmap_global` would be one file for all merges,
-///   and a merge's path is not part of [`MsaResult`].
+/// - `plots/`: [`msa_plots`] (PDF and SVG, plus PNG with `bo.png`), and
+///   one DP heatmap per merge step, `plots/dp_heatmap_merge_<id>.*`
+///   ([`lod_mosaic`] with the merge's band mask, so tiles a banded merge
+///   skipped are NaN, + [`dp_heatmap`] with [`crate::MergeStep::path`]).
+///   Tiles come from the step's store when `stores` has one; otherwise a
+///   merge of `(m + 1)(n + 1) <= 4e6` cells is recomputed into a
+///   [`MemStore`] (the chosen builder's merges replayed from the input
+///   sequences, the tree and the recorded paths); a larger merge gets
+///   warning `dp_heatmap_skipped_large` with its run id.
 /// - `report/consensus.fasta`, `report/conservation.tsv`,
 ///   `report/builder_scores.tsv`, `report/refine_trace.tsv`,
 ///   `report/merge_steps.tsv`, `report/gap_grid.tsv` (when the grid search
@@ -728,7 +859,9 @@ pub fn write_msa_bundle(
         write_tsv_matrix(&msa.ids, &r.distances, w)
     })?;
 
-    f.plots(msa_plots(r, &formats(bo.png))?)?;
+    let fmts = formats(bo.png);
+    f.plots(msa_plots(r, &fmts)?)?;
+    merge_heatmaps(&mut f, r, opts, stores, &fmts)?;
 
     let mut cons = b">consensus\n".to_vec();
     cons.extend_from_slice(&r.consensus);

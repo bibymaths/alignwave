@@ -32,6 +32,10 @@ pub const MISSING: &str = "#d9d9d9";
 /// vermilion.
 pub const OVERLAY: &str = OKABE_ITO[6];
 
+/// Colour of the anchor segments of an anchored DP heatmap, drawn under
+/// the path: white.
+pub const ANCHOR: &str = "#ffffff";
+
 /// Text and axis colour.
 pub const INK: &str = "#222222";
 

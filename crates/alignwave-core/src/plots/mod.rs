@@ -10,6 +10,7 @@
 //! | function | `<name>` | data | drawn by |
 //! |---|---|---|---|
 //! | [`dp_heatmap`] | `dp_heatmap_<mode>` (`global`, `local`, `semiglobal`, `lcs`) | [`LodMosaic`] + DP [`Path`](crate::dp::Path) + [`Mode`](crate::Mode) | direct SVG |
+//! | [`dp_heatmap_anchored`] | `dp_heatmap_<mode>` | [`stitched_mosaic`] + path + [`anchor_segments`] | direct SVG |
 //! | [`residue_support_panel`] | `residue_support` | `&[SupportRow]` | charton (two panels) |
 //! | [`blocks_comparison`] | `blocks_comparison` | `&[(&str, &[Block])]` | charton |
 //! | [`method_comparison`] | `method_comparison` | [`crate::compare_methods`] rows | charton |
@@ -117,7 +118,10 @@ use std::sync::{Arc, OnceLock};
 use charton::prelude::*;
 use resvg::usvg;
 
-pub use self::dp::{dp_heatmap, lod_mosaic, LodMosaic, HEATMAP_MAX_BINS};
+pub use self::dp::{
+    anchor_segments, dp_heatmap, dp_heatmap_anchored, lod_mosaic, stitched_mosaic, LodMosaic,
+    HEATMAP_MAX_BINS,
+};
 pub use self::msa::{
     builder_comparison, conservation_track, dendrogram, gap_grid_surface, identity_heatmap,
     identity_order, msa_plots, refine_trace, IDENTITY_CELLS_MAX_SEQS,

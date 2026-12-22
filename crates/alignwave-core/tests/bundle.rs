@@ -16,6 +16,9 @@ use alignwave_core::bundle::{
 };
 use alignwave_core::io::TileMeta;
 use alignwave_core::msa::{run_msa, Builder, MsaOptions};
+use alignwave_core::plots::{
+    anchor_segments, dp_heatmap_anchored, stitched_mosaic, style, HEATMAP_MAX_BINS,
+};
 use alignwave_core::*;
 use sha2::{Digest, Sha256};
 
@@ -444,7 +447,7 @@ fn no_inputs_omits_inputs_but_keeps_hashes() {
 }
 
 #[test]
-fn anchored_and_storeless_runs_skip_heatmap_and_matrix_with_warnings() {
+fn anchored_and_storeless_runs_bundle_with_warnings() {
     let (a, b) = (rec("seqA", A), rec("seqB", B));
     let mut opts = PairwiseOptions::defaults(Alphabet::Dna, Mode::Global);
     opts.tile = 8;
@@ -478,21 +481,9 @@ fn anchored_and_storeless_runs_skip_heatmap_and_matrix_with_warnings() {
     assert!(!w.iter().any(|w| w.code == "full_matrix_skipped"), "{w:?}");
     assert!(bd.store(id).is_err(), "no tiles: store is an error");
 
-    // An anchored result (forced, with playback): windows, no heatmap.
-    let mut fo = opts.clone();
-    fo.playback = true;
-    fo.anchoring = AnchorPolicy::Force;
-    let long_a: Vec<u8> = A.iter().cycle().take(400).copied().collect();
-    let mut long_b = long_a.clone();
-    long_b[100] = b'T';
-    long_b[300] = b'G';
-    let (la, lb) = (rec("la", &long_a), rec("lb", &long_b));
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().to_path_buf();
-    let store_for = move |id: &str| -> Result<Box<dyn CheckpointStore>> {
-        Ok(Box::new(DirStore::new(root.join(id))?))
-    };
-    let r = align(&la, &lb, &fo, &store_for, &NoProgress).unwrap();
+    // An anchored result (forced, with playback): windows and one stitched
+    // heatmap (R69).
+    let (la, lb, fo, r, tmp) = anchored_fixture();
     let mut stores = RunStores::new();
     for w in &r.windows {
         stores.insert(&w.run_id, RunStore::Dir(tmp.path().join(&w.run_id)));
@@ -512,7 +503,7 @@ fn anchored_and_storeless_runs_skip_heatmap_and_matrix_with_warnings() {
         "fixture must anchor: {:?}",
         r.warnings
     );
-    assert!(m
+    assert!(!m
         .warnings
         .iter()
         .any(|w| w.code == "dp_heatmap_skipped_anchored"));
@@ -527,13 +518,297 @@ fn anchored_and_storeless_runs_skip_heatmap_and_matrix_with_warnings() {
     );
     assert!(m.runs.iter().any(|e| e.kind == "window"));
     let bd = Bundle::open(&c.to_zip().unwrap()).unwrap();
-    assert!(!has_prefix(&names(&bd), "plots/dp_heatmap_"));
+    let n = names(&bd);
+    let id = run_path(&r.run_id).trim_start_matches("dp/").to_string();
+    assert_has(&n, &format!("plots/dp_heatmap_global_{id}.pdf"));
+    assert_has(&n, &format!("plots/dp_heatmap_global_{id}.svg"));
     for w in &r.windows {
-        assert!(has_prefix(
-            &names(&bd),
-            &format!("{}/", run_path(&w.run_id))
-        ));
+        assert!(has_prefix(&n, &format!("{}/", run_path(&w.run_id))));
     }
+
+    // Without any window store: no heatmap, warning naming the run.
+    let c = write_pairwise_bundle(
+        std::slice::from_ref(&r),
+        &la,
+        &lb,
+        &fo,
+        &RunStores::new(),
+        &bopts(vec![]),
+    )
+    .unwrap();
+    assert!(!c.paths().iter().any(|p| p.starts_with("plots/dp_heatmap_")));
+    assert!(c
+        .manifest
+        .warnings
+        .iter()
+        .any(|w| w.code == "dp_heatmap_skipped_no_store"
+            && w.run_id.as_deref() == Some(r.run_id.as_str())));
+}
+
+/// Two 400-residue DNA sequences, forced anchoring with playback: window
+/// stores under the returned temp dir, by window run id.
+fn anchored_fixture() -> (
+    SeqRecord,
+    SeqRecord,
+    PairwiseOptions,
+    PairwiseResult,
+    tempfile::TempDir,
+) {
+    let mut fo = PairwiseOptions::defaults(Alphabet::Dna, Mode::Global);
+    fo.tile = 8;
+    fo.playback = true;
+    fo.anchoring = AnchorPolicy::Force;
+    let long_a: Vec<u8> = A.iter().cycle().take(400).copied().collect();
+    let mut long_b = long_a.clone();
+    long_b[100] = b'T';
+    long_b[300] = b'G';
+    long_b.remove(200);
+    let (la, lb) = (rec("la", &long_a), rec("lb", &long_b));
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let store_for = move |id: &str| -> Result<Box<dyn CheckpointStore>> {
+        Ok(Box::new(DirStore::new(root.join(id))?))
+    };
+    let r = align(&la, &lb, &fo, &store_for, &NoProgress).unwrap();
+    (la, lb, fo, r, tmp)
+}
+
+#[test]
+fn anchored_heatmap_is_stitched_with_anchor_segments() {
+    let (la, lb, fo, r, tmp) = anchored_fixture();
+    assert!(r.windows.len() >= 2, "{:?}", r.windows);
+    let opened: Vec<DirStore> = r
+        .windows
+        .iter()
+        .map(|w| DirStore::new(tmp.path().join(&w.run_id)).unwrap())
+        .collect();
+    let refs: Vec<Option<&dyn CheckpointStore>> = opened
+        .iter()
+        .map(|s| Some(s as &dyn CheckpointStore))
+        .collect();
+    let (m, n) = (la.seq.len(), lb.seq.len());
+    let mo = stitched_mosaic(m, n, &r.windows, &refs).unwrap();
+    mo.validate().unwrap();
+    assert_eq!((mo.m, mo.n), (m, n));
+    assert_eq!(
+        (mo.rows, mo.cols),
+        (m.min(HEATMAP_MAX_BINS), n.min(HEATMAP_MAX_BINS))
+    );
+    // A bin is NaN exactly when it overlaps no window; bins inside a
+    // window hold that window's (finite) LOD maxima.
+    let end = |starts: &[usize], k: usize, len: usize| starts.get(k + 1).map_or(len, |s| s - 1);
+    let (mut inside, mut outside) = (0, 0);
+    for rr in 0..mo.rows {
+        let (r0, r1) = (mo.row_start[rr], end(&mo.row_start, rr, m));
+        for cc in 0..mo.cols {
+            let (c0, c1) = (mo.col_start[cc], end(&mo.col_start, cc, n));
+            let hit = r.windows.iter().any(|w| {
+                r0 <= w.a_range.1 && r1 > w.a_range.0 && c0 <= w.b_range.1 && c1 > w.b_range.0
+            });
+            let v = mo.values[rr * mo.cols + cc];
+            if hit {
+                inside += 1;
+                assert!(v.is_finite(), "bin ({rr},{cc}) in a window is {v}");
+            } else {
+                outside += 1;
+                assert!(v.is_nan(), "bin ({rr},{cc}) outside every window is {v}");
+            }
+        }
+    }
+    assert!(inside > 0 && outside > 0);
+    // Missing stores leave their window NaN too.
+    let none: Vec<Option<&dyn CheckpointStore>> = vec![None; r.windows.len()];
+    let blank = stitched_mosaic(m, n, &r.windows, &none).unwrap();
+    assert!(blank.values.iter().all(|v| v.is_nan()));
+    assert!(stitched_mosaic(m, n, &r.windows, &refs[1..]).is_err());
+
+    // Anchors: the Diag runs of the path outside every window; each is an
+    // exact match.
+    let anchors = anchor_segments(&r.path, &r.windows);
+    assert!(!anchors.is_empty());
+    for s in &anchors {
+        assert!(s.len > 0);
+        assert_eq!(
+            la.seq[s.qpos..s.qpos + s.len],
+            lb.seq[s.tpos..s.tpos + s.len],
+            "{s:?}"
+        );
+        for w in &r.windows {
+            let disjoint = s.qpos + s.len <= w.a_range.0 || s.qpos >= w.a_range.1;
+            assert!(disjoint, "anchor {s:?} inside window {w:?}");
+        }
+    }
+    let covered: usize = anchors.iter().map(|s| s.len).sum();
+    let in_windows: usize = r.windows.iter().map(|w| w.a_range.1 - w.a_range.0).sum();
+    assert!(covered + in_windows <= la.seq.len());
+
+    // The bundle's heatmap draws one segment per anchor (style::ANCHOR)
+    // under the path.
+    let mut stores = RunStores::new();
+    for w in &r.windows {
+        stores.insert(&w.run_id, RunStore::Dir(tmp.path().join(&w.run_id)));
+    }
+    let c = write_pairwise_bundle(
+        std::slice::from_ref(&r),
+        &la,
+        &lb,
+        &fo,
+        &stores,
+        &bopts(vec![]),
+    )
+    .unwrap();
+    let bd = Bundle::open(&c.to_zip().unwrap()).unwrap();
+    let id = run_path(&r.run_id).trim_start_matches("dp/").to_string();
+    let svg = String::from_utf8(
+        bd.file(&format!("plots/dp_heatmap_global_{id}.svg"))
+            .unwrap(),
+    )
+    .unwrap();
+    let stroke = format!("stroke=\"{}\"", style::ANCHOR);
+    let segs = svg
+        .lines()
+        .filter(|l| l.starts_with("<line ") && l.contains(&stroke))
+        .count();
+    assert_eq!(segs, anchors.len(), "{svg}");
+    let path_at = svg.find("<polyline").expect("path drawn");
+    let last_anchor = svg.rfind(&stroke).unwrap();
+    assert!(
+        last_anchor < path_at,
+        "the path is drawn on top of the anchors"
+    );
+    // Same picture as the plot function on the stitched mosaic.
+    let direct = dp_heatmap_anchored(
+        &mo,
+        &r.path,
+        &anchors,
+        Mode::Global,
+        &format!("DP matrix ({})", r.run_id),
+        &[alignwave_core::plots::PlotFormat::Svg],
+    )
+    .unwrap();
+    assert_eq!(direct.files[0].1, svg.as_bytes());
+}
+
+// ---------- MSA merge heatmaps (R69) ----------
+
+fn merge_heatmaps(c: &BundleContents) -> BTreeMap<String, Vec<u8>> {
+    c.paths()
+        .into_iter()
+        .filter(|p| p.starts_with("plots/dp_heatmap_merge_"))
+        .map(|p| {
+            let b = Bundle::open(&c.to_zip().unwrap())
+                .unwrap()
+                .file(&p)
+                .unwrap();
+            (p, b)
+        })
+        .collect()
+}
+
+#[test]
+fn msa_bundle_has_one_heatmap_per_merge_from_store_or_recomputed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dp = tmp.path().join("dp");
+    let mut next = 7u64;
+    let mut rnd = move || {
+        next = next
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (next >> 33) as usize
+    };
+    let alpha = b"ACDEFGHIKLMNPQRSTVWY";
+    let anc: Vec<u8> = (0..300).map(|_| alpha[rnd() % 20]).collect();
+    let seqs: Vec<SeqRecord> = (0..3)
+        .map(|k| {
+            let s: Vec<u8> = anc
+                .iter()
+                .skip(k * 4)
+                .map(|&c| if rnd() % 6 == 0 { alpha[rnd() % 20] } else { c })
+                .collect();
+            rec(&format!("s{k}"), &s)
+        })
+        .collect();
+    for builders in [
+        vec![Builder::Progressive],
+        vec![Builder::FftBanded],
+        vec![Builder::Library],
+    ] {
+        let mut opts = msa_opts();
+        opts.builders = builders.clone();
+        opts.tile = 16;
+        let root = dp.join(builders[0].name());
+        let r2 = root.clone();
+        let store_for = move |id: &str| -> Result<Box<dyn CheckpointStore>> {
+            Ok(Box::new(DirStore::new(r2.join(id))?))
+        };
+        let r = run_msa(seqs.clone(), &opts, &store_for, &NoProgress).unwrap();
+        assert_eq!(r.chosen, builders[0]);
+        let mut stores = RunStores::new();
+        for s in &r.steps {
+            stores.insert(&s.run_id, RunStore::Dir(root.join(&s.run_id)));
+        }
+        let with = write_msa_bundle(&r, &opts, &stores, &bopts(vec![])).unwrap();
+        let without = write_msa_bundle(&r, &opts, &RunStores::new(), &bopts(vec![])).unwrap();
+        let hw = merge_heatmaps(&with);
+        let mut want = BTreeSet::new();
+        for s in &r.steps {
+            for ext in ["pdf", "svg"] {
+                want.insert(format!("plots/dp_heatmap_merge_{}.{ext}", s.run_id));
+            }
+        }
+        assert_eq!(
+            hw.keys().cloned().collect::<BTreeSet<_>>(),
+            want,
+            "{builders:?}"
+        );
+        // Recomputed into a MemStore (no stores, small merges): the same
+        // pictures, masked tiles included.
+        assert_eq!(hw, merge_heatmaps(&without), "{builders:?}");
+        assert!(!without
+            .manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "dp_heatmap_skipped_large"));
+        if builders[0] == Builder::FftBanded {
+            // The band skipped tiles: fewer dp tiles than the full grid.
+            let s = &r.steps[0];
+            let tiles = with
+                .paths()
+                .iter()
+                .filter(|p| p.starts_with(&format!("{}/", run_path(&s.run_id))))
+                .count();
+            let full = s.left_len.div_ceil(16) * s.right_len.div_ceil(16);
+            assert!(tiles < full, "{tiles} of {full}");
+        }
+    }
+}
+
+#[test]
+fn msa_merge_over_the_recompute_limit_is_skipped_with_a_warning() {
+    // 2000 x 2000 profiles: (m + 1)(n + 1) = 4 004 001 > 4e6 cells.
+    let a: Vec<u8> = b"ACGT".iter().cycle().take(2000).copied().collect();
+    let mut b = a.clone();
+    b[1000] = b'A';
+    let seqs = vec![rec("a", &a), rec("b", &b)];
+    let mut opts = MsaOptions::new(Alphabet::Dna).unwrap();
+    opts.gaps = Some(GapModel::new(-10.0, -1.0).unwrap());
+    opts.builders = vec![Builder::Progressive];
+    opts.refine_rounds = 0;
+    let mem = |_: &str| -> Result<Box<dyn CheckpointStore>> { Ok(Box::new(MemStore::new())) };
+    let r = run_msa(seqs, &opts, &mem, &NoProgress).unwrap();
+    let c = write_msa_bundle(&r, &opts, &RunStores::new(), &bopts(vec![])).unwrap();
+    assert!(!c
+        .paths()
+        .iter()
+        .any(|p| p.starts_with("plots/dp_heatmap_merge_")));
+    let w: Vec<&ManifestWarning> = c
+        .manifest
+        .warnings
+        .iter()
+        .filter(|w| w.code == "dp_heatmap_skipped_large")
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", c.manifest.warnings);
+    assert_eq!(w[0].run_id.as_deref(), Some("progressive-m0"));
 }
 
 // ---------- brief: the writer whose target directory disappears ----------

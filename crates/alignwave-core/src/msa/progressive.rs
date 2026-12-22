@@ -310,7 +310,7 @@ pub fn build(
             private = MemStore::new();
             &private
         };
-        let (merged, _, score) = merge_core(&a, &b, m, g, dp, band, bonus, store, &NoProgress)?;
+        let (merged, path, score) = merge_core(&a, &b, m, g, dp, band, bonus, store, &NoProgress)?;
         steps.push(MergeStep {
             index,
             left: l,
@@ -319,6 +319,8 @@ pub fn build(
             right_len: b.len(),
             score: from_units(score as i64),
             run_id,
+            path,
+            band,
         });
         nodes[node] = Some((merged, [ta, tb].concat()));
         progress.event(ProgressEvent::Advance {
@@ -340,6 +342,110 @@ pub fn build(
     }
     let ids = seqs.iter().map(|s| s.id.clone()).collect();
     Ok((Msa { ids, rows }, steps))
+}
+
+/// The callback of [`replay_merges`]: a step, its recomputed store and its
+/// tile mask.
+pub(crate) type MergeVisit<'a> =
+    dyn FnMut(&MergeStep, &MemStore, Option<&TileMask>) -> Result<()> + 'a;
+
+/// Recompute the checkpoint stores of chosen merges of a finished
+/// [`build`], without the original stores.
+///
+/// `builder`, `seqs`, `tree`, `m`, `g` and `dp` must be those of the build
+/// that produced `steps` (its [`MergeStep`]s, in merge order). Each
+/// node's MSA is rebuilt from the leaves by applying the recorded
+/// [`MergeStep::path`]s, so the merges themselves are not re-run; a merge
+/// for which `want` is true is re-run into a fresh [`MemStore`] (with its
+/// recorded band, and for [`Builder::Library`] the library bonus; the
+/// library is rebuilt once, only if some merge is wanted) and `visit`
+/// receives the step, the store and the merge's tile mask (`Some` for a
+/// banded merge).
+///
+/// Errors: `InvalidInput` when `steps` do not fit `tree` and `seqs`
+/// (children not ready, profile lengths or the recomputed path or score
+/// differing from the record); errors of the DP and of `visit` propagate.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replay_merges(
+    builder: Builder,
+    seqs: &[SeqRecord],
+    tree: &Tree,
+    m: &SubstMatrix,
+    g: GapModel,
+    dp: MsaDp,
+    steps: &[MergeStep],
+    want: &dyn Fn(&MergeStep) -> bool,
+    visit: &mut MergeVisit<'_>,
+) -> Result<()> {
+    check_tree(tree, seqs.len())?;
+    check_gaps(g)?;
+    check_dp(dp)?;
+    let bad = |msg: String| AwError::InvalidInput(format!("merge replay: {msg}"));
+    let library = match builder {
+        Builder::Library if steps.iter().any(want) => {
+            Some(PairLibrary::build(seqs, m, g, &NoProgress)?)
+        }
+        _ => None,
+    };
+    let mut nodes: Vec<Option<(Msa, Vec<usize>)>> = tree
+        .nodes
+        .iter()
+        .map(|node| {
+            node.leaf.map(|t| {
+                let msa = Msa {
+                    ids: vec![seqs[t].id.clone()],
+                    rows: vec![seqs[t].seq.clone()],
+                };
+                (msa, vec![t])
+            })
+        })
+        .collect();
+    let order = tree.merge_order();
+    if order.len() != steps.len() {
+        return Err(bad(format!(
+            "{} steps for {} merges",
+            steps.len(),
+            order.len()
+        )));
+    }
+    for (&node, s) in order.iter().zip(steps) {
+        let (l, r) = tree.nodes[node]
+            .children
+            .expect("merge_order lists internal nodes");
+        if (l, r) != (s.left, s.right) {
+            return Err(bad(format!(
+                "step {} merges {:?}, tree {:?}",
+                s.index,
+                (s.left, s.right),
+                (l, r)
+            )));
+        }
+        let (Some((a, ta)), Some((b, tb))) = (nodes[l].take(), nodes[r].take()) else {
+            return Err(bad(format!("step {}: a child is not ready", s.index)));
+        };
+        if (a.len(), b.len()) != (s.left_len, s.right_len)
+            || (s.path.start, s.path.end) != ((0, 0), (a.len(), b.len()))
+        {
+            return Err(bad(format!("step {} does not fit its profiles", s.index)));
+        }
+        if want(s) {
+            let bonus = library.as_ref().map(|lib| lib.bonus(&a, &ta, &b, &tb));
+            let mem = MemStore::new();
+            let (_, path, score) = merge_core(&a, &b, m, g, dp, s.band, bonus, &mem, &NoProgress)?;
+            if path != s.path || from_units(score as i64) != s.score {
+                return Err(bad(format!("step {}: recomputed merge differs", s.index)));
+            }
+            let grid = TileGrid {
+                m: a.len(),
+                n: b.len(),
+                tile: dp.tile,
+            };
+            let mask = s.band.map(|(lo, hi)| TileMask::band(grid, lo, hi));
+            visit(s, &mem, mask.as_ref())?;
+        }
+        nodes[node] = Some((apply_path(&a, &b, &s.path), [ta, tb].concat()));
+    }
+    Ok(())
 }
 
 /// Run all three builders ([`build`]) and return their results in the order

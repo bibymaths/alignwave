@@ -5,6 +5,7 @@
 use super::style;
 use super::svg::{colour_bar, heat_png, label, ticks, Anchor, Svg};
 use super::{finish, finish_no_data, formats, PlotFormat, PlotSet};
+use crate::align::{Seed, WindowRun};
 use crate::dp::types::LOD_MAX;
 use crate::dp::{CheckpointStore, Mode, Op, Path, TileGrid, TileMask, NEG_INF};
 use crate::{AwError, Result, SCALE};
@@ -131,9 +132,8 @@ fn bin_starts(len: usize) -> Vec<usize> {
 /// bins are `NaN` (no data).
 ///
 /// Anchored pairwise runs ([`crate::PairwiseResult::windows`]) have one
-/// tile grid per window and no single grid over the whole DP, so they have
-/// no mosaic and no [`dp_heatmap`]; composing the windows' mosaics is not
-/// implemented.
+/// tile grid per window and no single grid over the whole DP: see
+/// [`stitched_mosaic`].
 ///
 /// A grid with `m == 0` or `n == 0` gives an empty mosaic. Errors:
 /// `InvalidInput` for `tile == 0` or a mask that does not fit `grid`; a
@@ -211,6 +211,153 @@ pub fn lod_mosaic(
         m: grid.m,
         n: grid.n,
     })
+}
+
+/// One mosaic over the whole `m x n` DP of an anchored pairwise result,
+/// stitched from its windows' LOD summaries in global `(i, j)`
+/// coordinates.
+///
+/// `windows` are [`crate::PairwiseResult::windows`] and `stores[k]` the
+/// checkpoint store of `windows[k]` (`None` when it was not kept). The
+/// mosaic has uniform global bins, `min(m, `[`HEATMAP_MAX_BINS`]`)` rows by
+/// `min(n, HEATMAP_MAX_BINS)` columns: bin `p` covers DP rows
+/// `ceil(p · m / R) + 1 ..= ceil((p + 1) · m / R)` (columns likewise), so a
+/// stitched mosaic is never larger than the heatmap raster and
+/// [`dp_heatmap`]'s max-pool passes it through. Each window's
+/// [`lod_mosaic`] bin (window rows `r0..=r1` are global rows
+/// `a_range.0 + r0 ..= a_range.0 + r1`) is max-pooled into every global
+/// bin it overlaps. A bin that overlaps no window with a store (anchor
+/// runs, pure-gap stretches, the regions off the path) is `NaN`.
+///
+/// Errors: `InvalidInput` when `stores.len() != windows.len()` or a window
+/// does not fit `m x n` (or its grid does not match its ranges); store
+/// errors from [`lod_mosaic`] unchanged.
+pub fn stitched_mosaic(
+    m: usize,
+    n: usize,
+    windows: &[WindowRun],
+    stores: &[Option<&dyn CheckpointStore>],
+) -> Result<LodMosaic> {
+    if stores.len() != windows.len() {
+        return Err(AwError::InvalidInput(format!(
+            "stitched mosaic: {} stores for {} windows",
+            stores.len(),
+            windows.len()
+        )));
+    }
+    for w in windows {
+        let fits = w.a_range.0 <= w.a_range.1
+            && w.a_range.1 <= m
+            && w.b_range.0 <= w.b_range.1
+            && w.b_range.1 <= n
+            && (w.grid.m, w.grid.n) == (w.a_range.1 - w.a_range.0, w.b_range.1 - w.b_range.0);
+        if !fits {
+            return Err(AwError::InvalidInput(format!(
+                "stitched mosaic: window {} ({:?} x {:?}, grid {} x {}) does not fit {m} x {n}",
+                w.run_id, w.a_range, w.b_range, w.grid.m, w.grid.n
+            )));
+        }
+    }
+    let starts = |len: usize| -> Vec<usize> {
+        let bins = len.min(HEATMAP_MAX_BINS);
+        (0..bins).map(|p| (p * len).div_ceil(bins) + 1).collect()
+    };
+    let (row_start, col_start) = (starts(m), starts(n));
+    let (rows, cols) = (row_start.len(), col_start.len());
+    let mut values = vec![f32::NAN; rows * cols];
+    // The global bin holding DP row (or column) `i >= 1`.
+    let bin = |st: &[usize], i: usize| st.partition_point(|&s| s <= i) - 1;
+    let last = |st: &[usize], k: usize, len: usize| st.get(k + 1).map_or(len, |&s| s - 1);
+    for (w, st) in windows.iter().zip(stores) {
+        let Some(st) = st else { continue };
+        let wm = lod_mosaic(*st, w.grid, None)?;
+        for r in 0..wm.rows {
+            let (r0, r1) = (wm.row_start[r], last(&wm.row_start, r, wm.m));
+            let (p0, p1) = (
+                bin(&row_start, w.a_range.0 + r0),
+                bin(&row_start, w.a_range.0 + r1),
+            );
+            for c in 0..wm.cols {
+                let v = wm.values[r * wm.cols + c];
+                if v.is_nan() {
+                    continue;
+                }
+                let (c0, c1) = (wm.col_start[c], last(&wm.col_start, c, wm.n));
+                let (q0, q1) = (
+                    bin(&col_start, w.b_range.0 + c0),
+                    bin(&col_start, w.b_range.0 + c1),
+                );
+                for p in p0..=p1 {
+                    for d in &mut values[p * cols + q0..=p * cols + q1] {
+                        // NaN-ignoring max.
+                        *d = d.max(v);
+                    }
+                }
+            }
+        }
+    }
+    Ok(LodMosaic {
+        rows,
+        cols,
+        values,
+        row_start,
+        col_start,
+        m,
+        n,
+    })
+}
+
+/// The anchors of an anchored Global or Lcs result: the maximal runs of
+/// [`Op::Diag`] in `path` that lie outside every window of `windows`
+/// (a window covers lattice `a_range.0 ..= a_range.1` x `b_range.0 ..=
+/// b_range.1`; an op is inside when both its end points are), as [`Seed`]s
+/// `(qpos, tpos, len)` in global residue coordinates. Anchored alignment
+/// joins the windows with the chain's anchors as fixed Diag runs, so these
+/// are those anchors (two anchors with only an empty window between them
+/// come out as one run). A full DP (`windows` empty) gives the whole path's
+/// Diag runs; an anchored Local result's path lies inside its one window
+/// and has none.
+pub fn anchor_segments(path: &Path, windows: &[WindowRun]) -> Vec<Seed> {
+    // Windows' a-ranges are disjoint; sweep them in row order with the
+    // (monotone) path.
+    let mut ws: Vec<&WindowRun> = windows.iter().collect();
+    ws.sort_by_key(|w| w.a_range);
+    let mut k = 0;
+    let mut inside = |i: usize, j: usize| {
+        while k < ws.len() && ws[k].a_range.1 <= i {
+            k += 1;
+        }
+        ws.get(k).is_some_and(|w| {
+            w.a_range.0 <= i && i < w.a_range.1 && w.b_range.0 <= j && j < w.b_range.1
+        })
+    };
+    let mut out: Vec<Seed> = Vec::new();
+    let (mut i, mut j) = path.start;
+    let mut open: Option<Seed> = None;
+    for &op in &path.ops {
+        let diag_out = op == Op::Diag && !inside(i, j);
+        match (&mut open, diag_out) {
+            (Some(s), true) => s.len += 1,
+            (None, true) => {
+                open = Some(Seed {
+                    qpos: i,
+                    tpos: j,
+                    len: 1,
+                })
+            }
+            (_, false) => out.extend(open.take()),
+        }
+        match op {
+            Op::Diag => {
+                i += 1;
+                j += 1;
+            }
+            Op::Up => i += 1,
+            Op::Left => j += 1,
+        }
+    }
+    out.extend(open);
+    out
 }
 
 /// Max-pool `mo` to at most `HEATMAP_MAX_BINS` per side. Mosaic row `r`
@@ -322,6 +469,26 @@ pub fn dp_heatmap(
     title: &str,
     fmts: &[PlotFormat],
 ) -> Result<PlotSet> {
+    dp_heatmap_anchored(lod, path, &[], mode, title, fmts)
+}
+
+/// [`dp_heatmap`] of an anchored result: `lod` is its [`stitched_mosaic`]
+/// and `path` its full stitched path; each anchor of `anchors`
+/// ([`anchor_segments`]) is drawn as a diagonal segment from lattice point
+/// `(qpos, tpos)` to `(qpos + len, tpos + len)`, one SVG `<line>` in
+/// [`style::ANCHOR`], 4 px wide, under the path (which is drawn last, on
+/// top). A legend line "white: anchors" sits under the colour bar when
+/// there are anchors. With no anchors this is exactly [`dp_heatmap`].
+/// Errors: as [`dp_heatmap`], and `InvalidInput` for an anchor that leaves
+/// the DP.
+pub fn dp_heatmap_anchored(
+    lod: &LodMosaic,
+    path: &Path,
+    anchors: &[Seed],
+    mode: Mode,
+    title: &str,
+    fmts: &[PlotFormat],
+) -> Result<PlotSet> {
     let name = format!("dp_heatmap_{}", mode.name());
     let name = name.as_str();
     formats(fmts)?;
@@ -330,6 +497,15 @@ pub fn dp_heatmap(
         return finish_no_data(name, title, fmts);
     }
     let pts = lattice(path, lod.m, lod.n)?;
+    if let Some(s) = anchors
+        .iter()
+        .find(|s| s.qpos + s.len > lod.m || s.tpos + s.len > lod.n)
+    {
+        return Err(AwError::InvalidInput(format!(
+            "DP heatmap: anchor {s:?} leaves the {} x {} DP",
+            lod.m, lod.n
+        )));
+    }
     let (pr, pc, pooled) = pool(lod);
     let (lo, hi) = pooled
         .iter()
@@ -386,6 +562,26 @@ pub fn dp_heatmap(
         -90.0,
     );
 
+    for a in anchors {
+        s.line(
+            x_of(a.tpos),
+            y_of(a.qpos),
+            x_of(a.tpos + a.len),
+            y_of(a.qpos + a.len),
+            style::ANCHOR,
+            4.0,
+        );
+    }
+    if !anchors.is_empty() {
+        s.text(
+            left + pw + 24.0,
+            top + ph + 44.0,
+            "white: anchors",
+            11.0,
+            Anchor::Start,
+            0.0,
+        );
+    }
     if pts.len() >= 2 {
         let line: Vec<(f64, f64)> = pts.iter().map(|&(i, j)| (x_of(j), y_of(i))).collect();
         s.polyline(&line, style::OVERLAY, 1.5);
