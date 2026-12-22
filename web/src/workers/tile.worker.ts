@@ -18,8 +18,6 @@ scope.onmessage = async (ev: MessageEvent) => {
     }
     if (!ready) throw new Error('worker not booted');
     await ready;
-    // test hook (web/tests): a trap, as an out-of-memory would raise
-    if ((msg as { type: string }).type === 'debug_trap') throw new WebAssembly.RuntimeError('unreachable (debug_trap)');
     const { value, transfer } = state.handle(msg);
     scope.postMessage({ type: 'result', id: msg.id, value }, transfer);
   } catch (e) {

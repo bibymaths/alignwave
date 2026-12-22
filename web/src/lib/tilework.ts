@@ -5,6 +5,7 @@
 import * as aw from '../wasm/alignwave_wasm.js';
 
 export type TileMsg =
+  | { type: 'debug_trap'; id: number }
   | { type: 'init'; id: number; job_id: string; spec: unknown }
   | { type: 'init'; id: number; free: string }
   | {
@@ -24,6 +25,10 @@ export class TileWorkerState {
 
   /** Runs one message; returns its value and the buffers to transfer. */
   handle(msg: TileMsg): { value: unknown; transfer: Transferable[] } {
+    // Test hook (web/tests): a trap, as an out-of-memory would raise. Here,
+    // not in the worker's message handler, so that both pools (the worker
+    // pool and the in-process one of memory storage) take it the same way.
+    if (msg.type === 'debug_trap') throw new WebAssembly.RuntimeError('unreachable (debug_trap)');
     if (msg.type === 'init') {
       if ('free' in msg) {
         this.free(msg.free);

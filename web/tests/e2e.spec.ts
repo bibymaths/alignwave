@@ -284,30 +284,43 @@ test('cancel during a whole-job call ends the orchestrator and leaves no workers
   await expect(page.getByTestId('stat-score')).toHaveText(String(cliScore(cli(['align', 'global', prot1, prot2, '-q', '--no-playback']))));
 });
 
-test('a trap in a tile worker or the orchestrator is recovered without a reload', async ({ page }) => {
-  await page.goto('/');
-  await ready(page);
-  const trap = (where: string) =>
-    page.evaluate(async (w) => {
-      try {
-        await (window as any).__aw.orch.call('debug_trap', { where: w });
-        return 'no error';
-      } catch (e) {
-        return (e as Error).message;
-      }
-    }, where);
-  // a pool worker: the run's call fails, the pool is replaced
-  expect(await trap('pool')).toContain('the alignment engine stopped');
-  // the orchestrator itself: the page replaces it and says so
-  const restarts = await page.evaluate(() => (window as any).__aw.orch.restarts);
-  expect(await trap('self')).toContain('the alignment engine stopped');
-  await expect(page.getByTestId('worker-restarted')).toContainText('The workers were restarted');
-  await expect.poll(() => page.evaluate(() => (window as any).__aw.orch.restarts)).toBe(restarts + 1);
-  // and the app still aligns
-  await page.getByTestId('file-input').setInputFiles([prot1, prot2]);
-  await runAndWait(page);
-  await expect(page.getByTestId('stat-score')).toHaveText(String(cliScore(cli(['align', 'global', prot1, prot2, '-q', '--no-playback']))));
-});
+// Served, the tiles run in a pool of workers when OPFS is usable (memory
+// storage, as WebKit may have, uses the in-process pool); from file:// they
+// always run in the orchestrator's in-process pool. Both must recover.
+for (const where of ['served', 'file://'] as const) {
+  test(`a trap in a tile worker or the orchestrator is recovered without a reload (${where})`, async ({ page }) => {
+    await page.goto(where === 'served' ? '/' : pathToFileURL(DIST).href);
+    await ready(page);
+    const trap = (w: string) =>
+      page.evaluate(async (x) => {
+        try {
+          await (window as any).__aw.orch.call('debug_trap', { where: x });
+          return 'no error';
+        } catch (e) {
+          return (e as Error).message;
+        }
+      }, w);
+    // a result on screen first: the trap takes it away (its worker state is gone)
+    await page.getByTestId('file-input').setInputFiles([prot1, prot2]);
+    await runAndWait(page);
+    await expect(page.getByTestId('stat-score')).toBeVisible();
+    // a tile call: the call fails, the workers holding it are replaced
+    expect(await trap('pool')).toContain('the alignment engine stopped');
+    await expect(page.getByTestId('worker-restarted')).toBeVisible();
+    await expect(page.getByTestId('stat-score')).toHaveCount(0);
+    await expect(page.getByTestId('download-bundle')).toHaveCount(0);
+    await expect(page.getByTestId('tab-playback')).toHaveCount(0);
+    await page.getByTestId('worker-restarted').getByRole('button').click(); // dismiss
+    // the orchestrator itself: the page replaces it and says so
+    const restarts = await page.evaluate(() => (window as any).__aw.orch.restarts);
+    expect(await trap('self')).toContain('the alignment engine stopped');
+    await expect(page.getByTestId('worker-restarted')).toContainText('The workers were restarted');
+    await expect.poll(() => page.evaluate(() => (window as any).__aw.orch.restarts)).toBe(restarts + 1);
+    // and the app still aligns
+    await runAndWait(page);
+    await expect(page.getByTestId('stat-score')).toHaveText(String(cliScore(cli(['align', 'global', prot1, prot2, '-q', '--no-playback']))));
+  });
+}
 
 test('above the automatic limit the bundle is built on request', async ({ page }, info) => {
   const dir = tmp(`ondemand-${info.project.name}`);

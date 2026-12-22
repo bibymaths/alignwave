@@ -27,7 +27,9 @@ export class Orchestrator {
   private bootInfo: BootInfo | null = null;
   onProgress: (jobId: string, e: ProgressEvent) => void = () => {};
   onStatus: (s: StatusEvent) => void = () => {};
-  /** The orchestrator died or its module trapped; a new one is being started. */
+  /** The orchestrator died or its module trapped (a new one is being
+   * started), or it ended its session after a pool trap: either way the
+   * results it held are gone. */
   onCrash: (message: string) => void = () => {};
   /** Resolves once a replacement orchestrator is booted (null when none is pending). */
   private restarting: Promise<void> | null = null;
@@ -74,6 +76,8 @@ export class Orchestrator {
   private onMessage(d: any) {
     if (d.type === 'progress') return this.onProgress(d.job_id, d.event);
     if (d.type === 'status') return this.onStatus({ workers: d.workers, active: d.active });
+    // the orchestrator ended its session after a pool trap: results are gone
+    if (d.type === 'reset') return this.onCrash(d.message);
     const p = this.pending.get(d.id);
     if (!p) return;
     this.pending.delete(d.id);

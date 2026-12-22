@@ -116,8 +116,13 @@ module's output and `open_bundle`'s copy); the `Map` is dropped when
 **Recovery.** A `WebAssembly.RuntimeError` (out of memory, a trap) may leave
 a module instance inconsistent, so its worker is replaced. In a pool
 worker: it answers `error` with `fatal: true`; the pool fails every pending
-call, the run ends with that error, and the orchestrator starts a fresh
-pool for the next run. In the orchestrator: it answers `error` with
+call, the run ends with that error, the orchestrator ends the session and
+posts `{type: "reset", message}` (the page drops the session's results),
+and it starts a fresh pool for the next run. With memory storage the tile
+calls run in the orchestrator's own instance (the in-process pool), so a
+trap there is the orchestrator's own (below). The `debug_trap` hook is
+handled in the shared tile code, so it takes whichever of the two paths
+the real calls take. In the orchestrator: it answers `error` with
 `fatal: true`; the page shows the error, terminates the orchestrator and
 starts and boots a new one (as for a hard cancel). A worker that dies
 (`onerror`) is handled the same way.

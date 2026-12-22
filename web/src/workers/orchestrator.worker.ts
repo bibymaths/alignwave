@@ -328,7 +328,8 @@ interface MsaOptsIn {
   builders?: string[];
   refine_rounds?: number;
   refine_iters?: number;
-  seed?: number;
+  /** A u64: the page sends a BigInt (exact past 2^53); the module reads it as u64. */
+  seed?: bigint;
   tile?: number;
   kernel?: string;
 }
@@ -618,7 +619,8 @@ async function importPairPlayback(s: Session, files: string[], manifest: any): P
       };
       s.runs.set(plan.run_id, { job, playback });
       out.push(playback);
-    } catch {
+    } catch (e) {
+      if (isFatal(e)) throw e; // a trap: this worker is replaced
       /* playback unavailable for this run: the figures remain */
     }
   }
@@ -651,7 +653,8 @@ async function openBundle(msg: { bytes: Uint8Array; name: string }): Promise<Imp
   let runs: PlaybackRun[] = [];
   try {
     runs = await importPairPlayback(s, files, opened.manifest);
-  } catch {
+  } catch (e) {
+    if (isFatal(e)) throw e;
     runs = [];
   }
   return {
@@ -708,7 +711,7 @@ const handlers: Record<string, (msg: any) => unknown> = {
   cancel,
   // test hook (web/tests): a trap here (`where: 'self'`) or in a pool worker
   debug_trap: async (m: { where: 'self' | 'pool' }) => {
-    if (m.where === 'pool') return (await ensurePool()).run({ type: 'debug_trap' } as never);
+    if (m.where === 'pool') return (await ensurePool()).run({ type: 'debug_trap', id: 0 });
     throw new WebAssembly.RuntimeError('unreachable (debug_trap)');
   },
   cleanup: async () => {
@@ -737,9 +740,12 @@ scope.onmessage = async (ev: MessageEvent) => {
       return;
     }
     if (e instanceof PoolBrokenError || (pool instanceof WorkerPool && pool.broken)) {
-      // a pool worker trapped or died: replace the pool, drop the run
+      // a pool worker trapped or died: replace the pool, drop the run (and
+      // tell the page: its results of this session are gone)
       dropPool();
+      const had = session !== null;
       await endSession().catch(() => {});
+      if (had) post({ type: 'reset', message: e instanceof Error ? e.message : errorMessage(e) });
       post({ type: 'error', id: msg.id, message: e instanceof Error ? e.message : errorMessage(e) });
     } else if (isFatal(e)) {
       // this worker's own module trapped: the page replaces this worker

@@ -492,7 +492,6 @@
     if (prepared && !force) return;
     preparing = true;
     bundleError = null;
-    deferredBytes = null;
     try {
       const timings = outcome?.timings ?? {};
       prepared = await orch.call('prepare_bundle', {
@@ -504,6 +503,7 @@
         bundle_name: `alignwave-${compactStamp()}`,
         timings_ms: timings,
       });
+      deferredBytes = null; // built: the deferred notice goes (it stays when the build fails, for a retry)
       bundleVersion++;
       await loadTexts();
     } catch (e) {
@@ -623,6 +623,16 @@
       o.onStatus = (s) => (workers = s.workers);
       o.onCrash = (m) => {
         crashNote = m;
+        // The results lived in the replaced worker (or the ended session):
+        // drop them, so nothing on screen offers playback or a download
+        // that can no longer be served.
+        outcome = null;
+        imported = null;
+        prepared = null;
+        deferredBytes = null;
+        importedBlob = null;
+        clipText = null;
+        bundleError = null;
         if (runState === 'running' || runState === 'cancelling') {
           runError = m;
           runState = 'error';
