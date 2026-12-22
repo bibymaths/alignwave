@@ -61,3 +61,62 @@ row-wise layout reads each score row as one contiguous slice from
 
 See [fmindex-choice.md](fmindex-choice.md), which records its runs of
 `benches/fm.rs` next to the numbers.
+
+## Library builder memory
+
+Peak heap of the Library MSA builder (`build(Builder::Library, ..)`: the
+consistency library of all pairwise alignments, its extension and the
+merges with the library bonus) against the number of sequences. A
+counting global allocator records live heap bytes; the peak is taken
+above the bytes live when the build starts (sequences, distance matrix
+and tree already built). The build runs on a one-thread rayon pool, as in
+the browser. Sequences are 300 residues each: `family` copies residues
+1–300 of `tests/data/prot3.fasta` with about 15 % substitutions
+(SplitMix64, seed 42), `random` are unrelated uniform random sequences of
+the 20 amino acids (same seed). BLOSUM62, gaps −11 / −1, tile 64.
+
+Run:
+
+- Command: `cargo run --release -p alignwave-core --example library_mem`
+  (default counts 4 8 16 32 64 128 256)
+- Commit: `1850ec2` (`1850ec2c2139e7e57a7e1b7cb5d679ca072c1596`) plus the
+  uncommitted working tree of the commit that adds this section
+  (`feat(core): library builder memory estimate and threshold`: the
+  example itself and `library_memory_estimate`; the measured code is
+  unchanged from `1850ec2`)
+- Date: 2026-12-22, 01:55–02:04 UTC
+- CPU: AMD EPYC 7451 24-Core Processor (96 logical CPUs; the build uses one)
+- OS: Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic
+- Compiler: rustc 1.100.1 (20ddd0171 2026-11-25), release profile
+- Load: shared machine, other users' jobs running; 1-minute load average
+  61.4 at the start, 64.3 at the end. The byte counts do not depend on load
+  (an earlier run on the same tree gave identical peaks); the times do.
+
+| set | N | total length | peak bytes | peak | `library_memory_estimate` | time (s) |
+|---|---|---|---|---|---|---|
+| family | 4 | 1,200 | 494,548 | 0.47 MiB | 4,475,104 | 0.01 |
+| random | 4 | 1,200 | 559,386 | 0.53 MiB | 4,475,104 | 0.01 |
+| family | 8 | 2,400 | 870,060 | 0.83 MiB | 6,176,704 | 0.05 |
+| random | 8 | 2,400 | 1,243,388 | 1.19 MiB | 6,176,704 | 0.06 |
+| family | 16 | 4,800 | 2,608,520 | 2.49 MiB | 18,450,304 | 0.17 |
+| random | 16 | 4,800 | 9,067,966 | 8.65 MiB | 18,450,304 | 0.22 |
+| family | 32 | 9,600 | 10,773,000 | 10.3 MiB | 110,735,104 | 0.68 |
+| random | 32 | 9,600 | 70,038,318 | 66.8 MiB | 110,735,104 | 1.05 |
+| family | 64 | 19,200 | 43,776,776 | 41.7 MiB | 824,303,104 | 2.84 |
+| random | 64 | 19,200 | 408,264,625 | 389 MiB | 824,303,104 | 6.26 |
+| family | 128 | 38,400 | 176,483,592 | 168 MiB | 6,431,816,704 | 13.51 |
+| random | 128 | 38,400 | 2,411,818,842 | 2.25 GiB | 6,431,816,704 | 36.79 |
+| family | 256 | 76,800 | 708,708,008 | 676 MiB | 50,883,426,304 | 76.04 |
+| random | 256 | 76,800 | 11,801,088,743 | 10.99 GiB | 50,883,426,304 | 261.16 |
+
+Related sequences grow as `n²·L` (36.2 bytes per `(n − 1) · total length`
+from n = 16 on); unrelated ones faster, toward `n³·L`, because each residue
+gains up to `n − 1` distinct extended partners. `library_memory_estimate`
+(`src/msa/library.rs`) is `4 MiB + (n − 1) · total_len · (48 + 10 · (n − 1))`
+bytes, fitted above the `random` row at every N (1.58× at N = 32, 2–4.3× at
+the other N ≥ 16). `LIBRARY_DEFAULT_MAX_BYTES` is 1 GiB; `library_recommended`
+is false above it, which for 300-residue inputs happens from N = 71 on
+(estimate 1.04 GiB at N = 71), although related inputs of that size peak
+far lower (the bound covers unrelated inputs). The web app uses it to warn
+and leave the Library builder out by default.
+

@@ -44,6 +44,61 @@ use crate::{
 /// Progress stage id of the primary library's pairwise alignments.
 pub const STAGE_LIBRARY_PAIRS: &str = "msa.library.pairs";
 
+/// Default memory budget of the Library builder: 1 GiB
+/// (`1 << 30` bytes), what a browser tab can usually spend on one worker
+/// (a wasm32 heap is capped at 4 GiB, and tabs are often killed well
+/// before that). The web app compares [`library_memory_estimate`] with it
+/// ([`library_recommended`]) to warn and leave the Library builder out by
+/// default.
+pub const LIBRARY_DEFAULT_MAX_BYTES: u64 = 1 << 30;
+
+/// Fixed part of [`library_memory_estimate`]: 4 MiB.
+const LIBRARY_BASE_BYTES: u64 = 4 << 20;
+
+/// Upper bound on the peak heap bytes of [`super::Builder::Library`]
+/// ([`super::build`]) on `n_seqs` sequences of `total_len` residues in
+/// all:
+///
+/// `4 MiB + (n − 1) · total_len · (48 + 10 · (n − 1))` bytes,
+///
+/// saturating at `u64::MAX`; 4 MiB for `n_seqs < 2`.
+///
+/// The library holds, per pair of inputs, the residue map of their
+/// alignment and the extended weights of every residue: about `36 ·
+/// (n − 1) · total_len` bytes when the inputs are related (each residue
+/// has about one extended partner), and more, growing with `n`, when they
+/// are unrelated (up to `n − 1` distinct partners per residue). The
+/// constants are fitted to the peaks measured with
+/// `examples/library_mem.rs` (docs/benchmarks.md, "Library builder
+/// memory", n = 4 … 256, 300 residues each): per `(n − 1) · total_len`,
+/// related families peak at 36.2 bytes from n = 16 on (52–137 below,
+/// where fixed costs dominate) and unrelated random sequences at 74–603,
+/// rising with `n`. The bound is 1.58× the largest measured peak at
+/// n = 32 (random), 2–4.3× at the other n ≥ 16 and 5–9× below.
+/// Measured single-threaded (as in the browser); with feature `native`
+/// the pairwise alignments run in parallel and add per-thread working
+/// memory.
+pub fn library_memory_estimate(n_seqs: usize, total_len: usize) -> u64 {
+    if n_seqs < 2 {
+        return LIBRARY_BASE_BYTES;
+    }
+    let k = (n_seqs - 1) as u128;
+    let per = 48 + 10 * k;
+    let bytes = (LIBRARY_BASE_BYTES as u128)
+        .saturating_add(k.saturating_mul(total_len as u128).saturating_mul(per));
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
+/// Whether the Library builder is expected to fit the default budget:
+/// [`library_memory_estimate`] of `seqs` (their count and total length) is
+/// at most [`LIBRARY_DEFAULT_MAX_BYTES`].
+pub fn library_recommended(seqs: &[SeqRecord]) -> bool {
+    let total = seqs
+        .iter()
+        .fold(0usize, |t, s| t.saturating_add(s.seq.len()));
+    library_memory_estimate(seqs.len(), total) <= LIBRARY_DEFAULT_MAX_BYTES
+}
+
 /// Extended library: for each pair `i < k` and each position `x` of `i`,
 /// the `(y, W')` entries with `y` a position of `k`.
 pub(crate) struct PairLibrary {
