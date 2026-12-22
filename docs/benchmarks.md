@@ -203,8 +203,6 @@ residue the bound allows). Before the expected-case model it was the
 threshold's input, which kept the Library builder off from 36 sequences of
 300 residues.
 
-<!-- compare_cpp: begin (written by bench/compare_cpp.sh; edit the script, not this section) -->
-
 ## MSA memory
 
 Before commit `376e105`, every MSA merge without playback held its whole
@@ -250,6 +248,8 @@ and a 10-minute limit (1-minute load average 11.98 at the start, 59.16 at
 the end, other work running): stopped at 600.5 s, unfinished, at 2.06 GiB
 peak RSS. Before the change, the same input with defaults reached 165 GiB
 in 15.5 minutes (see "Reading the comparison").
+
+<!-- compare_cpp: begin (written by bench/compare_cpp.sh; edit the script, not this section) -->
 
 ## Comparison with the C++ tools
 
@@ -374,5 +374,5 @@ A status other than ok gives the time and peak memory of the failed runs, in ita
   (`alignwave msa` with defaults, at 21f98f1) was stopped after 15.5
   minutes at 165 GiB peak RSS. A whole-file DNA MSA of this size is beyond
   what this comparison can run on a shared machine. After the change in
-  "MSA memory" below, the same input stays near 2 GiB (it still did not
+  "MSA memory" above, the same input stays near 2 GiB (it still did not
   finish in 10 minutes).

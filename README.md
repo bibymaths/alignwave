@@ -20,7 +20,7 @@ step named in it:
 | Python (CPython ≥ 3.9) | `pip install alignwave` | the tag, and the owner approves the `publish-pypi` job in the `pypi` environment |
 | Rust crates | `cargo install alignwave-cli`, or `alignwave-core` as a library | the tag (the `publish-crates` job uses the `CARGO_REGISTRY_TOKEN` secret) |
 | Browser app, one file | download `alignwave-web-<version>.html` from the GitHub release | the tag |
-| Browser app, hosted | <https://bibymaths.github.io/alignwave/> | the tag, once the `github-pages` environment allows `v*` tags (it allows only `main` now) |
+| Browser app, hosted | <https://bibymaths.github.io/alignwave/> | the tag (the `github-pages` environment allows `main` and `v*` tags) |
 
 `cargo install alignwave-cli` and a wheel built from the sdist embed the web
 app and the release commit too: the release copies the page and the hash
