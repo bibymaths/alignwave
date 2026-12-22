@@ -28,6 +28,7 @@ Rust workspace for pairwise and multiple sequence alignment: SIMD kernels, a til
 ```
 crates/alignwave-core   # scoring, kernels, DP engine, tiling, pairwise, MSA, IO, bundle, plots
 crates/alignwave-cli    # binary `alignwave` (clap, indicatif)
+crates/alignwave-buildinfo  # build-time helper shared by the CLI and Python crates (git hash, embedded web page)
 crates/alignwave-py     # PyO3 bindings (maturin, abi3-py39)
 crates/alignwave-wasm   # wasm-bindgen bindings for the Web Worker
 web/                    # Vite + Svelte + TS app, built to one self-contained index.html
