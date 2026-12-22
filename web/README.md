@@ -93,12 +93,17 @@ binary is `ALIGNWAVE_BIN`, default `target/release/alignwave`; the port is `ALIG
   - tile size 1, 400 × 400 cells, with the cache cut to 131,072 units
     (`?playback-cells=131072`): 56,592 cells in 225 blocks, 1.87 MiB, that
     is 15.2 bytes per unit, of which about 5.7 KiB per block is the fixed
-    part. At the default budget that is about 61 MiB for about 1.8 million
-    cells. (A tile-size-1 run big enough to fill the default budget takes
-    hours in the browser.)
+    part. At the default budget that would be about 61 MiB for about 1.86
+    million cells: extrapolated from the 131,072-unit run, not measured (a
+    tile-size-1 run big enough to fill the default budget takes hours in
+    the browser).
 
-  The bitmaps add 4 bytes per cell outside these heaps (about 16 MiB at the
-  default tile size), so a full cache is about 64 MiB at either tile size.
+  The bitmaps add 4 bytes per cell outside these heaps, computed from their
+  size, not measured. A full cache at the default budget is then:
+  - tile size 256: 48.3 MiB measured plus about 16 MiB of bitmaps
+    (computed), about 64 MiB;
+  - tile size 1: about 61 MiB (extrapolated) plus about 7 MiB of bitmaps
+    (computed), about 68 MiB.
 
 The about panel (ⓘ in the header) shows the version, the kernel and an
 Environment line (cross-origin isolated, OPFS, worker count, SIMD), which

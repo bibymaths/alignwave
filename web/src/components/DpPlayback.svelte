@@ -22,7 +22,7 @@
   // The recomputed-cell cache is bounded in cell units, whatever the tile
   // size: CACHE_CELLS, or the page's `?playback-cells=<n>` (tests). A block
   // costs its cells (H, E, F and a pixel: 16 bytes each) plus BLOCK_COST
-  // units for its fixed part (objects, array headers, bitmap): about 4.8 KiB
+  // units for its fixed part (objects, array headers, bitmap): about 5.7 KiB
   // a block measured in Chromium (web/README.md), which at tile size 1, 256
   // cells a block, is more than the cells themselves.
   const CACHE_CELLS = cacheCells();
@@ -775,6 +775,8 @@
   onDestroy(() => {
     cancelAnimationFrame(loop);
     cancelAnimationFrame(raf);
+    for (const v of cache.values()) v.img.close();
+    cache = new Map();
   });
 
   // follow the current cell at cell level
