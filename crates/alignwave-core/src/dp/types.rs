@@ -128,6 +128,13 @@ pub struct TileCells {
     pub f: Vec<i32>,
 }
 
+/// Exact cost of a gap of `len >= 1` residues, `open + (len - 1) * extend`,
+/// unclamped (the anchored path sums its parts in `i64`).
+pub(crate) fn gap_cost_i64(gaps: GapModel, len: usize) -> i64 {
+    debug_assert!(len >= 1);
+    gaps.open as i64 + (len as i64 - 1) * gaps.extend as i64
+}
+
 /// Cost of a gap of `len >= 1` residues, `open + (len - 1) * extend`,
 /// clamped at `NEG_INF`. Equal to repeated [`super::tiebreak::sat_add`].
 pub(crate) fn gap_cost(gaps: GapModel, len: usize) -> i32 {

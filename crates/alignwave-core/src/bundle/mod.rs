@@ -172,8 +172,8 @@ pub enum RunStore<'a> {
 }
 
 /// The checkpoint stores of a run's DP runs, by run id. A run without a
-/// store gets no `dp/` tiles, with manifest warning
-/// `dp_tiles_skipped_no_store` naming it. (A pairwise run without a store
+/// store gets no `dp/` tiles; when playback was on (the tiles were asked
+/// for) the manifest gets warning `dp_tiles_skipped_no_store` naming it. (A pairwise run without a store
 /// that is small enough still gets its matrices and heatmap: they are
 /// recomputed by a forward pass into a [`crate::MemStore`].)
 #[derive(Default)]

@@ -30,7 +30,7 @@ use super::hirschberg::{linear_global, LEAF_CELLS};
 use super::pairwise::{prepare, run_id, PairwiseOptions, PairwiseResult, Prepared};
 use super::seed_index::{FmIndexSeed, SeedIndex};
 use super::stats::AlignStats;
-use crate::dp::types::gap_cost;
+use crate::dp::types::gap_cost_i64;
 use crate::dp::{
     run_forward, traceback, CellScorer, CheckpointStore, DpProblem, KernelKind, LcsScorer,
     MemStore, Mode, Op, Path, ResidueScorer, TileGrid,
@@ -74,7 +74,7 @@ pub struct WindowRun {
 pub const MAX_HITS_PER_KMER: usize = 64;
 
 /// [`crate::AnchorPolicy::Auto`] anchors Global and Lcs inputs when
-/// `m * n` exceeds this (see [`anchor_decision`]).
+/// `m * n` exceeds this (see `anchor_decision`).
 pub const AUTO_ANCHOR_CELLS: u128 = 50_000_000_000;
 
 /// What [`super::align`] does about anchoring, from [`anchor_decision`].
@@ -623,11 +623,11 @@ pub(crate) fn try_anchored(
                     (0, 0) => {}
                     (l, 0) => {
                         ops.extend(std::iter::repeat_n(Op::Up, l));
-                        sum += gap_cost(gaps, l) as i64;
+                        sum += gap_cost_i64(gaps, l);
                     }
                     (0, l) => {
                         ops.extend(std::iter::repeat_n(Op::Left, l));
-                        sum += gap_cost(gaps, l) as i64;
+                        sum += gap_cost_i64(gaps, l);
                     }
                     _ => {
                         let (s, p) = cx.window(opts.mode, (ci, anc.qpos), (cj, anc.tpos))?;

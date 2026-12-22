@@ -92,7 +92,10 @@ pub struct PairwiseResult {
     pub gaps: GapModel,
     /// The resolved kernel that ran (never `Auto`).
     pub kernel: KernelKind,
-    /// Notes about how the result was obtained: `"anchored_alignment"`,
+    /// The matrix warnings of the inputs first (`"matrix_fallback"`,
+    /// `"u_scored_as_t"`, `"matrix_alphabet_mismatch"`, `"asymmetric_matrix"`;
+    /// see [`crate::matrix_warnings`]; none in Lcs mode), then notes about
+    /// how the result was obtained: `"anchored_alignment"`,
     /// `"anchoring_fallback"`, `"anchoring_unsupported_mode"`, and
     /// `"seed_kmers_filtered"` whenever an anchoring attempt's seed filter
     /// dropped k-mers (repeats or ambiguous residues; see
@@ -176,6 +179,11 @@ pub fn prepare(a: &SeqRecord, b: &SeqRecord, opts: &PairwiseOptions) -> Result<P
 ///   `local_hits > 1` with `m * n > MAX_MULTI_HIT_CELLS` are
 ///   [`AwError::InvalidInput`].
 /// - The kernel is resolved once ([`KernelKind::resolve`]).
+/// - A full (unanchored) DP whose scores could leave the `i32` range is
+///   [`AwError::InvalidInput`] ([`check_full_range`]).
+/// - Residues the matrix does not have, `U` scored as `T`, an alphabet
+///   that does not match the matrix kind and an asymmetric matrix each give
+///   a warning ([`crate::matrix_warnings`]), except in Mode::Lcs.
 /// - Mode::Lcs uses [`LcsScorer`] and gaps `{0, 0}` (`opts.gaps` is
 ///   ignored; [`PairwiseResult::gaps`] records what ran). Other modes use
 ///   [`ResidueScorer`] over `opts.matrix`.
@@ -241,7 +249,7 @@ fn align_impl(
 ) -> Result<PairwiseResult> {
     let prep = prepare(a, b, opts)?;
     let (m, n) = (a.seq.len(), b.seq.len());
-    let mut warnings = Vec::new();
+    let mut warnings = input_warnings(a, b, opts);
     let attempt = match anchor_decision(opts.anchoring, opts.mode, m, n, auto_threshold) {
         AnchorDecision::Anchor => true,
         AnchorDecision::Full => false,
@@ -258,7 +266,11 @@ fn align_impl(
     if attempt {
         check_anchorable(opts)?;
         match try_anchored(a, b, opts, &prep, store_for, progress)? {
-            Anchored::Done(r) => return Ok(*r),
+            Anchored::Done(mut r) => {
+                warnings.append(&mut r.warnings);
+                r.warnings = warnings;
+                return Ok(*r);
+            }
             Anchored::Fallback {
                 covered,
                 shorter,
@@ -270,6 +282,7 @@ fn align_impl(
         }
     }
     let Prepared { gaps, kernel } = prep;
+    check_full_range(m, n, opts, gaps)?;
 
     let rs;
     let ls;
@@ -325,7 +338,8 @@ impl PairwiseResult {
     ///
     /// It equals [`align`]'s result with `anchoring: Off`, `local_hits: 1`
     /// and `playback: true` for the same DP: the same score, path, rows,
-    /// stats and run id, no warnings and no windows.
+    /// stats, run id and warnings (only the matrix warnings of
+    /// [`crate::matrix_warnings`]), and no windows.
     pub fn from_tiled(
         a: &SeqRecord,
         b: &SeqRecord,
@@ -353,9 +367,32 @@ impl PairwiseResult {
             path,
             scorer,
             Vec::new(),
-            Vec::new(),
+            input_warnings(a, b, opts),
         )
     }
+}
+
+/// The matrix warnings of scoring `a` and `b` with `opts.matrix`
+/// ([`crate::matrix_warnings`]); none in Lcs mode, which scores no matrix.
+fn input_warnings(a: &SeqRecord, b: &SeqRecord, opts: &PairwiseOptions) -> Vec<Warning> {
+    if opts.mode == Mode::Lcs {
+        Vec::new()
+    } else {
+        crate::matrix_warnings(&[a, b], &opts.matrix)
+    }
+}
+
+/// [`crate::check_score_range`] for a full (unanchored) DP of `m x n`
+/// cells under `opts` and the resolved `gaps`: the check [`align`] makes
+/// before a full DP. A caller that runs the full tiled DP itself (the
+/// browser) makes it after [`prepare`].
+pub fn check_full_range(m: usize, n: usize, opts: &PairwiseOptions, gaps: GapModel) -> Result<()> {
+    let (lo, hi) = if opts.mode == Mode::Lcs {
+        (0, crate::SCALE)
+    } else {
+        opts.matrix.score_bounds()
+    };
+    crate::check_score_range(m, n, lo, hi, gaps)
 }
 
 /// A full-DP [`PairwiseResult`] from its parts.

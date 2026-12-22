@@ -192,7 +192,15 @@ fn read_entry(archive: &Archive, rel: &str, limit: u64) -> Result<Vec<u8>> {
         return Err(too_big());
     }
     let mut out = Vec::with_capacity(f.size().min(64 << 20) as usize);
-    f.take(limit.saturating_add(1)).read_to_end(&mut out)?;
+    f.take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| match e.kind() {
+            // zip's checks of the declared size and the CRC.
+            std::io::ErrorKind::InvalidData => {
+                AwError::InvalidInput(format!("bundle entry '{rel}' is corrupt: {e}"))
+            }
+            _ => AwError::Io(e),
+        })?;
     if out.len() as u64 > limit {
         return Err(too_big());
     }

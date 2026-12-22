@@ -84,6 +84,14 @@ fn snapshot_fasta_aln() {
 fn snapshot_clustal() {
     insta::assert_snapshot!("clustal_3seq", s(&|w| write_clustal(&msa3(), w, 60)));
     insta::assert_snapshot!("clustal_blocks", s(&|w| write_clustal(&long_msa(), w, 60)));
+    // Several blocks whose conservation lines carry '*', ':' and '.'.
+    let text = s(&|w| write_clustal(&msa3(), w, 8));
+    let cons: Vec<&str> = text.lines().filter(|l| l.starts_with(' ')).collect();
+    assert_eq!(cons.len(), 3, "{text}");
+    for sym in ['*', ':', '.'] {
+        assert!(cons.iter().any(|l| l.contains(sym)), "{sym} in {text}");
+    }
+    insta::assert_snapshot!("clustal_blocks_symbols", text);
 }
 
 #[test]

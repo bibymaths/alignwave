@@ -173,7 +173,9 @@ fn identity_matrix(msa: &Msa) -> Vec<Vec<f64>> {
 ///
 /// `MsaResult.steps` holds only the chosen builder's merges; refinement
 /// records none. [`SeqRecord`] carries no warnings, so `warnings` holds only
-/// the driver's own.
+/// the driver's own: the matrix warnings of the inputs
+/// ([`crate::matrix_warnings`]) first, then `gap_search` and
+/// `refine_no_improvement`.
 ///
 /// Errors: as above; errors of every stage propagate.
 pub fn run_msa(
@@ -269,7 +271,8 @@ pub fn prepare_msa(
         kernel,
     };
     let m = &opts.matrix;
-    let mut warnings = Vec::new();
+    let refs: Vec<&SeqRecord> = seqs.iter().collect();
+    let mut warnings = crate::matrix_warnings(&refs, m);
 
     let (gaps, grid) = match opts.gaps {
         Some(g) => (g, None),

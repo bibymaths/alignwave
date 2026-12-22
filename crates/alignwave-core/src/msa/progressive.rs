@@ -47,7 +47,7 @@ impl Default for MsaDp {
 /// merge them: the rows of `a`
 /// then the rows of `b`, ids likewise.
 ///
-/// Cell scores are [`ProfileScorer`]'s (residue vs gap inside a column
+/// Cell scores are [`super::ProfileScorer`]'s (residue vs gap inside a column
 /// costs [`GapModel::extend`]); whole-column gaps cost `g` as in pairwise
 /// DP. For two one-row MSAs this is exactly the pairwise Global DP: the same
 /// score, path and tie-breaking as [`crate::align()`].
@@ -58,7 +58,7 @@ impl Default for MsaDp {
 /// events.
 ///
 /// Errors: [`AwError::InvalidInput`] for an invalid MSA (see
-/// [`Profile::from_msa`]), gaps outside `open <= extend <= 0` or tile 0;
+/// [`super::Profile::from_msa`]), gaps outside `open <= extend <= 0` or tile 0;
 /// [`AwError::Unsupported`] for a kernel that cannot run here; store errors
 /// unchanged.
 pub fn merge_msas(
@@ -191,7 +191,7 @@ fn check_tree(tree: &Tree, n: usize) -> Result<()> {
 ///
 /// Every internal node of `tree`, in [`Tree::merge_order`], merges its two
 /// children's MSAs with a profile-profile [`Mode::Global`] DP through the
-/// tiled engine ([`ProfileScorer`], tile and kernel from `dp`), as in
+/// tiled engine ([`super::ProfileScorer`], tile and kernel from `dp`), as in
 /// [`merge_msas`]: the left child's rows become DP rows, the right child's
 /// DP columns.
 ///
@@ -206,7 +206,7 @@ fn check_tree(tree: &Tree, n: usize) -> Result<()> {
 ///
 /// Objective vs SP: the DP maximises the profile objective, in which a
 /// residue-vs-gap pair inside a column always costs `extend`, never `open`
-/// (see [`ProfileScorer`]); it is not the [`super::sp_score`] of the
+/// (see [`super::ProfileScorer`]); it is not the [`super::sp_score`] of the
 /// result. [`super::best_of`] compares SP scores.
 ///
 /// Output: rows in input order (`seqs[k]` is row `k`, id `seqs[k].id`),

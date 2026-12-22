@@ -294,8 +294,10 @@ fn support_tsv(rows: &[SupportRow]) -> Vec<u8> {
 ///   one line per row); `alignment/<id>.stats.json`:
 ///   [`write_pair_stats_json`]; `alignment/stats.tsv`: one row per result.
 /// - `dp/<id>/t_<ti>_<tj>.awdp`: the run's tiles (and `dp/<window id>/`
-///   for each window of an anchored run), when `stores` has them; a run or
-///   window without one gets warning `dp_tiles_skipped_no_store`.
+///   for each window of an anchored run), when `stores` has them. With
+///   `opts.playback` (the tiles were asked for), a run or window without
+///   one gets warning `dp_tiles_skipped_no_store`; without playback there
+///   are no tiles and no warning.
 /// - `dp/<id>/h.tsv` ([`write_full_matrix_tsv`], via [`assemble_h`]) and
 ///   `dp/<id>/traceback.tsv` ([`write_traceback_tsv`], via
 ///   [`traceback_chars`]) for a non-anchored result with
@@ -506,15 +508,15 @@ pub fn write_pairwise_bundle_pairs(
             } else {
                 (None, None)
             };
-        if !anchored && given.is_none() {
+        if opts.playback && !anchored && given.is_none() {
             f.warn(
                 "dp_tiles_skipped_no_store",
-                format!("{id}: no checkpoint store (playback off); no dp/{dir}/ tiles"),
+                format!("{id}: no checkpoint store; no dp/{dir}/ tiles"),
                 Some(id),
             );
         }
         for w in &r.windows {
-            if stores.get(&w.run_id).is_none() {
+            if opts.playback && stores.get(&w.run_id).is_none() {
                 f.warn(
                     "dp_tiles_skipped_no_store",
                     format!(
@@ -901,7 +903,8 @@ fn merge_heatmaps(
 ///   run: `bo.command`, `bo.bundle_name`, the input names, the alphabet
 ///   and `opts.refine_rounds` as `iterations`).
 /// - `manifest.json` (seeds `[opts.seed]`, kernel [`MsaResult::kernel`];
-///   warning `dp_tiles_skipped_no_store` per merge without a store),
+///   with `opts.playback`, warning `dp_tiles_skipped_no_store` per merge
+///   without a store; without playback no tiles and no warning),
 ///   `viewer.html`.
 ///
 /// Errors: an invalid MSA, run-id and input-name collisions
@@ -940,7 +943,7 @@ pub fn write_msa_bundle(
                 tile: opts.tile,
             };
             f.tiles(&dir, st, grid, meta)?;
-        } else {
+        } else if opts.playback {
             f.warn(
                 "dp_tiles_skipped_no_store",
                 format!("{}: no checkpoint store; no dp/{dir}/ tiles", s.run_id),

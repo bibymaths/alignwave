@@ -30,7 +30,8 @@ pub use multi_local::MAX_MULTI_HIT_CELLS;
 #[doc(hidden)]
 pub use pairwise::align_with_auto_threshold;
 pub use pairwise::{
-    align, prepare, run_id as pairwise_run_id, PairwiseOptions, PairwiseResult, Prepared,
+    align, check_full_range, prepare, run_id as pairwise_run_id, PairwiseOptions, PairwiseResult,
+    Prepared,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "awry"))]
 pub use seed_index::AwrySeed;

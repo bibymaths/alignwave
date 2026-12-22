@@ -39,7 +39,8 @@ pub use msa::{
 };
 pub use progress::{NoProgress, ProgressEvent, ProgressSink};
 pub use scoring::{
-    default_matrix, from_units, to_units, GapModel, SubstMatrix, MAX_GAP_UNITS, SCALE,
+    check_score_range, default_matrix, from_units, matrix_warnings, to_units, GapModel, Lookup,
+    SubstMatrix, MAX_GAP_UNITS, MAX_MATRIX_UNITS, MAX_SCORE_UNITS, SCALE,
 };
 
 /// Crate version, as recorded in result manifests.

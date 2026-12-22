@@ -64,7 +64,7 @@ pub(crate) fn runs(cols: &[Column], m: Option<&SubstMatrix>) -> Vec<Run> {
         }
         let run = out.last_mut().expect("run just opened");
         run.len += 1;
-        if c.a == c.b {
+        if c.a.eq_ignore_ascii_case(&c.b) {
             run.identities += 1;
             run.similar += 1;
         } else if m.is_some_and(|m| m.score(c.a, c.b) >= 0) {

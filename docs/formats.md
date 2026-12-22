@@ -244,7 +244,7 @@ CLI's `--pair-all`) has `pairs` (`[[a id, b id], ...]`) in place of `a` and
 `refine_iters`, `seed`, `tile`, `kernel`, `playback`, `png`, `no_inputs`.
 
 Bundle warnings, each with the `run_id` it is about:
-`dp_tiles_skipped_no_store` (a pairwise run, window or MSA merge without a
+`dp_tiles_skipped_no_store` (playback was on, but a pairwise run, window or MSA merge has no
 checkpoint store: no `dp/<id>/` tiles), `full_matrix_skipped` (anchored, or
 more than 4 000 000 cells), `dp_heatmap_skipped_no_store` (a pairwise run
 with no store and too large to recompute, or an anchored run without any
@@ -343,7 +343,7 @@ defaults (`-gapopen 10.0 -gapextend 0.5`, the EMBOSS needle manual page):
 | PAM70 | −10 | −1 |
 | PAM250 | −14 | −2 |
 
-Any other matrix (PAM120, a matrix file, a match/mismatch matrix) needs an
+Any other matrix (PAM40, PAM120, PAM200, a matrix file, a match/mismatch matrix) needs an
 explicit reference model: `MsaOptions::ref_gaps` / `gap_search(.., ref_gaps,
 ..)`, `--ref-gaps OPEN,EXTEND` on the CLI. Without one, a grid search is
 `InvalidInput("no reference gap model for matrix NAME; pass ref_gaps

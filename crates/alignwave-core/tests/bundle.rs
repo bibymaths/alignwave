@@ -250,8 +250,19 @@ fn msa_bundle_has_every_spec_path_and_round_trips_manifest() {
         .iter()
         .any(|w| w.code == "dp_tiles_skipped_no_store"));
     // Without stores: no tiles, one warning per merge naming it.
-    let c2 = write_msa_bundle(&r, &opts, &RunStores::new(), &bo).unwrap();
+    let mut on = opts.clone();
+    on.playback = true;
+    let c2 = write_msa_bundle(&r, &on, &RunStores::new(), &bo).unwrap();
     assert!(!c2.paths().iter().any(|p| p.starts_with("dp/")));
+    // Without playback nothing was asked for: no tiles and no warning.
+    let mut off = opts.clone();
+    off.playback = false;
+    let c3 = write_msa_bundle(&r, &off, &RunStores::new(), &bo).unwrap();
+    assert!(!c3
+        .manifest
+        .warnings
+        .iter()
+        .any(|w| w.code == "dp_tiles_skipped_no_store"));
     let skipped: Vec<&str> = c2
         .manifest
         .warnings
@@ -474,13 +485,36 @@ fn anchored_and_storeless_runs_bundle_with_warnings() {
     assert_has(&n, &format!("plots/dp_heatmap_global_{id}.svg"));
     assert!(!n.iter().any(|p| p.ends_with(".awdp")));
     let w: Vec<&ManifestWarning> = bd.manifest().warnings.iter().collect();
+    // Playback off: no tiles were asked for, so no warning about them (M5).
     assert!(
-        w.iter()
-            .any(|w| w.code == "dp_tiles_skipped_no_store" && w.run_id.as_deref() == Some(id)),
+        !w.iter().any(|w| w.code == "dp_tiles_skipped_no_store"),
         "{w:?}"
     );
     assert!(!w.iter().any(|w| w.code == "full_matrix_skipped"), "{w:?}");
     assert!(bd.store(id).is_err(), "no tiles: store is an error");
+    // Playback on but the store missing: the asked-for tiles are skipped.
+    let on = PairwiseOptions {
+        playback: true,
+        ..opts.clone()
+    };
+    let c = write_pairwise_bundle(
+        std::slice::from_ref(&r),
+        &a,
+        &b,
+        &on,
+        &RunStores::new(),
+        &bopts(pair_inputs()),
+    )
+    .unwrap();
+    assert!(
+        c.manifest
+            .warnings
+            .iter()
+            .any(|w| w.code == "dp_tiles_skipped_no_store"
+                && w.run_id.as_deref() == Some(id.as_str())),
+        "{:?}",
+        c.manifest.warnings
+    );
 
     // An anchored result (forced, with playback): windows and one stitched
     // heatmap (R69).
@@ -1536,13 +1570,24 @@ fn deflate_bomb_is_refused_by_declared_and_by_actual_size() {
         other => panic!("{:?}", other.map(|v| v.len())),
     }
     assert!(b.file("report/zeros.bin").is_none());
-    // A forged (small) declared size: the bounded read stops it.
+    // A forged (small) declared size: zip's own check of the declared size
+    // stops it (the bounded read is the second line of defence).
     let mut forged = bytes.clone();
     let size = (len as u32).to_le_bytes();
     let small = 100u32.to_le_bytes();
     assert!(splice(&mut forged, &size, &small) >= 1);
     let b = Bundle::open_with_entry_limit(&forged, LIMIT).unwrap();
-    assert!(b.read("report/zeros.bin").is_err());
+    match b.read("report/zeros.bin") {
+        Err(AwError::InvalidInput(m)) => assert!(
+            m.contains("bundle entry 'report/zeros.bin' is corrupt")
+                && m.contains("larger than its declared uncompressed size"),
+            "{m}"
+        ),
+        other => panic!(
+            "expected the size-limit error, got {:?}",
+            other.map(|v| v.len())
+        ),
+    }
     // The limits are what the docs say.
     assert_eq!(alignwave_core::bundle::MAX_ENTRY_BYTES, 256 << 20);
     assert_eq!(

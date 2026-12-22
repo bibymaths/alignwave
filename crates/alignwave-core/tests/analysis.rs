@@ -367,9 +367,47 @@ fn compare_methods_all_modes_on_fixtures() {
     let rev: Vec<PairwiseResult> = results.iter().rev().cloned().collect();
     let names: Vec<String> = compare_methods(&rev).into_iter().map(|r| r.0).collect();
     assert_eq!(names, ["lcs", "semiglobal", "local", "global"]);
+    // The report's rows order the modes as expected: local and semiglobal
+    // free some end gaps, so they score at least global; the LCS length is
+    // at least global's identities and at most the shorter sequence.
+    let score = |n: &str| rows.iter().find(|r| r.0 == n).unwrap().2;
+    assert!(score("local") >= score("global"), "{rows:?}");
+    assert!(score("semiglobal") >= score("global"), "{rows:?}");
+    assert!(score("local") >= score("semiglobal"), "{rows:?}");
+    let lcs = score("lcs");
+    assert_eq!(
+        lcs, rows[3].1.identities as f64,
+        "LCS score is its match count"
+    );
+    assert!(lcs >= rows[0].1.identities as f64, "{rows:?}");
+    assert!(lcs <= a.seq.len().min(b.seq.len()) as f64, "{rows:?}");
+    for (name, st, _) in &rows {
+        assert!(st.identities <= st.similarities, "{name}: {st:?}");
+        assert_eq!(
+            st.identity_pct,
+            100.0 * st.identities as f64 / st.length as f64,
+            "{name}"
+        );
+    }
     for r in &results {
-        let _ = conserved_blocks(r, 5, 0.8);
-        let _ = substitution_counts(r);
+        let diag = r.path.ops.iter().filter(|o| **o == Op::Diag).count();
+        let subs = substitution_counts(r);
+        assert_eq!(
+            subs.iter().map(|s| s.2).sum::<usize>(),
+            diag,
+            "{:?}",
+            r.mode
+        );
+        let same: usize = subs.iter().filter(|s| s.0 == s.1).map(|s| s.2).sum();
+        assert_eq!(same, r.stats.identities, "{:?}", r.mode);
+        for blk in conserved_blocks(r, 5, 0.8) {
+            assert!(blk.len >= 5 && blk.identity >= 0.8, "{blk:?}");
+            assert!(blk.a_start + blk.len <= a.seq.len() && blk.b_start + blk.len <= b.seq.len());
+            let same = (0..blk.len)
+                .filter(|k| a.seq[blk.a_start + k] == b.seq[blk.b_start + k])
+                .count();
+            assert_eq!(same as f64 / blk.len as f64, blk.identity, "{blk:?}");
+        }
         let o = PairwiseOptions::defaults(Alphabet::Protein, r.mode);
         let rep = residue_support(r, &a.seq, &b.seq, &o, None, 5).unwrap();
         assert_eq!(rep.rows.len(), a.seq.len());

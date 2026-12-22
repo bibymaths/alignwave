@@ -20,9 +20,15 @@ directory. The last line of the summary names it.
 FASTA, plain or gzip, several records per file. The alphabet (DNA, RNA,
 protein) is detected from the sequences unless `--alphabet` is given. RNA is
 scored with U as T and written as it was read. The tool never changes input
-silently. Case folding, U→T for scoring, unknown characters and renamed or
-de-duplicated headers each produce a warning. Warnings go to stderr and into
-the bundle's `manifest.json`.
+silently. Case folding, U→T for scoring (`u_scored_as_t`), unknown
+characters, renamed or de-duplicated headers, a leading UTF-8 byte-order mark
+(`utf8_bom`, removed) and old Mac line endings (`cr_line_endings`: a lone CR
+reads as a line end) each produce a warning. So do residues the substitution
+matrix does not have (`matrix_fallback`, with each letter's count: they score
+as the matrix's `*`, `N` or `X` row, or its minimum), sequences whose alphabet
+does not match the matrix (`matrix_alphabet_mismatch`, e.g. protein under
+EDNAFULL) and a matrix that is not symmetric (`asymmetric_matrix`). Warnings
+go to stderr and into the bundle's `manifest.json`.
 
 `align` uses the first record of each file. `--pair-all` aligns every
 query record against every target record into one bundle.
@@ -30,7 +36,7 @@ query record against every target record into one bundle.
 ## Scoring
 
 - `--matrix NAME|PATH`: a built-in matrix (EDNAFULL, BLOSUM45/50/62/80/90,
-  PAM30/70/120/250) or an NCBI-format matrix file. The default is EDNAFULL
+  PAM30/40/70/120/200/250) or an NCBI-format matrix file. The default is EDNAFULL
   for DNA/RNA and BLOSUM62 for protein. A built-in name wins over a file of
   the same name, so write `./NAME` to load the file.
 - Gaps: the first residue of a gap costs `--gap-open`, each further residue

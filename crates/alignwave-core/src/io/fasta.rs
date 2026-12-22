@@ -34,9 +34,40 @@ pub fn read_fasta(path: &Path) -> Result<(Vec<SeqRecord>, Vec<Warning>)> {
 
 /// Parse FASTA from memory (the browser path). `source` names the origin in
 /// warnings and records.
+///
+/// A leading UTF-8 byte-order mark is removed (warning `utf8_bom`), and a
+/// lone `\r` not followed by `\n` (old Mac line endings) ends a line like
+/// `\n` (warning `cr_line_endings`); `\r\n` needs no change.
 pub fn parse_fasta(bytes: &[u8], source: &str) -> Result<(Vec<SeqRecord>, Vec<Warning>)> {
     let mut records = Vec::new();
     let mut warnings = Vec::new();
+    let bytes = match bytes.strip_prefix(b"\xEF\xBB\xBF") {
+        Some(rest) => {
+            warnings.push(Warning {
+                code: "utf8_bom",
+                message: format!("{source}: leading UTF-8 byte-order mark removed"),
+            });
+            rest
+        }
+        None => bytes,
+    };
+    let lone_cr = |i: usize| bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n');
+    let normalised: Vec<u8>;
+    let lone = (0..bytes.len()).filter(|&i| lone_cr(i)).count();
+    let bytes = if lone > 0 {
+        warnings.push(Warning {
+            code: "cr_line_endings",
+            message: format!(
+                "{source}: {lone} carriage return(s) without a line feed read as line ends"
+            ),
+        });
+        normalised = (0..bytes.len())
+            .map(|i| if lone_cr(i) { b'\n' } else { bytes[i] })
+            .collect();
+        &normalised[..]
+    } else {
+        bytes
+    };
     // (header, header line number, raw sequence bytes)
     let mut cur: Option<(String, usize, Vec<u8>, bool)> = None;
 

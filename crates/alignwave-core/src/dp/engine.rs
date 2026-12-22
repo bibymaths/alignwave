@@ -42,7 +42,7 @@ pub struct ForwardSummary {
     pub end: (usize, usize),
     pub grid: TileGrid,
     /// The kernel the forward pass ran (never [`KernelKind::Auto`]).
-    /// [`recompute_tile`] and [`super::traceback`] recompute with it, so
+    /// [`recompute_tile`] and [`super::traceback()`] recompute with it, so
     /// recomputed cells come from the kernel that wrote the boundaries.
     pub kernel: KernelKind,
 }

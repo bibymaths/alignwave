@@ -57,7 +57,7 @@ const REFERENCE_GAPS: [(&str, f64, f64); 9] = [
 /// BLOSUM50 −13/−2, BLOSUM80 −10/−1, BLOSUM90 −10/−1, PAM30 −9/−1,
 /// PAM70 −10/−1, PAM250 −14/−2 (NCBI `blastp` defaults; EDNAFULL: EMBOSS
 /// `needle` defaults). `None` for any other
-/// matrix (PAM120, a matrix file, [`SubstMatrix::simple`]).
+/// matrix (PAM40, PAM120, PAM200, a matrix file, [`SubstMatrix::simple`]).
 pub fn reference_gaps(m: &SubstMatrix) -> Option<GapModel> {
     REFERENCE_GAPS
         .iter()

@@ -65,7 +65,12 @@ pub(crate) const LEAF_CELLS: usize = 4096;
 /// [`Mode::Global`] (same ops, ties included); see the module docs for
 /// how. Uses the best available kernel ([`KernelKind::Auto`]).
 ///
-/// `g` must satisfy `open <= extend <= 0` (as [`GapModel::new`] enforces).
+/// # Panics
+///
+/// When `g` breaks `open <= extend <= 0` (which [`GapModel::new`]
+/// enforces; the fields are public, so a struct literal can bypass it).
+/// The check runs in release builds too: an invalid model would otherwise
+/// give a wrong path silently.
 pub fn hirschberg(a: &[u8], b: &[u8], m: &SubstMatrix, g: GapModel) -> (i32, Path) {
     hirschberg_leaf(a, b, m, g, LEAF_CELLS)
 }
@@ -80,6 +85,10 @@ pub fn hirschberg_leaf(
     g: GapModel,
     leaf_cells: usize,
 ) -> (i32, Path) {
+    assert!(
+        g.open <= g.extend && g.extend <= 0,
+        "hirschberg: gap open must be <= gap extend <= 0, got {g:?}"
+    );
     let kernel = KernelKind::Auto
         .resolve()
         .expect("KernelKind::Auto always resolves");

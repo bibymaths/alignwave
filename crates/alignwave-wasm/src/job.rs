@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use alignwave_core::align::{pairwise_run_id, prepare, Prepared};
+use alignwave_core::align::{check_full_range, pairwise_run_id, prepare, Prepared};
 use alignwave_core::dp::{left_for_masked, top_for_masked, EndTracker, ForwardSummary};
 use alignwave_core::io::TileMeta;
 use alignwave_core::msa::{MergeScorer, MsaOptions, MsaResult, RowBonus};
@@ -332,6 +332,7 @@ fn pairwise_job(spec: JobSpec) -> Result<Job> {
     o.anchoring = AnchorPolicy::Off;
     o.playback = true;
     let prep = prepare(&ra, &rb, &o)?;
+    check_full_range(ra.seq.len(), rb.seq.len(), &o, prep.gaps)?;
     let scorer: Box<dyn CellScorer> = if o.mode == Mode::Lcs {
         Box::new(SeqScorer::lcs(&ra.seq, &rb.seq))
     } else {

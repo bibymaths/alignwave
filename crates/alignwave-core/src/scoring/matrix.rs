@@ -5,7 +5,12 @@ use crate::{AwError, Result};
 
 const NONE: u8 = 255;
 
-const BUILTINS: [(&str, &str); 10] = [
+/// Largest substitution score magnitude, in quarter units (`2^20`, a score
+/// of 262144), as [`super::MAX_GAP_UNITS`] for gaps: larger values are an
+/// error when a matrix is parsed or built.
+pub const MAX_MATRIX_UNITS: i32 = 1 << 20;
+
+const BUILTINS: [(&str, &str); 12] = [
     ("EDNAFULL", include_str!("../../data/matrices/EDNAFULL")),
     ("BLOSUM45", include_str!("../../data/matrices/BLOSUM45")),
     ("BLOSUM50", include_str!("../../data/matrices/BLOSUM50")),
@@ -13,10 +18,23 @@ const BUILTINS: [(&str, &str); 10] = [
     ("BLOSUM80", include_str!("../../data/matrices/BLOSUM80")),
     ("BLOSUM90", include_str!("../../data/matrices/BLOSUM90")),
     ("PAM30", include_str!("../../data/matrices/PAM30")),
+    ("PAM40", include_str!("../../data/matrices/PAM40")),
     ("PAM70", include_str!("../../data/matrices/PAM70")),
     ("PAM120", include_str!("../../data/matrices/PAM120")),
+    ("PAM200", include_str!("../../data/matrices/PAM200")),
     ("PAM250", include_str!("../../data/matrices/PAM250")),
 ];
+
+/// How [`SubstMatrix::lookup`] scores one residue byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup {
+    /// One of the matrix's own residues.
+    Own,
+    /// `U` scored as `T` (nucleotide matrix without a `U` row).
+    AsT,
+    /// Not in the matrix: scored as its fallback row or minimum.
+    Fallback,
+}
 
 /// A square substitution matrix; scores are in quarter units.
 ///
@@ -31,6 +49,15 @@ pub struct SubstMatrix {
     /// plus a virtual minimum-score slot when the matrix has no fallback row.
     size: usize,
     table: Vec<i32>,
+    /// `own[b]`: byte `b` (either case) is one of the matrix's own residues.
+    own: [bool; 256],
+    /// `U`/`u` score as `T` (the RNA alias of a nucleotide matrix).
+    u_alias: bool,
+    /// The matrix has none of the protein-only letters `E F I L P Q`.
+    nucleotide: bool,
+    /// The row unknown residues score as: `Some(letter)` for the `*`, `N`
+    /// or `X` row, `None` for the virtual matrix-minimum slot.
+    fallback: Option<u8>,
 }
 
 impl SubstMatrix {
@@ -110,10 +137,19 @@ impl SubstMatrix {
                 let v: i32 = t
                     .parse()
                     .map_err(|_| perr(ln, format!("not an integer: '{t}'")))?;
-                r.push(
-                    v.checked_mul(SCALE)
-                        .ok_or_else(|| perr(ln, format!("value {v} out of range")))?,
-                );
+                match v.checked_mul(SCALE) {
+                    Some(u) if u.abs() <= MAX_MATRIX_UNITS => r.push(u),
+                    _ => {
+                        return Err(perr(
+                            ln,
+                            format!(
+                                "value {v} out of range (matrix values must be within \
+                                 +-{})",
+                                MAX_MATRIX_UNITS / SCALE
+                            ),
+                        ))
+                    }
+                }
             }
             vals.push(r);
         }
@@ -133,6 +169,12 @@ impl SubstMatrix {
     /// Match/mismatch matrix over `alphabet` (match on identical residues).
     pub fn simple(matches: f64, mismatch: f64, alphabet: &[u8]) -> Result<SubstMatrix> {
         let (m, x) = (to_units(matches)?, to_units(mismatch)?);
+        if m.abs() > MAX_MATRIX_UNITS || x.abs() > MAX_MATRIX_UNITS {
+            return Err(AwError::InvalidInput(format!(
+                "match/mismatch scores must be within +-{} (match {matches}, mismatch {mismatch})",
+                MAX_MATRIX_UNITS / SCALE
+            )));
+        }
         let letters: Vec<u8> = alphabet.iter().map(|c| c.to_ascii_uppercase()).collect();
         for (k, l) in letters.iter().enumerate() {
             if letters[..k].contains(l) {
@@ -156,18 +198,23 @@ impl SubstMatrix {
     fn assemble(name: &str, letters: &[u8], table: Vec<i32>) -> SubstMatrix {
         let n = letters.len();
         let mut idx = [NONE; 256];
+        let mut own = [false; 256];
         for (k, &l) in letters.iter().enumerate() {
             idx[l as usize] = k as u8;
             idx[l.to_ascii_lowercase() as usize] = k as u8;
+            own[l as usize] = true;
+            own[l.to_ascii_lowercase() as usize] = true;
         }
         // RNA alias: U scores as T only for nucleotide matrices (no U and none
         // of the protein-only letters E F I L P Q).
         let protein = b"EFILPQ".iter().any(|c| idx[*c as usize] != NONE);
-        if !protein && idx[b'U' as usize] == NONE && idx[b'T' as usize] != NONE {
+        let u_alias = !protein && idx[b'U' as usize] == NONE && idx[b'T' as usize] != NONE;
+        if u_alias {
             idx[b'U' as usize] = idx[b'T' as usize];
             idx[b'u' as usize] = idx[b'T' as usize];
         }
-        let fallback = b"*NX".iter().map(|c| idx[*c as usize]).find(|&i| i != NONE);
+        let fallback_letter = b"*NX".iter().copied().find(|c| idx[*c as usize] != NONE);
+        let fallback = fallback_letter.map(|c| idx[c as usize]);
         let (stride, table, unknown) = match fallback {
             Some(f) => (n, table, f),
             None => {
@@ -191,7 +238,49 @@ impl SubstMatrix {
             idx,
             size: stride,
             table,
+            own,
+            u_alias,
+            nucleotide: !protein,
+            fallback: fallback_letter,
         }
+    }
+
+    /// How residue byte `b` is scored: [`Lookup::Own`] for one of the
+    /// matrix's residues (either case), [`Lookup::AsT`] for `U` under the
+    /// RNA alias, [`Lookup::Fallback`] for anything else.
+    pub fn lookup(&self, b: u8) -> Lookup {
+        if self.own[b as usize] {
+            Lookup::Own
+        } else if self.u_alias && b.eq_ignore_ascii_case(&b'U') {
+            Lookup::AsT
+        } else {
+            Lookup::Fallback
+        }
+    }
+
+    /// `true` for a nucleotide matrix (none of the protein-only letters
+    /// `E F I L P Q`).
+    pub fn is_nucleotide(&self) -> bool {
+        self.nucleotide
+    }
+
+    /// The letter of the row unknown residues score as (`*`, `N` or `X`),
+    /// or `None` when they score as the matrix minimum.
+    pub fn fallback_row(&self) -> Option<u8> {
+        self.fallback
+    }
+
+    /// The first pair `(a, b)` with `M[a][b] != M[b][a]`, as letters.
+    pub fn asymmetry(&self) -> Option<(u8, u8)> {
+        let letters: Vec<u8> = (b'!'..=b'~').filter(|c| self.own[*c as usize]).collect();
+        for (k, &a) in letters.iter().enumerate() {
+            for &b in &letters[k + 1..] {
+                if self.score(a, b) != self.score(b, a) {
+                    return Some((a, b));
+                }
+            }
+        }
+        None
     }
 
     /// Score of aligning `a` with `b`, in quarter units.

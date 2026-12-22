@@ -31,7 +31,20 @@ impl Path {
     /// whole of both sequences; for Local and SemiGlobal it is only the
     /// aligned subsequences (unaligned flanks and free end gaps are not
     /// included).
+    ///
+    /// # Panics
+    ///
+    /// When `a` or `b` is shorter than the path needs (`end.0 > a.len()` or
+    /// `end.1 > b.len()`), i.e. they are not the sequences the path was
+    /// computed for.
     pub fn aligned(&self, a: &[u8], b: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        assert!(
+            self.end.0 <= a.len() && self.end.1 <= b.len(),
+            "Path::aligned: path ends at {:?} but the sequences have lengths ({}, {})",
+            self.end,
+            a.len(),
+            b.len()
+        );
         let (mut i, mut j) = self.start;
         let mut x = Vec::with_capacity(self.ops.len());
         let mut y = Vec::with_capacity(self.ops.len());
@@ -155,7 +168,7 @@ fn check_reachable(mode: Mode, s: &ForwardSummary, mask: &TileMask) -> Result<()
 /// enters from the boundaries in `store` with `s.kernel` (the kernel that
 /// wrote them; `p.kernel` is ignored).
 ///
-/// Matches [`super::reference`] exactly (ops, start, end):
+/// Matches `dp::reference` (feature `testing`) exactly (ops, start, end):
 /// - Global/Lcs: forced moves along row 0 / col 0 to `start = (0, 0)`.
 /// - Local: stops at the first H-layer cell with `H == 0` (that cell is
 ///   `start`); an end of `(0, 0)` gives an empty path.

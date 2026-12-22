@@ -147,3 +147,85 @@ fn invalid_utf8_header_warns() {
     assert_eq!(hw.len(), 1);
     assert!(hw[0].message.contains(&r[0].id) && hw[0].message.contains("x.fa"));
 }
+
+#[test]
+fn space_after_gt_and_bare_gt_are_empty_id_errors() {
+    for input in [&b"> a\nACGT\n"[..], b">\nACGT\n", b">ok\nAC\n>\nGT\n"] {
+        match parse_fasta(input, "x.fa") {
+            Err(AwError::Parse { msg, file, .. }) => {
+                assert!(msg.contains("empty record id"), "{msg}");
+                assert_eq!(file, "x.fa");
+            }
+            other => panic!("expected Parse for {input:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn multi_member_gzip_reads_every_member() {
+    // bgzip and `cat a.gz b.gz` give several gzip members in one file.
+    let dir = tempfile::tempdir().unwrap();
+    let gz = dir.path().join("two.fa.gz");
+    let mut bytes = Vec::new();
+    for part in [&b">a\nACGT\n"[..], b">b\nGGCC\nTT\n"] {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(part).unwrap();
+        bytes.extend(enc.finish().unwrap());
+    }
+    std::fs::write(&gz, &bytes).unwrap();
+    let (r, w) = read_fasta(&gz).unwrap();
+    assert_eq!(r.len(), 2);
+    assert_eq!((r[0].id.as_str(), &r[0].seq[..]), ("a", &b"ACGT"[..]));
+    assert_eq!((r[1].id.as_str(), &r[1].seq[..]), ("b", &b"GGCCTT"[..]));
+    assert!(w.is_empty(), "{w:?}");
+}
+
+#[test]
+fn lone_header_at_eof_is_error() {
+    match parse_fasta(b">a\nACGT\n>last", "x") {
+        Err(AwError::InvalidInput(m)) => {
+            assert!(m.contains("'last'") && m.contains("no residues"), "{m}")
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
+
+#[test]
+fn rna_unknown_maps_to_n() {
+    let (r, w) = parse_fasta(b">r\nACGUU#AGU\n", "x").unwrap();
+    assert_eq!(r[0].seq, b"ACGUUNAGU");
+    assert_eq!(detect_alphabet(&r[0].seq), Alphabet::Rna);
+    assert_eq!(codes(&w), ["unknown_residue"]);
+    assert!(w[0].message.contains("'N'"), "{}", w[0].message);
+}
+
+#[test]
+fn utf8_bom_is_stripped_with_warning() {
+    let (r, w) = parse_fasta(b"\xEF\xBB\xBF>a\nACGT\n", "bom.fa").unwrap();
+    assert_eq!(r[0].id, "a");
+    assert_eq!(r[0].seq, b"ACGT");
+    assert_eq!(codes(&w), ["utf8_bom"]);
+    assert!(w[0].message.contains("bom.fa"), "{}", w[0].message);
+    // A BOM-like sequence later in the file is not touched.
+    assert!(parse_fasta(b">a\n\xEF\xBB\xBFACGT\n", "x")
+        .is_ok_and(|(_, w)| !codes(&w).contains(&"utf8_bom")));
+}
+
+#[test]
+fn cr_only_line_endings_read_with_warning() {
+    let (r, w) = parse_fasta(b">a one\rACGT\rAC\r>b\rGG\r", "mac.fa").unwrap();
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0].id, "a");
+    assert_eq!(r[0].description, "one");
+    assert_eq!(r[0].seq, b"ACGTAC");
+    assert_eq!(r[1].seq, b"GG");
+    assert_eq!(codes(&w), ["cr_line_endings"]);
+    assert!(
+        w[0].message.contains("5 carriage return"),
+        "{}",
+        w[0].message
+    );
+    // CRLF needs no change and gives no warning.
+    let (_, w) = parse_fasta(b">a\r\nACGT\r\n", "x").unwrap();
+    assert!(w.is_empty(), "{w:?}");
+}

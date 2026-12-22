@@ -1,3 +1,4 @@
+use alignwave_core::msa::{run_msa, MsaOptions};
 use alignwave_core::*;
 
 #[test]
@@ -30,8 +31,8 @@ fn quarter_units() {
 #[test]
 fn all_builtins_load() {
     for n in [
-        "EDNAFULL", "BLOSUM45", "BLOSUM50", "BLOSUM62", "BLOSUM80", "BLOSUM90", "PAM30", "PAM70",
-        "PAM120", "PAM250",
+        "EDNAFULL", "BLOSUM45", "BLOSUM50", "BLOSUM62", "BLOSUM80", "BLOSUM90", "PAM30", "PAM40",
+        "PAM70", "PAM120", "PAM200", "PAM250",
     ] {
         SubstMatrix::builtin(n).unwrap();
     }
@@ -212,4 +213,209 @@ fn gap_magnitudes_are_capped_at_2_pow_20_units() {
     assert_eq!(GapModel::new(-max, -max).unwrap().open, -(1 << 20));
     assert!(GapModel::new(-max - 0.25, -1.0).is_err());
     assert!(GapModel::new(-1e9, -1e9).is_err());
+}
+
+#[test]
+fn pam40_and_pam200_match_rust_bio_and_ncbi_extremes() {
+    let aa = b"ARNDCQEGHILKMFPSTWYV";
+    let p40 = SubstMatrix::builtin("PAM40").unwrap();
+    let p200 = SubstMatrix::builtin("pam200").unwrap();
+    for a in aa {
+        for b in aa {
+            assert_eq!(p40.score(*a, *b), bio::scores::pam40(*a, *b) * 4);
+            assert_eq!(p200.score(*a, *b), bio::scores::pam200(*a, *b) * 4);
+        }
+    }
+    // NCBI headers: PAM40 lowest -15, highest 13; PAM200 lowest -9, highest 18.
+    assert_eq!(p40.score_bounds(), (-15 * 4, 13 * 4));
+    assert_eq!(p200.score_bounds(), (-9 * 4, 18 * 4));
+    assert_eq!(p40.score(b'*', b'A'), -15 * 4);
+    assert_eq!(p200.score(b'W', b'W'), 18 * 4);
+}
+
+fn rec(id: &str, seq: &[u8]) -> SeqRecord {
+    SeqRecord {
+        id: id.into(),
+        description: String::new(),
+        original_header: id.into(),
+        seq: seq.to_vec(),
+        source_file: "t".into(),
+    }
+}
+
+fn codes(ws: &[Warning]) -> Vec<&'static str> {
+    ws.iter().map(|w| w.code).collect()
+}
+
+#[test]
+fn matrix_warnings_name_fallback_letters_with_counts() {
+    let b62 = SubstMatrix::builtin("BLOSUM62").unwrap();
+    // U (selenocysteine) is not in BLOSUM62: it scores as the '*' row.
+    let a = rec("selen", b"MKUUAJ");
+    let b = rec("plain", b"MKAAW");
+    let ws = matrix_warnings(&[&a, &b], &b62);
+    assert_eq!(codes(&ws), ["matrix_fallback"], "{ws:?}");
+    let msg = &ws[0].message;
+    assert!(msg.contains("'J' x1") && msg.contains("'U' x2"), "{msg}");
+    assert!(msg.contains("'*' row") && msg.contains("'selen'"), "{msg}");
+    assert!(!msg.contains("'plain'"), "{msg}");
+    // Every residue in the matrix: no warning.
+    assert!(matrix_warnings(&[&b], &b62).is_empty());
+    // Lowercase residues are the matrix's own.
+    assert!(matrix_warnings(&[&rec("low", b"mkaaw")], &b62).is_empty());
+}
+
+#[test]
+fn matrix_warnings_protein_under_ednafull_and_u_as_t() {
+    let e = SubstMatrix::builtin("EDNAFULL").unwrap();
+    let p = rec("prot", b"MEFILPQKW");
+    let ws = matrix_warnings(&[&p], &e);
+    assert_eq!(codes(&ws), ["matrix_fallback", "matrix_alphabet_mismatch"]);
+    assert!(ws[0].message.contains("'N' row"), "{}", ws[0].message);
+    assert!(ws[0].message.contains("'E' x1"), "{}", ws[0].message);
+    assert!(
+        ws[1].message.contains("look like protein"),
+        "{}",
+        ws[1].message
+    );
+    let rna = rec("rna", b"ACGUUAGU");
+    let ws = matrix_warnings(&[&rna], &e);
+    assert_eq!(codes(&ws), ["u_scored_as_t"]);
+    assert!(ws[0].message.starts_with("3 'U'"), "{}", ws[0].message);
+    // DNA under a protein matrix: an alphabet mismatch only.
+    let dna = rec("dna", b"ACGTACGTAC");
+    let ws = matrix_warnings(&[&dna], &SubstMatrix::builtin("BLOSUM62").unwrap());
+    assert_eq!(codes(&ws), ["matrix_alphabet_mismatch"]);
+    assert!(ws[0].message.contains("look like DNA"), "{}", ws[0].message);
+}
+
+#[test]
+fn matrix_warnings_minimum_slot_and_record_cap() {
+    let s = SubstMatrix::simple(1.0, -1.0, b"ACGT").unwrap();
+    let recs: Vec<SeqRecord> = (0..7)
+        .map(|i| rec(&format!("r{i}"), b"ACGTACGTACZ"))
+        .collect();
+    let refs: Vec<&SeqRecord> = recs.iter().collect();
+    let ws = matrix_warnings(&refs, &s);
+    assert_eq!(codes(&ws), ["matrix_fallback"]);
+    let msg = &ws[0].message;
+    assert!(
+        msg.contains("minimum score") && msg.contains("'Z' x7"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("'r4' and 2 more") && !msg.contains("'r5'"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn asymmetric_matrix_warns() {
+    let m = SubstMatrix::from_ncbi("asym", "   A  C\nA  1 -2\nC -1  1\n").unwrap();
+    assert_eq!(m.asymmetry(), Some((b'A', b'C')));
+    let ws = matrix_warnings(&[&rec("x", b"ACCA")], &m);
+    assert_eq!(codes(&ws), ["asymmetric_matrix"]);
+    assert!(ws[0].message.contains("not symmetric"), "{}", ws[0].message);
+    assert_eq!(SubstMatrix::builtin("BLOSUM62").unwrap().asymmetry(), None);
+}
+
+#[test]
+fn pairwise_and_msa_results_carry_matrix_warnings() {
+    let a = rec("a", b"MKUWAAE");
+    let b = rec("b", b"MKWAAE");
+    let mut o = PairwiseOptions::defaults(Alphabet::Protein, Mode::Global);
+    let mem = |_: &str| Ok(Box::new(MemStore::new()) as Box<dyn CheckpointStore>);
+    let r = align(&a, &b, &o, &mem, &NoProgress).unwrap();
+    assert_eq!(codes(&r.warnings), ["matrix_fallback"]);
+    o.playback = false;
+    let r2 = align(&a, &b, &o, &mem, &NoProgress).unwrap();
+    assert_eq!(r2.warnings, r.warnings);
+    // Lcs scores no matrix.
+    let l = PairwiseOptions::defaults(Alphabet::Protein, Mode::Lcs);
+    assert!(align(&a, &b, &l, &mem, &NoProgress)
+        .unwrap()
+        .warnings
+        .is_empty());
+    // MSA: the driver's warnings start with the matrix warnings.
+    let seqs = vec![a.clone(), b.clone(), rec("c", b"MKWAEE")];
+    let mut mo = MsaOptions::new(Alphabet::Protein).unwrap();
+    mo.gaps = Some(GapModel::new(-10.0, -1.0).unwrap());
+    mo.refine_rounds = 0;
+    let none = |_: &str| Ok(Box::new(MemStore::new()) as Box<dyn CheckpointStore>);
+    let res = run_msa(seqs, &mo, &none, &NoProgress).unwrap();
+    assert_eq!(res.warnings[0].code, "matrix_fallback");
+}
+
+#[test]
+fn matrix_values_are_capped() {
+    let big = format!("   A  C\nA  {} 0\nC 0 1\n", MAX_MATRIX_UNITS / 4 + 1);
+    match SubstMatrix::from_ncbi("big", &big) {
+        Err(AwError::Parse { msg, .. }) => assert!(msg.contains("out of range"), "{msg}"),
+        other => panic!("expected Parse, got {other:?}"),
+    }
+    let ok = format!("   A  C\nA  {} 0\nC 0 1\n", MAX_MATRIX_UNITS / 4);
+    assert!(SubstMatrix::from_ncbi("ok", &ok).is_ok());
+    assert!(SubstMatrix::simple(1e6, -1.0, b"AC").is_err());
+}
+
+#[test]
+fn score_range_guard() {
+    let g = GapModel::new(-5.0, -1.0).unwrap();
+    assert!(check_score_range(1000, 1000, -16, 20, g).is_ok());
+    // 135 Mb vs 300 bp global: the gap chain alone passes the limit.
+    match check_score_range(135_000_000, 300, -16, 20, g) {
+        Err(AwError::InvalidInput(m)) => assert!(m.contains("supported range"), "{m}"),
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    // Identical 107 Mb: the best score passes the limit.
+    assert!(check_score_range(
+        14_000_000,
+        14_000_000,
+        -16,
+        20,
+        GapModel { open: 0, extend: 0 }
+    )
+    .is_err());
+}
+
+#[test]
+fn parser_lowercase_lookup_row_label_mismatch_duplicate_header() {
+    let m = SubstMatrix::from_ncbi("t", "   a  c\na  2 -1\nc -1  2\n").unwrap();
+    assert_eq!(m.score(b'A', b'a'), 8);
+    assert_eq!(m.score(b'c', b'A'), -4);
+    match SubstMatrix::from_ncbi("t", "   A  C\nA  2 -1\nG -1  2\n") {
+        Err(AwError::Parse { msg, line, .. }) => {
+            assert!(msg.contains("row label 'G'"), "{msg}");
+            assert_eq!(line, 3);
+        }
+        other => panic!("expected Parse, got {other:?}"),
+    }
+    match SubstMatrix::from_ncbi("t", "   A  A\nA  2 -1\nA -1  2\n") {
+        Err(AwError::Parse { msg, .. }) => assert!(msg.contains("duplicate residue 'A'"), "{msg}"),
+        other => panic!("expected Parse, got {other:?}"),
+    }
+}
+
+#[test]
+fn align_refuses_a_full_dp_beyond_the_score_range() {
+    let big = format!("   A  C\nA  {} 0\nC 0 1\n", MAX_MATRIX_UNITS / 4);
+    let m = SubstMatrix::from_ncbi("big", &big).unwrap();
+    let a = rec("a", &[b'A'; 300]);
+    let mut o = PairwiseOptions::defaults(Alphabet::Dna, Mode::Global);
+    o.matrix = m;
+    let mem = |_: &str| Ok(Box::new(MemStore::new()) as Box<dyn CheckpointStore>);
+    for mode in [Mode::Global, Mode::Local, Mode::SemiGlobal] {
+        o.mode = mode;
+        match align(&a, &a, &o, &mem, &NoProgress) {
+            Err(AwError::InvalidInput(msg)) => assert!(msg.contains("supported range"), "{msg}"),
+            other => panic!(
+                "{mode:?}: expected InvalidInput, got {:?}",
+                other.map(|r| r.score)
+            ),
+        }
+    }
+    // 255 residues fit: 255 * 2^20 < 2^28.
+    let short = rec("s", &[b'A'; 255]);
+    o.mode = Mode::Global;
+    assert!(align(&short, &short, &o, &mem, &NoProgress).is_ok());
 }

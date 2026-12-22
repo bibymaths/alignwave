@@ -200,16 +200,22 @@ fn get(port: u16, path: &str) -> ureq::http::Response<ureq::Body> {
         .unwrap()
 }
 
-/// A raw HTTP/1.1 request (any Host, method and path, unnormalised):
-/// `(status, lower-case header lines, body)`.
+/// A raw HTTP/1.1 request (any Host, method and path, unnormalised; an
+/// empty `host` sends no Host header): `(status, lower-case header lines,
+/// body)`.
 fn raw(port: u16, method: &str, path: &str, host: &str) -> (u16, Vec<String>, Vec<u8>) {
     use std::io::{Read, Write};
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     s.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+    let host_line = if host.is_empty() {
+        String::new()
+    } else {
+        format!("Host: {host}\r\n")
+    };
     write!(
         s,
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\n{host_line}Connection: close\r\nContent-Length: 0\r\n\r\n"
     )
     .unwrap();
     let mut buf = Vec::new();
@@ -526,7 +532,8 @@ fn no_playback_bundles_without_tiles() {
     assert!(!bundle.files().any(|f| f.ends_with(".awdp")));
     assert!(bundle.files().any(|f| f.ends_with(".png")));
     assert_eq!(bundle.manifest().kernel, "scalar");
-    assert!(bundle
+    // The user turned playback off: no warning about the missing tiles.
+    assert!(!bundle
         .manifest()
         .warnings
         .iter()
@@ -754,6 +761,7 @@ fn serve_rejects_foreign_host_headers() {
     let s = spawn_server(&["serve".as_ref(), out.as_os_str(), "--no-open".as_ref()]);
     let p = s.port;
     for host in [
+        String::new(), // no Host header at all
         "evil.example".to_string(),
         format!("evil.example:{p}"),
         "127.0.0.1".to_string(),
