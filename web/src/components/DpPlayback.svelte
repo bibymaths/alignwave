@@ -21,6 +21,11 @@
 
   const LRU = 64;
   const CELL_MODE = 3; // px per cell from which tiles are recomputed
+  // Cell-level loading only while the visible tiles fit the cache with room
+  // to spare: more would evict tiles still on screen, whose redraw would load
+  // them again, forever.
+  const MAX_VISIBLE = LRU / 2;
+  const MAX_INFLIGHT = 4;
   const NUMBERS = 30; // px per cell from which values are printed
   const AXIS = 34; // px for the sequence axes
 
@@ -252,6 +257,9 @@
   let tileErrors = $state<string | null>(null);
   let loadedKeys = $state('');
   let cacheRun = '';
+  let recomputeRequests = 0;
+  let tooManyTiles = $state(false);
+  let failed = new Set<string>(); // not retried until the run changes
 
   function touch(key: string) {
     const v = cache.get(key);
@@ -288,8 +296,9 @@
   async function load(ti: number, tj: number) {
     const key = `${ti}_${tj}`;
     const runId = run.run_id;
-    if (cache.has(key) || loading.has(key) || !run.interactive || !isComputed(ti, tj)) return;
+    if (cache.has(key) || loading.has(key) || failed.has(key) || !run.interactive || !isComputed(ti, tj)) return;
     loading.add(key);
+    recomputeRequests++;
     try {
       const cells = (await orch.call<TileCells | null>('recompute', { run_id: runId, ti, tj })) as TileCells | null;
       if (!cells || run.run_id !== runId) return;
@@ -299,6 +308,7 @@
       tileErrors = null;
       schedule();
     } catch (e) {
+      failed.add(key);
       tileErrors = `Tile (${ti}, ${tj}): ${e instanceof Error ? e.message : String(e)}`;
     } finally {
       loading.delete(key);
@@ -359,7 +369,9 @@
     const X = (j: number) => AXIS + (j - 1 - view.ox) * s; // left edge of column j
     const Y = (i: number) => AXIS + (i - 1 - view.oy) * s; // top edge of row i
     const vis = visibleTiles();
-    const cellMode = s >= CELL_MODE && run.interactive;
+    const cellMode = s >= CELL_MODE && run.interactive && vis.tiles.length <= MAX_VISIBLE;
+    const over = s >= CELL_MODE && run.interactive && vis.tiles.length > MAX_VISIBLE;
+    if (over !== tooManyTiles) tooManyTiles = over;
 
     ctx.save();
     ctx.beginPath();
@@ -555,7 +567,28 @@
       ctx.restore();
     }
 
-    if (cellMode) for (const [ti, tj] of vis.tiles) load(ti, tj);
+    if (cellMode) loadVisible(vis);
+  }
+
+  /** Loads the visible tiles that are missing, nearest to the view centre first, a few at a time. */
+  function loadVisible(vis: ReturnType<typeof visibleTiles>) {
+    const ci = (vis.i0 + vis.i1) / 2;
+    const cj = (vis.j0 + vis.j1) / 2;
+    const want = vis.tiles
+      .filter(([ti, tj]) => {
+        const k = `${ti}_${tj}`;
+        return !cache.has(k) && !loading.has(k) && !failed.has(k) && isComputed(ti, tj);
+      })
+      .map(([ti, tj]) => {
+        const r = tileRect(ti, tj);
+        const d = Math.hypot((r.r0 + r.r1) / 2 - ci, (r.c0 + r.c1) / 2 - cj);
+        return { ti, tj, d };
+      })
+      .sort((a, b) => a.d - b.d);
+    for (const t of want) {
+      if (loading.size >= MAX_INFLIGHT) break;
+      load(t.ti, t.tj);
+    }
   }
 
   // ---------- playback loop ----------
@@ -621,6 +654,7 @@
       cacheRun = r.run_id;
       cache = new Map();
       loading = new Set();
+      failed = new Set();
       loadedKeys = '';
       tileErrors = null;
       playing = false;
@@ -735,6 +769,8 @@
     const n = e.shiftKey ? 10 : 1;
     switch (e.key) {
       case ' ':
+        // Space on a focused button or link presses it; only play elsewhere
+        if (t && t.closest('button, a, [role="button"], summary, [tabindex]:not([tabindex="-1"])')) return;
         e.preventDefault();
         play();
         break;
@@ -816,7 +852,7 @@
         const t = cache.get(`${ti}_${tj}`);
         return t ? { ...t.cells, h: Array.from(t.cells.h), e: Array.from(t.cells.e), f: Array.from(t.cells.f) } : null;
       },
-      state: () => ({ step, total: timeline.total, phase: cur.phase, cell: currentCell, scale: view.scale, run: run.run_id }),
+      state: () => ({ recomputeRequests, visibleTiles: visibleTiles().tiles.length, step, total: timeline.total, phase: cur.phase, cell: currentCell, scale: view.scale, run: run.run_id }),
     };
   }
 </script>
@@ -920,6 +956,7 @@
     {/if}
   </div>
   {#if tileErrors}<p class="err small">{tileErrors}</p>{/if}
+  {#if tooManyTiles}<p class="muted small" data-testid="playback-too-many">More than {MAX_VISIBLE} tiles in view: zoom in further for cell values.</p>{/if}
   <p class="muted small hint">
     Scroll to zoom, drag to pan, click a tile to focus its cell-diagonal playback, double-click to open it at cell level. Press <kbd>?</kbd> for all shortcuts.
   </p>

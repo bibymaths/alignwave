@@ -3,7 +3,7 @@
 // loaded by a relative URL. Static checks of web/dist; run once.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { expect, test } from '@playwright/test';
+import { expect, test } from './fixtures';
 import { DIST, ROOT } from './helpers';
 
 test.beforeEach(({}, info) => {

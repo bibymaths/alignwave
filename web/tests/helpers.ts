@@ -143,3 +143,22 @@ export async function scalarKernel(page: Page) {
   await page.getByTestId('advanced').locator('summary').click();
   await page.getByTestId('opt-kernel').selectOption('scalar');
 }
+
+/** Clicks "Download bundle" and saves the file to `path`. */
+export async function saveBundle(page: Page, path: string): Promise<Map<string, Buffer>> {
+  await expect(page.getByTestId('download-bundle')).toBeEnabled({ timeout: 60_000 });
+  const dl = page.waitForEvent('download');
+  await page.getByTestId('download-bundle').click();
+  await (await dl).saveAs(path);
+  return unzip(readFileSync(path));
+}
+
+/** The `alignment/` entries of a bundle, names sorted. */
+export function alignmentEntries(m: Map<string, Buffer>): string[] {
+  return [...m.keys()].filter((k) => k.startsWith('alignment/')).sort();
+}
+
+/** A bundle file with the recorded kernel masked (`"kernel": "..."`). */
+export function maskKernel(b: Buffer): string {
+  return b.toString('utf8').replace(/"kernel": "[^"]*"/g, '"kernel": "*"');
+}

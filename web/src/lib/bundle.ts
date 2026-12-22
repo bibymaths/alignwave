@@ -27,9 +27,23 @@ const MIME: Record<string, string> = {
   json: 'application/json',
 };
 
-export function download(name: string, data: Uint8Array | string) {
+/** Tile bytes up to which the bundle is built automatically after a run;
+ * above it the export bar offers "Build bundle" (building copies every tile
+ * into the module and keeps the zip until download; see prepareBundle in
+ * the orchestrator). */
+export const AUTO_BUNDLE_MAX_BYTES = 64 * 1024 * 1024;
+
+/** The automatic-bundle limit: AUTO_BUNDLE_MAX_BYTES, or the page's
+ * `?auto-bundle-max=<bytes>` (tests). */
+export function autoBundleMax(): number {
+  const v = new URLSearchParams(location.search).get('auto-bundle-max');
+  const n = v === null ? NaN : Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : AUTO_BUNDLE_MAX_BYTES;
+}
+
+export function download(name: string, data: Uint8Array | string | Blob) {
   const ext = name.split('.').pop() ?? '';
-  const blob = new Blob([data as BlobPart], { type: MIME[ext] ?? 'application/octet-stream' });
+  const blob = data instanceof Blob ? data : new Blob([data as BlobPart], { type: MIME[ext] ?? 'application/octet-stream' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

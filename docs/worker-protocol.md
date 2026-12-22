@@ -93,16 +93,34 @@ command and whenever the pool changes.
 | `recompute` | `{run_id, ti, tj}` | `{r0, r1, c0, c1, h, e, f}`: the tile's cells for DP playback (boundaries read from the store, `recompute_tile` on the pool) |
 | `render_plot` | `{kind, data}` | SVG text |
 | `prepare_bundle` (alias `export_bundle`) | `{viewer, created_utc, command, png, no_inputs, bundle_name, timings_ms}` | `{name, size, files}`: builds the `.awb` of the last run (`build_bundle`, with its stored tiles), keeps the bytes and opens it for the gallery |
-| `bundle_bytes` | none | the bundle's bytes (a copy, transferred) |
+| `bundle_bytes` | none | the built bundle's bytes, transferred, and then forgotten by the orchestrator (`null` once handed off; the page calls `prepare_bundle` again for another copy; an import's bytes stay with the page) |
 | `open_bundle` | `{name, bytes}` | the imported result (alignment, tree, identity, stats, plots, files); a pairwise bundle with `dp/` tiles gets its playback back |
 | `bundle_file` | `{path}` | one file of the current bundle, as bytes |
 | `cancel` | none | aborts the run: no more `compute_tile`, the pool is terminated, the job freed, its tile directory removed |
 | `cleanup` | none | ends the session and removes stale tile directories (below) |
 | `status` | none | `{workers, storage}` |
+| `debug_trap` | `{where: "self" \| "pool"}` | test hook: raises a `WebAssembly.RuntimeError` in the orchestrator or a pool worker (see recovery below) |
 
 If the orchestrator has not acknowledged `cancel` within 600 ms the page
 terminates it (which ends its nested pool workers too), starts a new one,
 boots it and sends `cleanup`, so no worker outlives a cancel.
+
+`run_pairwise` and `run_msa` values carry `tile_bytes`, the bytes of the
+run's stored tiles. The page builds the bundle automatically only up to
+`AUTO_BUNDLE_MAX_BYTES` (64 MiB, `web/src/lib/bundle.ts`); above it, it
+offers "Build bundle". Building holds the tiles twice (a JS `Map` and its
+copy in the module, whose memory never shrinks), plus the zip twice (the
+module's output and `open_bundle`'s copy); the `Map` is dropped when
+`build_bundle` returns and the zip's JS copy when it is handed to the page.
+
+**Recovery.** A `WebAssembly.RuntimeError` (out of memory, a trap) may leave
+a module instance inconsistent, so its worker is replaced. In a pool
+worker: it answers `error` with `fatal: true`; the pool fails every pending
+call, the run ends with that error, and the orchestrator starts a fresh
+pool for the next run. In the orchestrator: it answers `error` with
+`fatal: true`; the page shows the error, terminates the orchestrator and
+starts and boots a new one (as for a hard cancel). A worker that dies
+(`onerror`) is handled the same way.
 
 Cancel: the orchestrator stops sending `compute_tile`, ignores late results,
 calls `free_job` on its handle and tells the pool to `free_job` theirs (an

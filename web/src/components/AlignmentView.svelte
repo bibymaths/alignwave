@@ -232,10 +232,36 @@
     });
     return parts.join(' · ');
   });
+
+  /** Keyboard scrolling (the browser scrolls a focused box with the arrow
+   * keys; these add whole pages horizontally and the ends). */
+  function onScrollKey(e: KeyboardEvent) {
+    const el = scroller;
+    if (!el || e.ctrlKey || e.metaKey || e.altKey) return;
+    const page = Math.max(CW, el.clientWidth - nameW - 2 * CW);
+    let dx = 0;
+    let dy = 0;
+    switch (e.key) {
+      case 'ArrowRight': dx = e.shiftKey ? page : CW * 4; break;
+      case 'ArrowLeft': dx = e.shiftKey ? -page : -CW * 4; break;
+      case 'ArrowDown': dy = RH; break;
+      case 'ArrowUp': dy = -RH; break;
+      case 'PageDown': dx = page; break;
+      case 'PageUp': dx = -page; break;
+      case 'Home': el.scrollLeft = 0; e.preventDefault(); return;
+      case 'End': el.scrollLeft = el.scrollWidth; e.preventDefault(); return;
+      default: return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    el.scrollBy(dx, dy);
+  }
 </script>
 
 <div class="av" data-testid={testid}>
   <div class="wrap" bind:this={wrap} style:height="{height}px">
+    <!-- A scrollable region must be focusable to be scrolled by keyboard (axe: scrollable-region-focusable) -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
     <div
       class="scroller"
       bind:this={scroller}
@@ -245,8 +271,11 @@
         hover = null;
         schedule();
       }}
-      role="img"
-      aria-label="Coloured alignment of {rows.length} sequences, {cols} columns"
+      role="region"
+      tabindex="0"
+      onkeydown={onScrollKey}
+      aria-label="Coloured alignment of {rows.length} sequences, {cols} columns. Arrow keys, Page Up/Down, Home and End scroll it"
+      data-testid="alignment-scroller"
     >
       <div class="spacer" style:width="{nameW + cols * CW + 8}px" style:height="{RULER + nrows * RH}px"></div>
     </div>
@@ -279,6 +308,10 @@
     position: absolute;
     inset: 0;
     overflow: auto;
+  }
+  .scroller:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
   .spacer {
     pointer-events: none;

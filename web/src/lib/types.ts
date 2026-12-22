@@ -180,8 +180,8 @@ export interface PlaybackRun {
 }
 
 export type RunOutcome =
-  | { kind: 'pairwise'; result: PairResult; runs: PlaybackRun[]; note: string | null; timings: Record<string, number> }
-  | { kind: 'msa'; result: MsaResult; runs: PlaybackRun[]; plan: { builders: { name: string; merges: number }[]; gaps: Gaps; warnings: Warning[] }; timings: Record<string, number> };
+  | { kind: 'pairwise'; result: PairResult; runs: PlaybackRun[]; note: string | null; timings: Record<string, number>; tile_bytes: number }
+  | { kind: 'msa'; result: MsaResult; runs: PlaybackRun[]; plan: { builders: { name: string; merges: number }[]; gaps: Gaps; warnings: Warning[] }; timings: Record<string, number>; tile_bytes: number };
 
 export interface ImportedBundle {
   manifest: Record<string, unknown>;
@@ -245,7 +245,8 @@ export interface MsaOptionsUI {
   builders: { progressive: boolean; fft: boolean; library: boolean };
   refineRounds: number;
   refineIters: number;
-  seed: number;
+  /** Decimal u64, kept as text so no digit is lost (JS numbers stop at 2^53). */
+  seed: string;
   tile: number;
   kernel: 'auto' | 'scalar';
 }

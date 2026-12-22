@@ -4,8 +4,11 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { expect, test } from '@playwright/test';
+import { expect, test } from './fixtures';
 import {
+  alignmentEntries,
+  maskKernel,
+  saveBundle,
   DATA,
   DIST,
   ROOT,
@@ -34,6 +37,19 @@ test('pairwise prot1 × prot2: CLI score, playback steps, bundle equal to the CL
   await expect(page.getByTestId('sequence-list')).toContainText('INS_HUMAN');
   await expect(page.getByTestId('task-pairwise')).toHaveAttribute('aria-checked', 'true');
   await expect(page.getByTestId('opt-mode')).toHaveValue('global');
+
+  // Default kernels (the browser's simd128, the CLI's best): the same
+  // alignment files but for the kernel each records.
+  await runAndWait(page);
+  cli(['align', 'global', prot1, prot2, '-q', '--bundle', join(dir, 'cli-auto.awb')]);
+  const webAuto = await saveBundle(page, join(dir, 'web-auto.awb'));
+  const cliAuto = unzip(readFileSync(join(dir, 'cli-auto.awb')));
+  expect(alignmentEntries(webAuto)).toEqual(alignmentEntries(cliAuto));
+  for (const k of alignmentEntries(webAuto)) expect(maskKernel(webAuto.get(k)!), k).toBe(maskKernel(cliAuto.get(k)!));
+  const kernel = await page.evaluate(() => (window as any).__aw.info.kernel);
+  expect(JSON.parse(webAuto.get('manifest.json')!.toString('utf8')).kernel).toBe(kernel);
+
+  // Scalar on both sides: byte-identical.
   await scalarKernel(page);
   await runAndWait(page);
 
@@ -61,28 +77,42 @@ test('pairwise prot1 × prot2: CLI score, playback steps, bundle equal to the CL
   await expect(readout).not.toHaveAttribute('data-cell', end!);
 
   // Export: opens with the CLI, alignment/ byte-identical to the CLI's.
-  await expect(page.getByTestId('download-bundle')).toBeEnabled({ timeout: 60_000 });
-  const dl = page.waitForEvent('download');
-  await page.getByTestId('download-bundle').click();
   const web = join(dir, 'web.awb');
-  await (await dl).saveAs(web);
+  const a = await saveBundle(page, web);
   expect(await cliOpensBundle(web)).toContain('listening on');
-  const a = unzip(readFileSync(web));
   const b = unzip(readFileSync(join(dir, 'cli.awb')));
-  const names = (m: Map<string, Buffer>) => [...m.keys()].filter((k) => k.startsWith('alignment/')).sort();
-  expect(names(a)).toEqual(names(b));
-  expect(names(a).length).toBeGreaterThan(0);
-  for (const k of names(a)) expect(a.get(k)!.equals(b.get(k)!), k).toBe(true);
+  expect(alignmentEntries(a)).toEqual(alignmentEntries(b));
+  expect(alignmentEntries(a).length).toBeGreaterThan(0);
+  for (const k of alignmentEntries(a)) expect(a.get(k)!.equals(b.get(k)!), k).toBe(true);
   expect(a.get('viewer.html')!.toString('utf8')).toContain('alignwave');
+  expect(JSON.parse(a.get('manifest.json')!.toString('utf8')).kernel).toBe('scalar');
+  // A second download builds the bundle again (the first copy was handed off).
+  const again = await saveBundle(page, join(dir, 'web-again.awb'));
+  expect(alignmentEntries(again)).toEqual(alignmentEntries(a));
 });
 
-test('MSA of 4 DNA files: tree view and CLUSTAL', async ({ page }) => {
+test('MSA of 4 DNA files: tree view and CLUSTAL', async ({ page }, info) => {
+  const dir = tmp(`msa-${info.project.name}`);
   const files = dnaPrefixes(300);
   await page.goto('/');
   await ready(page);
   await page.getByTestId('file-input').setInputFiles(files);
   await expect(page.getByTestId('task-msa')).toHaveAttribute('aria-checked', 'true');
+  // the largest u64 seed: carried exactly (no JS number rounding)
+  const SEED = '18446744073709551615';
+  await page.getByTestId('advanced').locator('summary').click();
+  await page.getByTestId('opt-seed').fill('18446744073709551616');
+  await expect(page.getByTestId('run-button')).toBeDisabled();
+  await page.getByTestId('opt-seed').fill('');
+  await page.getByTestId('opt-seed').blur();
+  await expect(page.getByTestId('opt-seed')).toHaveValue('42');
+  await page.getByTestId('opt-seed').fill(SEED);
   await runAndWait(page, 170_000);
+  await expect(page.getByTestId('cli-command')).toContainText(`--seed ${SEED}`);
+  const bundle = await saveBundle(page, join(dir, 'msa.awb'));
+  const manifest = bundle.get('manifest.json')!.toString('utf8');
+  expect(manifest).toMatch(new RegExp(`\\b${SEED}\\b`));
+  expect(JSON.parse(manifest).kernel).toBe(await page.evaluate(() => (window as any).__aw.info.kernel));
   await expect(page.getByTestId('stat-nseq')).toHaveText('4');
   await page.getByTestId('tab-tree').click();
   const tree = page.getByTestId('tree-view');
@@ -180,22 +210,26 @@ test('importing a CLI-written .awb shows its alignment', async ({ page }, info) 
 
 test('cancel mid-run returns to the idle state with no workers left', async ({ page }) => {
   const dir = tmp('cancel');
-  const a = synthDna(9000, 3);
+  // 20 kb x 20 kb in 32-cell tiles: far longer than the test takes to cancel
+  const a = synthDna(20_000, 3);
   const fa = writeFasta(dir, 'c_a.fasta', 'c_a', a);
   const fb = writeFasta(dir, 'c_b.fasta', 'c_b', mutate(a, 5));
   await page.goto('/');
   await ready(page);
   await page.getByTestId('file-input').setInputFiles([fa, fb]);
   await page.getByTestId('advanced').locator('summary').click();
-  await page.getByTestId('opt-tile').fill('48');
+  await page.getByTestId('opt-tile').fill('32');
   await page.getByTestId('run-button').click();
   await expect(page.getByTestId('run-status')).toHaveAttribute('data-state', 'running');
   await expect(page.getByTestId('progress')).toContainText(/\d+\/\d+/);
+  const restarts = await page.evaluate(() => (window as any).__aw.orch.restarts);
   await page.getByTestId('cancel-button').click();
   await expect(page.getByTestId('run-status')).toHaveAttribute('data-state', 'cancelled', { timeout: 20_000 });
   await expect(page.getByTestId('run-button')).toBeEnabled();
   await expect(page.getByTestId('status-workers')).toHaveAttribute('data-workers', '0');
   await expect(page.getByTestId('empty-state')).toContainText('cancelled');
+  // the soft path: the orchestrator stopped between wavefronts, not replaced
+  expect(await page.evaluate(() => (window as any).__aw.orch.restarts)).toBe(restarts);
   // The app is usable again.
   await page.getByTestId('file-input').setInputFiles([prot1, prot2]);
   await runAndWait(page);
@@ -218,4 +252,117 @@ test('malformed FASTA shows the error and warnings from parse_inputs', async ({ 
   const w = page.getByTestId('input-warnings');
   await expect(w).toContainText('lowercase residues converted to uppercase');
   await expect(w).toContainText("duplicate id 'w1'");
+  // ... and they reach the exported bundle's manifest
+  await runAndWait(page);
+  const m = JSON.parse((await saveBundle(page, join(dir, 'warn.awb'))).get('manifest.json')!.toString('utf8'));
+  const msgs = (m.warnings as { code: string; message: string }[]).map((x) => x.message).join('\n');
+  expect(msgs).toContain('lowercase residues converted to uppercase');
+  expect(msgs).toContain("duplicate id 'w1'");
+});
+
+test('cancel during a whole-job call ends the orchestrator and leaves no workers', async ({ page }) => {
+  // The MSA's gap-penalty search is one call into the module: the
+  // orchestrator cannot answer `cancel` until it returns, so the page ends
+  // it (and its pool) and starts a new one.
+  const files = dnaPrefixes(1500);
+  await page.goto('/');
+  await ready(page);
+  await page.getByTestId('file-input').setInputFiles(files);
+  await expect(page.getByTestId('task-msa')).toHaveAttribute('aria-checked', 'true');
+  const restarts = await page.evaluate(() => (window as any).__aw.orch.restarts);
+  await page.getByTestId('run-button').click();
+  await expect(page.getByTestId('run-status')).toHaveAttribute('data-state', 'running');
+  await page.waitForTimeout(1500);
+  await page.getByTestId('cancel-button').click();
+  await expect(page.getByTestId('run-status')).toHaveAttribute('data-state', 'cancelled', { timeout: 20_000 });
+  expect(await page.evaluate(() => (window as any).__aw.orch.restarts)).toBe(restarts + 1);
+  await expect(page.getByTestId('status-workers')).toHaveAttribute('data-workers', '0');
+  await expect(page.getByTestId('run-button')).toBeEnabled();
+  // The new orchestrator works.
+  await page.getByTestId('file-input').setInputFiles([prot1, prot2]);
+  await runAndWait(page);
+  await expect(page.getByTestId('stat-score')).toHaveText(String(cliScore(cli(['align', 'global', prot1, prot2, '-q', '--no-playback']))));
+});
+
+test('a trap in a tile worker or the orchestrator is recovered without a reload', async ({ page }) => {
+  await page.goto('/');
+  await ready(page);
+  const trap = (where: string) =>
+    page.evaluate(async (w) => {
+      try {
+        await (window as any).__aw.orch.call('debug_trap', { where: w });
+        return 'no error';
+      } catch (e) {
+        return (e as Error).message;
+      }
+    }, where);
+  // a pool worker: the run's call fails, the pool is replaced
+  expect(await trap('pool')).toContain('the alignment engine stopped');
+  // the orchestrator itself: the page replaces it and says so
+  const restarts = await page.evaluate(() => (window as any).__aw.orch.restarts);
+  expect(await trap('self')).toContain('the alignment engine stopped');
+  await expect(page.getByTestId('worker-restarted')).toContainText('The workers were restarted');
+  await expect.poll(() => page.evaluate(() => (window as any).__aw.orch.restarts)).toBe(restarts + 1);
+  // and the app still aligns
+  await page.getByTestId('file-input').setInputFiles([prot1, prot2]);
+  await runAndWait(page);
+  await expect(page.getByTestId('stat-score')).toHaveText(String(cliScore(cli(['align', 'global', prot1, prot2, '-q', '--no-playback']))));
+});
+
+test('above the automatic limit the bundle is built on request', async ({ page }, info) => {
+  const dir = tmp(`ondemand-${info.project.name}`);
+  await page.goto('/?auto-bundle-max=1');
+  await ready(page);
+  await page.getByTestId('file-input').setInputFiles([prot1, prot2]);
+  await runAndWait(page);
+  await expect(page.getByTestId('bundle-deferred')).toContainText('Bundle not built');
+  await expect(page.getByTestId('download-bundle')).toBeDisabled();
+  await expect(page.getByTestId('tab-plots')).toHaveCount(0);
+  await page.getByTestId('build-bundle').click();
+  const b = await saveBundle(page, join(dir, 'built.awb'));
+  expect(alignmentEntries(b).length).toBeGreaterThan(0);
+  await expect(page.getByTestId('bundle-deferred')).toHaveCount(0);
+  await expect(page.getByTestId('tab-plots')).toHaveCount(1);
+});
+
+test('playback: recompute requests stop once the view settles, at every zoom', async ({ page }) => {
+  // 600 x 600 in 16-cell tiles: 38 x 38 tiles, far more than the tile cache
+  const dir = tmp('lru');
+  const a = synthDna(600, 21);
+  const fa = writeFasta(dir, 'l_a.fasta', 'l_a', a);
+  const fb = writeFasta(dir, 'l_b.fasta', 'l_b', mutate(a, 22));
+  await page.goto('/');
+  await ready(page);
+  await page.getByTestId('file-input').setInputFiles([fa, fb]);
+  await page.getByTestId('advanced').locator('summary').click();
+  await page.getByTestId('opt-tile').fill('16');
+  await runAndWait(page);
+  await page.getByTestId('tab-playback').click();
+  // cell level in the middle of the matrix, then zoom out step by step
+  await page.getByTestId('playback-goto').fill('300, 300');
+  await page.getByTestId('playback-goto').press('Enter');
+  await page.getByTestId('playback-canvas').hover(); // keys go to the page, not the go-to field
+  await page.getByTestId('playback-goto').blur();
+  const requests = () => page.evaluate(() => (window as any).__awPlayback.state().recomputeRequests as number);
+  const loaded = async () => ((await page.getByTestId('playback-canvas').getAttribute('data-loaded-tiles')) ?? '').split(' ').filter(Boolean).length;
+  let sawTooMany = false;
+  for (let k = 0; k <= 5; k++) {
+    if (k) await page.keyboard.press('x'); // zoom out by 1.5
+    // settle: no new requests over 1 s
+    let prev = -1;
+    await expect
+      .poll(async () => {
+        const r = await requests();
+        const same = r === prev;
+        prev = r;
+        return same;
+      }, { intervals: [1000], timeout: 30_000 })
+      .toBe(true);
+    const r0 = await requests();
+    await page.waitForTimeout(1500);
+    expect(await requests(), `zoom step ${k}: requests keep coming`).toBe(r0);
+    expect(await loaded()).toBeLessThanOrEqual(64);
+    if (await page.getByTestId('playback-too-many').count()) sawTooMany = true;
+  }
+  expect(sawTooMany).toBe(true);
 });

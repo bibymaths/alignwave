@@ -5,6 +5,8 @@
 
 export interface TileStore {
   readonly kind: 'opfs' | 'memory';
+  /** Bytes of all stored tiles (what an export copies into the bundle). */
+  readonly totalBytes: number;
   put(runId: string, ti: number, tj: number, bytes: Uint8Array): Promise<void>;
   get(runId: string, ti: number, tj: number): Promise<Uint8Array | null>;
   /** Synchronous read; only the memstore has one (the memstore path's `traceback(job, fetch_tile)`). */
@@ -23,6 +25,11 @@ const key = (ti: number, tj: number) => `${ti}_${tj}`;
 export class MemStore implements TileStore {
   readonly kind = 'memory' as const;
   private data = new Map<string, Map<string, Uint8Array>>();
+  private size = 0;
+
+  get totalBytes() {
+    return this.size;
+  }
 
   private run(runId: string) {
     let m = this.data.get(runId);
@@ -34,7 +41,9 @@ export class MemStore implements TileStore {
   }
 
   async put(runId: string, ti: number, tj: number, bytes: Uint8Array) {
-    this.run(runId).set(key(ti, tj), bytes);
+    const m = this.run(runId);
+    this.size += bytes.length - (m.get(key(ti, tj))?.length ?? 0);
+    m.set(key(ti, tj), bytes);
   }
 
   async get(runId: string, ti: number, tj: number) {
@@ -56,10 +65,12 @@ export class MemStore implements TileStore {
   }
 
   async dropRun(runId: string) {
+    for (const b of this.data.get(runId)?.values() ?? []) this.size -= b.length;
     this.data.delete(runId);
   }
 
   async destroy() {
     this.data.clear();
+    this.size = 0;
   }
 }

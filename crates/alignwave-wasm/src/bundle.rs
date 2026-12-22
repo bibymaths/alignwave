@@ -23,7 +23,7 @@ use serde_json::json;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::convert::{bytes_of, err, from_js, get, invalid, to_js, with_fetch, WarningIn};
+use crate::convert::{bytes_of, err, from_js, get, invalid, set, to_js, with_fetch, WarningIn};
 use crate::job::{with_job, ResultEntry};
 use crate::registry::{self, Entry};
 use crate::tile::FetchStore;
@@ -238,17 +238,24 @@ pub fn build_bundle(request: JsValue, files: &Map) -> JsResult<Vec<u8>> {
 
 /// Open `.awb` bytes: `{handle, manifest, files}` (`files`: every entry
 /// path). Read entries with [`bundle_file`]; free with `free_job`.
+/// `manifest` is what `JSON.parse` makes of the manifest, as for any JS
+/// reader of `manifest.json`: integers beyond 2^53 (a u64 seed) are rounded
+/// there; `bundle_file(handle, "manifest.json")` has the exact text.
 /// Errors: not a zip, no or an unreadable manifest, an unsupported format
 /// version.
 #[wasm_bindgen]
 pub fn open_bundle(bytes: &[u8]) -> JsResult<JsValue> {
     let run = || -> Result<JsValue> {
         let b = Bundle::open(bytes)?;
-        let manifest =
-            serde_json::to_value(b.manifest()).map_err(|e| invalid(format!("manifest: {e}")))?;
+        let text =
+            serde_json::to_string(b.manifest()).map_err(|e| invalid(format!("manifest: {e}")))?;
+        let manifest = js_sys::JSON::parse(&text)
+            .map_err(|_| invalid("manifest: not JSON the browser can read"))?;
         let files: Vec<String> = b.files().map(str::to_string).collect();
         let h = registry::insert(Entry::Bundle(Rc::new(b)));
-        to_js(&json!({"handle": h, "manifest": manifest, "files": files}))
+        let out = to_js(&json!({"handle": h, "files": files}))?;
+        set(&out, "manifest", &manifest);
+        Ok(out)
     };
     run().map_err(err)
 }

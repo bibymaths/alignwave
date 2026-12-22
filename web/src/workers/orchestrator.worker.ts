@@ -7,9 +7,9 @@ import init, * as aw from '../wasm/alignwave_wasm.js';
 import TileWorker from './tile.worker.ts?worker&inline';
 import { MemStore, type TileStore } from '../lib/memstore';
 import { OpfsStore, opfsUsable, sweepStale } from '../lib/opfs';
-import { InlinePool, WorkerPool, liveWorkers, type Pool } from '../lib/pool';
+import { InlinePool, PoolBrokenError, WorkerPool, liveWorkers, type Pool } from '../lib/pool';
 import { checkAbort, runWavefronts, traceJob, type TileJob } from '../lib/scheduler';
-import { errorMessage } from '../lib/tilework';
+import { errorMessage, fatalMessage, isFatal } from '../lib/tilework';
 import type {
   BootInfo,
   Grid,
@@ -52,6 +52,7 @@ interface Session {
   inputWarnings: Warning[];
   bundle: number | null;
   bundleBytes: Uint8Array | null;
+  bundleSize: number;
   bundleFiles: string[];
   bundleName: string;
   imported: boolean;
@@ -111,7 +112,8 @@ async function endSession(s: Session | null = session) {
 
 async function newSession(inputs: InputFile[], inputWarnings: Warning[]): Promise<Session> {
   await endSession();
-  const jobId = `aw-${Date.now().toString(36)}-${nextJob++}`;
+  // the OPFS store adds its `aw-` prefix (docs/worker-protocol.md)
+  const jobId = `${Date.now().toString(36)}-${nextJob++}`;
   let store: TileStore;
   if (storage === 'opfs') {
     try {
@@ -136,6 +138,7 @@ async function newSession(inputs: InputFile[], inputWarnings: Warning[]): Promis
     inputWarnings,
     bundle: null,
     bundleBytes: null,
+    bundleSize: 0,
     bundleFiles: [],
     bundleName: '',
     imported: false,
@@ -313,7 +316,7 @@ async function pairwiseBody(
   checkAbort(s.controller.signal);
   s.handles.add(result.result);
   s.results = [result.result];
-  return { kind: 'pairwise', result, runs, note, timings: { align: Math.round(performance.now() - t0) } };
+  return { kind: 'pairwise', result, runs, note, timings: { align: Math.round(performance.now() - t0) }, tile_bytes: s.store.totalBytes };
 }
 
 interface MsaOptsIn {
@@ -364,7 +367,14 @@ async function msaBody(s: Session, msg: { records: SeqRecord[]; opts: MsaOptsIn 
       const mp = aw.msa_next_merge(plan.msa, b.name) as MergePlan | null;
       if (!mp) break;
       const label = `${b.name} merge ${mp.index + 1}: ${mp.grid.m} × ${mp.grid.n} columns${mp.band ? ' (banded)' : ''}`;
-      const st = await driveJob(s, mp, label, null, null, () => {});
+      // the merge's own wavefronts, as one rolling stage under the merge count
+      const k = mp.index + 1;
+      const perMerge = (e: ProgressEvent) => {
+        if (e.type === 'stage_start' && e.id === 'dp.forward') {
+          onProgress({ ...e, id: 'msa.merge', label: `${b.name} merge ${k}/${b.merges}: wavefronts` });
+        } else if (e.id === 'dp.forward') onProgress({ ...e, id: 'msa.merge' });
+      };
+      const st = await driveJob(s, mp, label, null, null, perMerge);
       all.set(mp.run_id, st);
       aw.msa_complete_merge(plan.msa, b.name, mp.job);
       onProgress({ type: 'advance', id: stage, n: 1 });
@@ -404,6 +414,7 @@ async function msaBody(s: Session, msg: { records: SeqRecord[]; opts: MsaOptsIn 
       merges: Math.round(tMerge - tPlan),
       finish: Math.round(performance.now() - tMerge),
     },
+    tile_bytes: s.store.totalBytes,
   };
 }
 
@@ -463,9 +474,14 @@ async function prepareBundle(msg: {
 }): Promise<PreparedBundle> {
   const s = session;
   if (!s) throw new Error('invalid input: nothing to export yet: run an alignment first');
-  if (s.imported) return { name: s.bundleName, size: s.bundleBytes!.length, files: s.bundleFiles };
+  if (s.imported) return { name: s.bundleName, size: s.bundleSize, files: s.bundleFiles };
   if (!s.results.length) throw new Error('invalid input: nothing to export yet: run an alignment first');
-  const files = new Map<string, Uint8Array>();
+  // Peak memory: the tiles are read into this Map (T bytes) and copied into
+  // the module (T more; wasm memory does not shrink), the zip comes back (Z)
+  // and open_bundle copies it in again (Z). The Map is dropped on return and
+  // the JS copy of the zip on download (bundle_bytes hands it off). Hence the
+  // app builds automatically only up to AUTO_BUNDLE_MAX_BYTES of tiles.
+  let files = new Map<string, Uint8Array>();
   for (const f of s.inputs) files.set(`inputs/${f.name}`, f.bytes);
   files.set('viewer.html', msg.viewer);
   for (const runId of s.runs.keys()) {
@@ -487,6 +503,7 @@ async function prepareBundle(msg: {
     },
     files,
   ) as Uint8Array;
+  files = new Map();
   if (s.bundle !== null) {
     freeHandle(s.bundle);
     s.handles.delete(s.bundle);
@@ -495,15 +512,21 @@ async function prepareBundle(msg: {
   s.bundle = opened.handle;
   s.handles.add(opened.handle);
   s.bundleBytes = bytes;
+  s.bundleSize = bytes.length;
   s.bundleFiles = opened.files;
   s.bundleName = `${msg.bundle_name}.awb`;
   return { name: s.bundleName, size: bytes.length, files: opened.files };
 }
 
-function bundleBytes(): Uint8Array {
+/** Hands the built bundle's bytes to the page (transferred, not copied) and
+ * forgets them: `null` once handed off (or for an import, whose bytes the
+ * page has); the page then calls `prepare_bundle` again for another copy. */
+function bundleBytes(): Uint8Array | null {
   const s = session;
-  if (!s?.bundleBytes) throw new Error('invalid input: the bundle is not built yet');
-  return s.bundleBytes.slice();
+  if (!s) throw new Error('invalid input: the bundle is not built yet');
+  const b = s.bundleBytes;
+  s.bundleBytes = null;
+  return b;
 }
 
 // ---------- bundle import ----------
@@ -606,7 +629,8 @@ async function openBundle(msg: { bytes: Uint8Array; name: string }): Promise<Imp
   const opened = aw.open_bundle(msg.bytes) as { handle: number; manifest: any; files: string[] };
   const s = await newSession([], []);
   s.imported = true;
-  s.bundleBytes = msg.bytes;
+  s.bundleBytes = null; // the page keeps the imported file for downloads
+  s.bundleSize = msg.bytes.length;
   s.bundleFiles = opened.files;
   s.bundleName = msg.name;
   // Imports keep their tiles in memory: they are in the bundle already.
@@ -682,6 +706,11 @@ const handlers: Record<string, (msg: any) => unknown> = {
   open_bundle: openBundle,
   bundle_file: bundleFile,
   cancel,
+  // test hook (web/tests): a trap here (`where: 'self'`) or in a pool worker
+  debug_trap: async (m: { where: 'self' | 'pool' }) => {
+    if (m.where === 'pool') return (await ensurePool()).run({ type: 'debug_trap' } as never);
+    throw new WebAssembly.RuntimeError('unreachable (debug_trap)');
+  },
   cleanup: async () => {
     await endSession();
     if (storage === 'opfs') await sweepStale();
@@ -707,7 +736,17 @@ scope.onmessage = async (ev: MessageEvent) => {
       status();
       return;
     }
-    post({ type: 'error', id: msg.id, message: errorMessage(e) });
+    if (e instanceof PoolBrokenError || (pool instanceof WorkerPool && pool.broken)) {
+      // a pool worker trapped or died: replace the pool, drop the run
+      dropPool();
+      await endSession().catch(() => {});
+      post({ type: 'error', id: msg.id, message: e instanceof Error ? e.message : errorMessage(e) });
+    } else if (isFatal(e)) {
+      // this worker's own module trapped: the page replaces this worker
+      post({ type: 'error', id: msg.id, message: fatalMessage(e), fatal: true });
+    } else {
+      post({ type: 'error', id: msg.id, message: errorMessage(e) });
+    }
   }
   status();
 };

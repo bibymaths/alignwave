@@ -27,7 +27,12 @@ export class Orchestrator {
   private bootInfo: BootInfo | null = null;
   onProgress: (jobId: string, e: ProgressEvent) => void = () => {};
   onStatus: (s: StatusEvent) => void = () => {};
+  /** The orchestrator died or its module trapped; a new one is being started. */
   onCrash: (message: string) => void = () => {};
+  /** Resolves once a replacement orchestrator is booted (null when none is pending). */
+  private restarting: Promise<void> | null = null;
+  /** How often the orchestrator was replaced (hard cancel, crash, trap). */
+  restarts = 0;
 
   constructor(
     private module: WebAssembly.Module,
@@ -41,11 +46,29 @@ export class Orchestrator {
     this.worker.onmessage = (ev) => this.onMessage(ev.data);
     this.worker.onerror = (ev) => {
       ev.preventDefault();
-      const msg = `the orchestrator worker failed: ${ev.message || 'unknown error'}`;
+      const msg = `the orchestrator worker failed: ${ev.message || 'unknown error'}. It was restarted`;
       for (const p of this.pending.values()) p.reject(new Error(msg));
       this.pending.clear();
       this.onCrash(msg);
+      void this.restart();
     };
+  }
+
+  /** Replaces the orchestrator (and with it its pool): terminate, start,
+   * boot, clean up. Calls made meanwhile wait for it. */
+  private restart(): Promise<void> {
+    if (this.restarting) return this.restarting;
+    this.restarting = (async () => {
+      this.restarts++;
+      this.worker.terminate();
+      for (const p of this.pending.values()) p.reject(new CancelledError());
+      this.pending.clear();
+      this.onStatus({ workers: 0, active: false });
+      this.spawn();
+      await this.send<BootInfo>('boot', { module: this.module, limited: this.limited });
+      await this.send('cleanup').catch(() => {});
+    })().finally(() => (this.restarting = null));
+    return this.restarting;
   }
 
   private onMessage(d: any) {
@@ -54,11 +77,21 @@ export class Orchestrator {
     const p = this.pending.get(d.id);
     if (!p) return;
     this.pending.delete(d.id);
-    if (d.type === 'error') p.reject(d.cancelled ? new CancelledError() : new Error(d.message));
-    else p.resolve(d.value);
+    if (d.type === 'error') {
+      p.reject(d.cancelled ? new CancelledError() : new Error(d.message));
+      if (d.fatal) {
+        this.onCrash(d.message);
+        void this.restart();
+      }
+    } else p.resolve(d.value);
   }
 
-  call<T = any>(type: string, payload: Record<string, unknown> = {}, transfer: Transferable[] = []): Promise<T> {
+  async call<T = any>(type: string, payload: Record<string, unknown> = {}, transfer: Transferable[] = []): Promise<T> {
+    if (this.restarting) await this.restarting;
+    return this.send<T>(type, payload, transfer);
+  }
+
+  private send<T = any>(type: string, payload: Record<string, unknown> = {}, transfer: Transferable[] = []): Promise<T> {
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, { resolve, reject, type });
@@ -102,13 +135,12 @@ export class Orchestrator {
     ]);
     if (done) return;
     // Busy in a whole-job call: end the worker (and with it its pool).
-    this.worker.terminate();
-    for (const p of this.pending.values()) p.reject(new CancelledError());
-    this.pending.clear();
-    this.onStatus({ workers: 0, active: false });
-    this.spawn();
-    await this.boot();
-    await this.call('cleanup').catch(() => {});
+    await this.restart();
+  }
+
+  /** Resolves when no restart is pending. */
+  async settled(): Promise<void> {
+    if (this.restarting) await this.restarting;
   }
 
   terminate() {

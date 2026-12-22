@@ -5,7 +5,8 @@
 //!   and writes it as every bundle's `viewer.html`. The page is
 //!   `web/dist/index.html`, or, when the environment variable
 //!   `ALIGNWAVE_WEB_DIST` is set, that path: a directory holding
-//!   `index.html` or the HTML file itself (a missing path gives the stub).
+//!   `index.html` or the HTML file itself (a missing path gives the stub,
+//!   with a `cargo:warning`).
 //!   A relative path is taken from the workspace root (build scripts run in
 //!   the crate directory), so `ALIGNWAVE_WEB_DIST=web/dist` works from the
 //!   root as CI uses it.
@@ -43,11 +44,20 @@ fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("index.html");
 
     println!("cargo:rerun-if-env-changed=ALIGNWAVE_WEB_DIST");
+    let explicit = std::env::var_os("ALIGNWAVE_WEB_DIST").is_some();
     let (page, watch_dirs) = match std::env::var_os("ALIGNWAVE_WEB_DIST") {
         Some(p) => {
             let p = PathBuf::from(p);
             let p = if p.is_relative() { root.join(p) } else { p };
-            let parent = p.parent().map(Path::to_path_buf);
+            // Watch the file's directory only inside the workspace: cargo
+            // walks a watched directory on every build, and the parent of a
+            // stray path can be `/` or a home directory.
+            let parent = p
+                .parent()
+                .filter(|d| {
+                    d.starts_with(&root) || d.starts_with(root.canonicalize().unwrap_or_default())
+                })
+                .map(Path::to_path_buf);
             if p.is_dir() {
                 (p.join("index.html"), vec![p])
             } else {
@@ -66,6 +76,15 @@ fn main() {
         // Watching a missing path would rerun on every build.
         if let Some(d) = watch_dirs.iter().find(|d| d.is_dir()) {
             rerun(d);
+        }
+        if explicit {
+            // Asked for a page that is not there: say so instead of
+            // shipping the stub silently.
+            println!(
+                "cargo:warning=ALIGNWAVE_WEB_DIST is set but {} does not exist; \
+                 embedding the stub page (build the app: npm --prefix web run build)",
+                page.display()
+            );
         }
         std::fs::write(&out, STUB).unwrap();
     }

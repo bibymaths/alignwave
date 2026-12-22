@@ -416,7 +416,17 @@ fn drive_msa_full(
     events: Option<&Function>,
     resumable: bool,
 ) -> (JsValue, MergeTiles) {
-    let plan = plan_msa(js(records.clone()), js(opts.clone()), events.cloned()).unwrap();
+    drive_msa_full_js(records, js(opts.clone()), events, resumable)
+}
+
+/// [`drive_msa_full`] with the options as a JS value (e.g. a BigInt seed).
+fn drive_msa_full_js(
+    records: &Value,
+    opts: JsValue,
+    events: Option<&Function>,
+    resumable: bool,
+) -> (JsValue, MergeTiles) {
+    let plan = plan_msa(js(records.clone()), opts, events.cloned()).unwrap();
     let msa = num(&plan, "msa") as u32;
     let mut kept = Vec::new();
     for b in Array::from(&get(&plan, "builders")).iter() {
@@ -1378,4 +1388,36 @@ fn a_merge_whose_path_is_refused_stays_out_and_the_session_continues() {
     msa_complete_merge(msa, name, job).unwrap();
     free_job(job).unwrap();
     free_job(msa).unwrap();
+}
+
+#[test]
+fn a_u64_seed_beyond_2_pow_53_survives_the_bundle_round_trip() {
+    // The page sends the seed as a BigInt (JS numbers stop at 2^53); the
+    // manifest records it exactly and open_bundle hands it back without
+    // failing on it.
+    let f = fixture("msa");
+    let opts = js(f["cases"][0]["opts"].clone());
+    Reflect::set(
+        &opts,
+        &"seed".into(),
+        &js_sys::BigInt::from(u64::MAX).into(),
+    )
+    .unwrap();
+    let (r, _) = drive_msa_full_js(&f["records"], opts, None, false);
+    let res = num(&r, "result") as u32;
+    let req = json!({"kind": "msa", "results": [res], "created_utc": "t",
+                     "command": "browser: msa", "input_warnings": []});
+    let zip = build_bundle(js(req), &files_map(&[])).unwrap();
+    let raw = String::from_utf8(
+        alignwave_core::bundle::Bundle::open(&zip)
+            .unwrap()
+            .read("manifest.json")
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(raw.contains("18446744073709551615"), "{raw}");
+    let ob = open_bundle(&zip).expect("open_bundle with a u64::MAX seed");
+    let man = get(&ob, "manifest");
+    assert!(man.is_object());
+    free_job(num(&ob, "handle") as u32).unwrap();
 }

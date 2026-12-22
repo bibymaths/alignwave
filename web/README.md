@@ -68,6 +68,17 @@ once it and its system libraries are installed (`npx playwright install
 --with-deps webkit`; CI's `e2e` job installs all three browsers). The CLI
 binary is `ALIGNWAVE_BIN`, default `target/release/alignwave`; the port is `ALIGNWAVE_TEST_PORT`, default 18790.
 
+## Known limitations
+
+- **Very wide alignments.** The alignment view scrolls a box as wide as the
+  alignment (11 px per column), and browsers cap an element's size (Firefox
+  at about 17.9 million pixels, Chromium at about 33.5 million), so past
+  about **1.6 million columns** in Firefox (3 million in Chromium) the last
+  columns cannot be scrolled to. The bundle's files hold the whole alignment.
+- **Bundles of large runs** are built on request (above 64 MiB of DP tiles),
+  since building one holds the tiles and the zip in memory more than once.
+- **Limited mode** (`file://`) keeps all tiles in memory with one worker.
+
 ## Layout
 
 | Path | What |

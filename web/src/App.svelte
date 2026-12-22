@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { CancelledError, Orchestrator } from './lib/client';
-  import { download, shq, viewerBytes } from './lib/bundle';
-  import { compactStamp, formatBytes, formatCount, formatMs, formatScore, utcStamp } from './lib/format';
+  import { autoBundleMax, download, shq, viewerBytes } from './lib/bundle';
+  import { compactStamp, formatBytes, formatCount, formatMs, formatScore, parseSeed, utcStamp } from './lib/format';
   import { capabilities, maybeLoadCoiShim } from './lib/isolation';
   import { leaves, parseNewick } from './lib/newick';
   import type { Scheme } from './lib/palette';
@@ -107,7 +107,7 @@
     builders: { progressive: true, fft: true, library: true },
     refineRounds: 3,
     refineIters: 10,
-    seed: 42,
+    seed: '42',
     tile: 64,
     kernel: 'auto',
   });
@@ -198,6 +198,8 @@
   let imported = $state.raw<ImportedBundle | null>(null);
   let usedFiles: DroppedFile[] = [];
   let usedCommand = $state('');
+  /** Where the CLI command differs from what ran (shown beside it, never inside it). */
+  let commandNote = $state<string | null>(null);
 
   const quarter = (x: number) => Number.isFinite(x) && Math.abs(x * 4 - Math.round(x * 4)) < 1e-9 && x <= 0;
   let blocked = $derived.by((): string | null => {
@@ -214,6 +216,7 @@
       if (parsed.records.length < 2) return 'An MSA needs at least two sequences';
       if (!msa.builders.progressive && !msa.builders.fft && !msa.builders.library) return 'Pick at least one builder';
       if (!msa.gapsAuto && (!quarter(msa.gapOpen) || !quarter(msa.gapExtend))) return 'Check the gap penalties';
+      if (msa.seed.trim() && parseSeed(msa.seed) === null) return 'The seed must be a whole number from 0 to 18446744073709551615';
       if (msa.gapsAuto && msa.refAuto && !refGaps) return 'This matrix has no reference gaps: set them under Advanced';
     }
     return null;
@@ -234,7 +237,8 @@
 
   function onProgress(_job: string, e: { type: string; id: string; label?: string; total?: number | null; n?: number }) {
     if (e.type === 'stage_start') {
-      stages = [...stages.filter((s) => s.ended || s.id !== e.id), { id: e.id, label: e.label ?? e.id, total: e.total ?? null, done: 0, ended: false }];
+      // a stage id that starts again (the MSA's per-merge stage) replaces its earlier run
+      stages = [...stages.filter((s) => s.id !== e.id), { id: e.id, label: e.label ?? e.id, total: e.total ?? null, done: 0, ended: false }];
     } else if (e.type === 'advance') {
       const s = [...stages].reverse().find((x) => x.id === e.id && !x.ended);
       if (s) s.done += e.n ?? 1;
@@ -256,8 +260,11 @@
       if (pair.tile !== 256) parts.push('--tile', String(pair.tile));
       if (pair.kernel !== 'auto') parts.push('--kernel', pair.kernel);
       const firsts = a && b && parsed ? [parsed.records.find((r) => r.source_file === a.source_file), parsed.records.find((r) => r.source_file === b.source_file)] : [];
-      const note = firsts.length && (firsts[0] !== a || firsts[1] !== b) ? ` (records ${a!.id}, ${b!.id})` : '';
-      return parts.join(' ') + note;
+      commandNote =
+        firsts.length && (firsts[0] !== a || firsts[1] !== b)
+          ? `The CLI aligns the first record of each file; this run used ${a!.id} and ${b!.id}.`
+          : null;
+      return parts.join(' ');
     }
     const parts = ['alignwave', 'msa', ...files];
     if (msa.matrix) parts.push('--matrix', shq(typeof msa.matrix === 'string' ? msa.matrix : msa.matrix.name));
@@ -265,10 +272,16 @@
     else if (!msa.refAuto) parts.push(`--ref-gaps=${msa.refOpen},${msa.refExtend}`);
     if (msa.tree !== 'upgma') parts.push('--tree', msa.tree);
     const bs = (['progressive', 'fft', 'library'] as const).filter((b) => msa.builders[b]);
+    // --builder takes one value, or all (the default)
     if (bs.length === 1) parts.push('--builder', bs[0]);
+    commandNote =
+      bs.length === 2
+        ? `The CLI runs one builder or all three (--builder); this run used ${bs.join(' and ')}, so the command shows all.`
+        : null;
     if (msa.refineRounds !== 3) parts.push('--refine-rounds', String(msa.refineRounds));
     if (msa.refineIters !== 10) parts.push('--refine-iters', String(msa.refineIters));
-    if (msa.seed !== 42) parts.push('--seed', String(msa.seed));
+    const seed = parseSeed(msa.seed) ?? 42n;
+    if (seed !== 42n) parts.push('--seed', seed.toString());
     if (msa.tile !== 64) parts.push('--tile', String(msa.tile));
     if (msa.kernel !== 'auto') parts.push('--kernel', msa.kernel);
     return parts.join(' ');
@@ -282,6 +295,8 @@
     outcome = null;
     imported = null;
     prepared = null;
+    deferredBytes = null;
+    importedBlob = null;
     bundleError = null;
     clipText = null;
     started = performance.now();
@@ -326,7 +341,7 @@
           builders: (['progressive', 'fft', 'library'] as const).filter((b) => msa.builders[b]),
           refine_rounds: msa.refineRounds,
           refine_iters: msa.refineIters,
-          seed: msa.seed,
+          seed: parseSeed(msa.seed) ?? 42n, // BigInt: a u64 for the module, no digit lost
           tile: msa.tile,
           kernel: msa.kernel,
         };
@@ -348,7 +363,8 @@
       runState = 'done';
       tab = 'alignment';
       playbackStep = 0;
-      void prepareBundle(false);
+      if (outcome.tile_bytes <= autoBundleMax()) void prepareBundle(false);
+      else deferredBytes = outcome.tile_bytes;
     } catch (e) {
       elapsed = performance.now() - started;
       if (e instanceof CancelledError || (e instanceof Error && e.message === 'cancelled')) {
@@ -458,6 +474,12 @@
   // ---------- bundle ----------
   let prepared = $state.raw<{ name: string; size: number; files: string[] } | null>(null);
   let preparing = $state(false);
+  /** Set when the orchestrator crashed or trapped and was replaced. */
+  let crashNote = $state<string | null>(null);
+  /** Tile bytes of a run whose bundle was not built automatically. */
+  let deferredBytes = $state<number | null>(null);
+  /** The imported .awb, kept for "Download bundle" (the orchestrator does not keep its bytes). */
+  let importedBlob: Blob | null = null;
   let bundleError = $state<string | null>(null);
   let bundleVersion = $state(0);
   let png = $state(false);
@@ -470,6 +492,7 @@
     if (prepared && !force) return;
     preparing = true;
     bundleError = null;
+    deferredBytes = null;
     try {
       const timings = outcome?.timings ?? {};
       prepared = await orch.call('prepare_bundle', {
@@ -505,8 +528,15 @@
   async function downloadBundle() {
     if (!orch || !prepared) return;
     try {
-      const bytes = await orch.call<Uint8Array>('bundle_bytes');
-      download(prepared.name, bytes);
+      if (imported && importedBlob) return download(prepared.name, importedBlob);
+      // The orchestrator hands its copy over once; build again for another.
+      let bytes = await orch.call<Uint8Array | null>('bundle_bytes');
+      if (!bytes) {
+        await prepareBundle(true);
+        if (!prepared) return;
+        bytes = await orch.call<Uint8Array | null>('bundle_bytes');
+      }
+      if (bytes) download(prepared.name, bytes);
     } catch (e) {
       bundleError = e instanceof Error ? e.message : String(e);
     }
@@ -526,11 +556,14 @@
     if (runState === 'running') await cancel();
     dropError = null;
     try {
+      const blob = new Blob([f.bytes as BlobPart], { type: 'application/zip' });
       const b = await orch.call<ImportedBundle>('open_bundle', { bytes: f.bytes, name: f.name });
       outcome = null;
       imported = b;
       runState = 'idle';
       prepared = { name: f.name, size: f.bytes.length, files: b.files };
+      deferredBytes = null;
+      importedBlob = blob;
       bundleVersion++;
       tab = 'alignment';
       await loadTexts();
@@ -589,8 +622,11 @@
       o.onProgress = onProgress;
       o.onStatus = (s) => (workers = s.workers);
       o.onCrash = (m) => {
-        runError = m;
-        if (runState === 'running') runState = 'error';
+        crashNote = m;
+        if (runState === 'running' || runState === 'cancelling') {
+          runError = m;
+          runState = 'error';
+        }
       };
       info = await o.boot();
       orch = o;
@@ -677,6 +713,15 @@
       <button class="ghost icon" onclick={() => (helpOpen = true)} aria-label="Keyboard shortcuts (?)" title="Keyboard shortcuts (?)" data-testid="help-button">?</button>
     </div>
   </header>
+
+  {#if crashNote}
+    <div class="banner-wrap">
+      <Banner kind="error" testid="worker-restarted" ondismiss={() => (crashNote = null)}>
+        <strong>The workers were restarted.</strong>
+        <span class="small"> {crashNote}</span>
+      </Banner>
+    </div>
+  {/if}
 
   {#if limited && !bannerDismissed && bootState !== 'loading'}
     <div class="banner-wrap">
@@ -812,6 +857,7 @@
             {/if}
             {#if usedCommand && outcome}
               <p class="cmd small"><span class="muted">CLI equivalent:</span> <code data-testid="cli-command">{usedCommand}</code></p>
+              {#if commandNote}<p class="muted small" data-testid="cli-note">{commandNote}</p>{/if}
             {/if}
           </div>
 
@@ -859,6 +905,7 @@
           <ExportBar
             {prepared}
             {preparing}
+            deferred={deferredBytes}
             error={bundleError}
             imported={!!imported}
             bind:png
@@ -866,7 +913,8 @@
             ondownload={downloadBundle}
             onfile={downloadFile}
             onimport={async (f) => importBundle({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) })}
-            onrebuild={() => prepareBundle(true)}
+            onrebuild={() => prepared && prepareBundle(true)}
+            onbuild={() => prepareBundle(true)}
           />
         {/if}
       </section>

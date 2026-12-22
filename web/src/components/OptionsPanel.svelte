@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { formatBytes } from '../lib/format';
+  import { formatBytes, parseSeed } from '../lib/format';
   import type { LibraryInfo, MatrixChoice, MsaOptionsUI, PairOptionsUI } from '../lib/types';
   import Banner from './Banner.svelte';
 
@@ -200,7 +200,18 @@
             <span class="muted small">iterations</span>
           </div>
           <label for="opt-seed">Seed</label>
-          <input id="opt-seed" type="number" min="0" step="1" bind:value={msa.seed} />
+          <input
+            id="opt-seed"
+            type="text"
+            inputmode="numeric"
+            spellcheck="false"
+            bind:value={msa.seed}
+            onblur={() => {
+              if (!msa.seed.trim()) msa.seed = '42';
+            }}
+            aria-invalid={parseSeed(msa.seed) === null}
+            data-testid="opt-seed"
+          />
           <label for="opt-mtile">Tile size</label>
           <input id="opt-mtile" type="number" min="1" step="1" bind:value={msa.tile} />
           <label for="opt-mkernel">Kernel</label>

@@ -4,6 +4,7 @@
   let {
     prepared,
     preparing,
+    deferred = null,
     error,
     imported = false,
     png = $bindable(false),
@@ -12,9 +13,12 @@
     onfile,
     onimport,
     onrebuild,
+    onbuild,
   }: {
     prepared: { name: string; size: number; files: string[] } | null;
     preparing: boolean;
+    /** Estimated tile bytes of a bundle that was not built automatically. */
+    deferred?: number | null;
     error: string | null;
     imported?: boolean;
     png?: boolean;
@@ -23,6 +27,7 @@
     onfile: (rel: string) => void;
     onimport: (file: File) => void;
     onrebuild: () => void;
+    onbuild: () => void;
   } = $props();
 
   let input: HTMLInputElement | undefined = $state();
@@ -46,6 +51,9 @@
     </button>
     {#if preparing}
       <span class="muted small"><span class="spinner" aria-hidden="true"></span> Building bundle…</span>
+    {:else if deferred !== null && !prepared}
+      <span class="muted small" data-testid="bundle-deferred">Bundle not built (≈{formatBytes(deferred)} of DP tiles)</span>
+      <button onclick={onbuild} data-testid="build-bundle">Build bundle</button>
     {:else if prepared}
       <span class="muted small mono">{prepared.name} · {formatBytes(prepared.size)}</span>
     {/if}

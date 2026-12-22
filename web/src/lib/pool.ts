@@ -3,9 +3,17 @@
 // worker (queueing when all are busy), `broadcast` sends it to every worker
 // (job `init` / free). `terminate` stops every worker and fails whatever is
 // still pending, so a cancelled run leaves no worker behind.
-import { TileWorkerState, errorMessage, type TileMsg } from './tilework';
+import { TileWorkerState, errorMessage, isFatal, type TileMsg } from './tilework';
 
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void };
+
+/** A pool worker trapped or died: the pool is unusable and is replaced. */
+export class PoolBrokenError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PoolBrokenError';
+  }
+}
 
 interface Slot {
   worker: Worker;
@@ -35,6 +43,8 @@ export class WorkerPool implements Pool {
   private pending = new Map<number, Pending>();
   private nextId = 1;
   private dead = false;
+  /** A worker trapped or died; the orchestrator replaces the pool. */
+  broken = false;
 
   constructor(size = navigator.hardwareConcurrency - 1 || 1, factory: () => Worker) {
     this.size = Math.max(1, Math.min(size, 16));
@@ -45,14 +55,20 @@ export class WorkerPool implements Pool {
       worker.onmessage = (ev: MessageEvent) => this.onMessage(slot, ev.data);
       worker.onerror = (ev: ErrorEvent) => {
         ev.preventDefault();
-        this.failAll(new Error(`tile worker failed: ${ev.message || 'unknown error'}`));
+        this.broken = true;
+        this.failAll(new PoolBrokenError(`a tile worker failed: ${ev.message || 'unknown error'}`));
       };
       this.slots.push(slot);
     }
   }
 
-  private onMessage(slot: Slot, data: { type: string; id: number; value?: unknown; message?: string }) {
+  private onMessage(slot: Slot, data: { type: string; id: number; value?: unknown; message?: string; fatal?: boolean }) {
     slot.inflight = Math.max(0, slot.inflight - 1);
+    if (data.type === 'error' && data.fatal) {
+      this.broken = true;
+      this.failAll(new PoolBrokenError(data.message ?? 'a tile worker trapped'));
+      return;
+    }
     const p = this.pending.get(data.id);
     if (p) {
       this.pending.delete(data.id);
@@ -125,6 +141,7 @@ export class InlinePool implements Pool {
     try {
       return this.state.handle(msg).value as T;
     } catch (e) {
+      if (isFatal(e)) throw e; // this worker's own module trapped: the page restarts it
       throw new Error(errorMessage(e));
     }
   }

@@ -61,6 +61,17 @@ export class TileWorkerState {
   }
 }
 
+/** A trap of the module (out of memory, `unreachable`): the instance may be
+ * left inconsistent, so the worker holding it is replaced. */
+export function isFatal(e: unknown): boolean {
+  return typeof WebAssembly !== 'undefined' && e instanceof WebAssembly.RuntimeError;
+}
+
+/** The message shown for a trap. */
+export function fatalMessage(e: unknown): string {
+  return `the alignment engine stopped (out of memory or an internal error: ${errorMessage(e)}). The workers were restarted; try a smaller input, a smaller tile, or the CLI for runs this large`;
+}
+
 export function errorMessage(e: unknown): string {
   if (e instanceof Error) return e.message;
   if (typeof e === 'string') return e;

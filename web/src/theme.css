@@ -21,7 +21,7 @@
   --border: #d9dde3;
   --text: #1d2128;
   --text-2: #4a5260;
-  --text-3: #6b7380;
+  --text-3: #5f6772; /* >= 5.1:1 on every light surface (WCAG AA text) */
   --accent: #0072b2;
   --accent-ink: #ffffff;
   --accent-soft: #e3f0f8;
@@ -56,7 +56,7 @@
   --res-gly: #f6c78f; --res-gly-ink: #432500;
   --res-pro: #eee38a; --res-pro-ink: #393300;
   --res-other: #e1e4e8; --res-other-ink: #2b3037;
-  --res-gap: transparent; --res-gap-ink: #8a929e;
+  --res-gap: transparent; --res-gap-ink: #646c78; /* >= 4.7:1 on light surfaces */
 }
 
 @media (prefers-color-scheme: dark) {
