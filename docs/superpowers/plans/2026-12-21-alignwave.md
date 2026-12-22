@@ -361,7 +361,7 @@ Note: the Wikipedia NW case gives 0 in units, and the scale doesn't change 0. `L
   - `pub fn build(builder: Builder, seqs: &[SeqRecord], tree: &Tree, m: &SubstMatrix, g: GapModel, store_for: &dyn Fn(&str) -> Box<dyn CheckpointStore>, playback: bool, progress) -> Result<(Msa, Vec<MergeStep>)>`
   - Progressive: profile-profile alignment through the tiled engine (`ProfileScorer`, Mode::Global) at each merge in `merge_order`.
   - FftBanded: residues encoded as in SequenceMSAligner's `encodeSequence` (hydrophobicity/purine signals, lines ~270–385), cross-correlation with `rustfft` to find the best diagonal offset, then a banded profile alignment with half-width `max(50, max(len)/4)`, as upstream's call site passes to `computeBandedAlignment`. The banded run is a tiled run where tiles fully outside the band are skipped and their boundaries set to NEG_INF.
-  - Library: peak memory is measured against sequence count (docs/benchmarks.md) and a public estimate + threshold lets the web app warn and skip this builder by default.
+  - Library: peak memory is measured against sequence count (docs/benchmarks.md) and a public estimate + threshold lets the web app warn and skip this builder by default. The estimate used for the threshold is an expected-case model calibrated on the recorded measurements, times a 2× safety margin; the derived worst-case bound stays documented alongside it.
   - Library: a pair library of pairwise global alignments with a T-Coffee-style consistency extension (`buildPairLib`, `merge_profiles_le` in SequenceMSAligner). The extended library weights are added to the profile scorer as a bonus.
   - `pub fn best_of(results: Vec<(Builder, Msa, Vec<MergeStep>)>, m, g) -> (Builder, Msa, Vec<MergeStep>, Vec<(Builder, i64)>)`. Ties go to Progressive.
 
@@ -580,7 +580,7 @@ Note: the Wikipedia NW case gives 0 in units, and the scale doesn't change 0. `L
   - `pages.yml` deploys `web/dist` with `coi-serviceworker.js`.
 - `bench/compare_cpp.sh` builds SequenceAligner and SequenceMSAligner at their current `main` and runs both tools and alignwave on `tests/data`. It writes score, wall time and peak RSS (`/usr/bin/time -v`) to `docs/benchmarks.md` with the CPU model. This is informative only.
 
-- [ ] **Step 1:** Dry-run the release workflow on a branch with `act` or a `workflow_dispatch` pre-release tag `v0.0.0-rc1`. Expected: every artifact is produced, and the HTML artifact opens and aligns prot1/prot2.
+- [ ] **Step 1:** Dry-run the release workflow without publishing: a run on `feat/**` triggered by a `[release-dry-run]` commit marker (a `workflow_dispatch` file is not dispatchable until it is on the default branch). Publish steps (crates.io, PyPI, GitHub release, Pages deploy) run only on a `v*` tag and are skipped in the dry run; `cargo publish --dry-run` and `maturin build` still run. No `v*` tag is pushed. Expected: every artifact is produced, and the HTML artifact opens and aligns prot1/prot2.
 - [ ] **Step 2:** Run `bench/compare_cpp.sh` and commit the numbers.
 - [ ] **Step 3:** Write the docs. README quick start covers CLI, Python, browser and bundle layout, with a "verified against" section saying exactly what was compared (Tasks 4–9 tests, the rust-bio cross-check) and that it isn't a biological validation.
 - [ ] **Step 4:** Commit `chore: release pipeline, docs, benchmarks`.
