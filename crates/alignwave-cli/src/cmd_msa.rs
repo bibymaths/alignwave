@@ -101,6 +101,9 @@ pub fn run(args: MsaArgs) -> CliResult<()> {
     let mut contents = rep.stage("cli.assemble", "plots and reports", 1, || {
         write_msa_bundle(&r, &opts, &run_stores, &bo)
     })?;
+    // The manifest lists the input and driver warnings (printed above)
+    // first, then the bundle's.
+    rep.warn_all(&contents.manifest.warnings[bo.input_warnings.len() + r.warnings.len()..]);
     let written = outputs.write(&mut contents, &rep)?;
 
     let mut out = color::stdout(args.run.no_color);

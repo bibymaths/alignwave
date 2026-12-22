@@ -31,6 +31,8 @@ ctrlc = "3"
 # --threads N: the global pool the core's parallel stages run on.
 rayon = "1"
 serde_json = "1"
+# Gzip FASTA inputs, decoded from the bytes that are hashed (as the core does).
+flate2 = "1"
 # Scratch directory for the checkpoint stores of a run (playback).
 tempfile = "3"
 

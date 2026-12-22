@@ -203,7 +203,8 @@ pub struct RunArgs {
     /// No progress bars and no alignment display (the summary stays).
     #[arg(long, short)]
     pub quiet: bool,
-    /// Progress events, warnings and errors as JSON lines on stderr.
+    /// Progress events, warnings and errors as JSON lines on stderr (clap's
+    /// own usage errors, exit 2, stay plain text).
     #[arg(long)]
     pub log_json: bool,
     /// Worker threads [default: all logical CPUs].
@@ -229,7 +230,8 @@ pub struct AlignArgs {
     #[arg(long, value_enum)]
     pub alphabet: Option<AlphabetArg>,
     /// Built-in matrix name (EDNAFULL, BLOSUM62, ...) or an NCBI matrix file
-    /// [default: EDNAFULL for DNA/RNA, BLOSUM62 for protein].
+    /// [default: EDNAFULL for DNA/RNA, BLOSUM62 for protein]. A built-in name
+    /// wins over a file of the same name; write ./NAME for the file.
     #[arg(long, value_name = "NAME|PATH")]
     pub matrix: Option<String>,
     /// Gap open penalty: the first residue of a gap.
@@ -261,7 +263,8 @@ pub struct MsaArgs {
     #[arg(long, value_enum)]
     pub alphabet: Option<AlphabetArg>,
     /// Built-in matrix name or an NCBI matrix file [default: EDNAFULL for
-    /// DNA/RNA, BLOSUM62 for protein].
+    /// DNA/RNA, BLOSUM62 for protein]. A built-in name wins over a file of
+    /// the same name; write ./NAME for the file.
     #[arg(long, value_name = "NAME|PATH")]
     pub matrix: Option<String>,
     /// Gap open penalty; with --gap-extend skips the gap-penalty grid search.

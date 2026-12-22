@@ -9,6 +9,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as StdCommand, Stdio};
+use std::time::Duration;
 
 use alignwave_core::bundle::Bundle;
 use assert_cmd::Command;
@@ -193,9 +194,52 @@ fn get(port: u16, path: &str) -> ureq::http::Response<ureq::Body> {
     ureq::get(format!("http://127.0.0.1:{port}{path}"))
         .config()
         .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(20)))
         .build()
         .call()
         .unwrap()
+}
+
+/// A raw HTTP/1.1 request (any Host, method and path, unnormalised):
+/// `(status, lower-case header lines, body)`.
+fn raw(port: u16, method: &str, path: &str, host: &str) -> (u16, Vec<String>, Vec<u8>) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    )
+    .unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).unwrap();
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("end of headers");
+    let head = String::from_utf8(buf[..split].to_vec()).unwrap();
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines.map(str::to_ascii_lowercase).collect();
+    (status, headers, buf[split + 4..].to_vec())
+}
+
+fn has_isolation(headers: &[String]) {
+    for h in [
+        "cross-origin-opener-policy: same-origin",
+        "cross-origin-embedder-policy: require-corp",
+        "cross-origin-resource-policy: same-origin",
+    ] {
+        assert!(headers.iter().any(|l| l == h), "no '{h}' in {headers:?}");
+    }
 }
 
 fn header<'r>(r: &'r ureq::http::Response<ureq::Body>, name: &str) -> &'r str {
@@ -691,4 +735,63 @@ fn serve_exits_cleanly_on_ctrl_c() {
     assert!(st.success());
     let code = s.child.wait().unwrap();
     assert_eq!(code.code(), Some(0), "{code:?}");
+}
+
+/// DNS rebinding: only `127.0.0.1:<port>` and `localhost:<port>` are served.
+#[test]
+fn serve_rejects_foreign_host_headers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = pair(tmp.path());
+    let out = tmp.path().join("h.awb");
+    aw().args(["align", "global"])
+        .arg(&a)
+        .arg(&b)
+        .arg("--bundle")
+        .arg(&out)
+        .arg("--quiet")
+        .assert()
+        .success();
+    let s = spawn_server(&["serve".as_ref(), out.as_os_str(), "--no-open".as_ref()]);
+    let p = s.port;
+    for host in [
+        "evil.example".to_string(),
+        format!("evil.example:{p}"),
+        "127.0.0.1".to_string(),
+        format!("127.0.0.1:{}", p.wrapping_add(1)),
+        format!("localhost.evil.example:{p}"),
+    ] {
+        for path in ["/", "/bundle.awb"] {
+            let (st, h, body) = raw(p, "GET", path, &host);
+            assert_eq!(st, 403, "{host} {path}");
+            has_isolation(&h);
+            assert!(!body.starts_with(b"PK"), "bundle bytes leaked to {host}");
+        }
+    }
+    for host in [format!("127.0.0.1:{p}"), format!("localhost:{p}")] {
+        let (st, h, body) = raw(p, "GET", "/bundle.awb", &host);
+        assert_eq!(st, 200, "{host}");
+        has_isolation(&h);
+        assert_eq!(body, std::fs::read(&out).unwrap());
+        assert_eq!(raw(p, "GET", "/", &host).0, 200, "{host}");
+    }
+}
+
+#[test]
+fn serve_404_405_and_head() {
+    let s = spawn_server(&["serve".as_ref(), "--no-open".as_ref()]);
+    let host = format!("127.0.0.1:{}", s.port);
+    let (st, h, _) = raw(s.port, "GET", "/../Cargo.toml", &host);
+    assert_eq!(st, 404);
+    has_isolation(&h);
+    let (st, h, _) = raw(s.port, "POST", "/", &host);
+    assert_eq!(st, 405);
+    has_isolation(&h);
+    let (st, h, body) = raw(s.port, "HEAD", "/", &host);
+    assert_eq!(st, 200);
+    has_isolation(&h);
+    assert!(
+        h.iter().any(|l| l.starts_with("content-type: text/html")),
+        "{h:?}"
+    );
+    assert!(body.is_empty(), "HEAD returned a body");
 }

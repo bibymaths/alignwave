@@ -2,7 +2,13 @@
 //!
 //! Routes (GET and HEAD): `/` and `/index.html` give the embedded page,
 //! `/bundle.awb` the bundle (404 without one); anything else is 404, other
-//! methods 405. Every response carries `Cross-Origin-Opener-Policy:
+//! methods 405. A request whose `Host` header is not exactly
+//! `127.0.0.1:<port>` or `localhost:<port>` gets 403 (against DNS
+//! rebinding: a page on another name resolving to 127.0.0.1 must not read
+//! `/bundle.awb`, which holds the input sequences). Each request is
+//! answered on its own thread, so a large download blocks neither other
+//! requests nor Ctrl-C. Every response, 403/404/405 included, carries
+//! `Cross-Origin-Opener-Policy:
 //! same-origin`, `Cross-Origin-Embedder-Policy: require-corp` and
 //! `Cross-Origin-Resource-Policy: same-origin` (spec §9: worker pools need
 //! SharedArrayBuffer, which needs isolation). Ctrl-C stops the server and
@@ -54,13 +60,49 @@ fn respond(req: Request, status: u16, ctype: &str, body: Shared) {
         }),
         Some(len),
         None,
-    );
+    )
+    // Always Content-Length, never chunked: the browser can show download
+    // progress of a large bundle.
+    .with_chunked_threshold(usize::MAX);
     // A client that went away is not an error of the server.
     let _ = req.respond(resp);
 }
 
 fn text(s: &str) -> Shared {
     Shared(Arc::new(s.as_bytes().to_vec()))
+}
+
+/// `recv` errors in a row after which the server gives up (exit 1)
+/// instead of spinning.
+const MAX_CONSECUTIVE_ERRORS: u32 = 100;
+
+/// Whether `req`'s `Host` header is one of `allowed` (exact match).
+fn host_ok(req: &Request, allowed: &[String]) -> bool {
+    req.headers()
+        .iter()
+        .find(|h| h.field.equiv("Host"))
+        .is_some_and(|h| allowed.iter().any(|a| h.value.as_str() == a))
+}
+
+fn handle(req: Request, page: &Shared, bundle: Option<&Shared>, allowed: &[String]) {
+    const PLAIN: &str = "text/plain; charset=utf-8";
+    if !host_ok(&req, allowed) {
+        return respond(req, 403, PLAIN, text("forbidden host\n"));
+    }
+    if !matches!(req.method(), Method::Get | Method::Head) {
+        return respond(req, 405, PLAIN, text("method not allowed\n"));
+    }
+    let path = req
+        .url()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("/")
+        .to_string();
+    match (path.as_str(), bundle) {
+        ("/" | "/index.html", _) => respond(req, 200, "text/html; charset=utf-8", page.clone()),
+        ("/bundle.awb", Some(b)) => respond(req, 200, "application/zip", b.clone()),
+        _ => respond(req, 404, PLAIN, text("not found\n")),
+    }
 }
 
 /// Serve until Ctrl-C. `bundle`, when given, must open as a bundle.
@@ -111,35 +153,28 @@ pub fn run(bundle: Option<&Path>, server: &ServerArgs) -> CliResult<()> {
         }
     }
 
+    let allowed = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    let mut errors = 0u32;
     loop {
         let req = match srv.recv() {
-            Ok(r) => r,
+            Ok(r) => {
+                errors = 0;
+                r
+            }
             Err(_) if stop.load(Ordering::SeqCst) => break,
             Err(e) => {
+                errors += 1;
                 eprintln!("warning: {e}");
+                if errors >= MAX_CONSECUTIVE_ERRORS {
+                    return Err(CliError::Runtime(format!(
+                        "server stopped after {errors} consecutive errors (last: {e})"
+                    )));
+                }
                 continue;
             }
         };
-        let path = req
-            .url()
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("/")
-            .to_string();
-        if !matches!(req.method(), Method::Get | Method::Head) {
-            respond(
-                req,
-                405,
-                "text/plain; charset=utf-8",
-                text("method not allowed\n"),
-            );
-            continue;
-        }
-        match (path.as_str(), &bundle_bytes) {
-            ("/" | "/index.html", _) => respond(req, 200, "text/html; charset=utf-8", page.clone()),
-            ("/bundle.awb", Some(b)) => respond(req, 200, "application/zip", b.clone()),
-            _ => respond(req, 404, "text/plain; charset=utf-8", text("not found\n")),
-        }
+        let (page, bundle_bytes, allowed) = (page.clone(), bundle_bytes.clone(), allowed.clone());
+        std::thread::spawn(move || handle(req, &page, bundle_bytes.as_ref(), &allowed));
     }
     eprintln!("stopped");
     Ok(())

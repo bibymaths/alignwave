@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alignwave_core::bundle::{write_outdir, BundleContents, BundleOptions, RunStore, RunStores};
 use alignwave_core::{
-    default_matrix, read_fasta, Alphabet, AwError, CheckpointStore, DirStore, SeqRecord,
+    default_matrix, parse_fasta, Alphabet, AwError, CheckpointStore, DirStore, SeqRecord,
     SubstMatrix, Warning,
 };
 
@@ -141,14 +142,23 @@ pub struct InputFile {
     pub bytes: Vec<u8>,
 }
 
-/// Read a FASTA file. A file that cannot be read or holds no record is a
-/// runtime error naming the path.
+/// Read a FASTA file (plain or gzip, by magic bytes) once: the records are
+/// parsed from the same bytes that are hashed into the manifest. A file that
+/// cannot be read or holds no record is a runtime error naming the path.
 pub fn read_input(path: &Path) -> CliResult<InputFile> {
     let name = path.display().to_string();
-    let bytes =
-        std::fs::read(path).map_err(|e| CliError::Runtime(format!("cannot read '{name}': {e}")))?;
-    let (mut records, mut warnings) =
-        read_fasta(path).map_err(|e| CliError::Runtime(format!("cannot read '{name}': {e}")))?;
+    let fail = |e: &dyn fmt::Display| CliError::Runtime(format!("cannot read '{name}': {e}"));
+    let bytes = std::fs::read(path).map_err(|e| fail(&e))?;
+    let parsed = if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut plain = Vec::new();
+        flate2::read::MultiGzDecoder::new(&bytes[..])
+            .read_to_end(&mut plain)
+            .map_err(|e| fail(&e))?;
+        parse_fasta(&plain, &name)
+    } else {
+        parse_fasta(&bytes, &name)
+    };
+    let (mut records, mut warnings) = parsed.map_err(|e| fail(&e))?;
     if records.is_empty() {
         return Err(CliError::Runtime(format!("'{name}' holds no FASTA record")));
     }
@@ -245,8 +255,9 @@ impl Outputs {
         }
     }
 
-    /// The bundle file name for the submission XML (`result.awb` without
-    /// `--bundle`).
+    /// The bundle file name for the submission XML: the `--bundle` file
+    /// name, or empty without one (the core then writes `result.awb` as the
+    /// XML's `outputLocation` and `result` as its `jobId`).
     pub fn bundle_name(&self) -> String {
         self.bundle
             .as_ref()

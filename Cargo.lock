@@ -35,6 +35,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "ctrlc",
+ "flate2",
  "indicatif",
  "open",
  "owo-colors",

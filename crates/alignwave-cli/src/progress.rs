@@ -64,7 +64,13 @@ impl ProgressSink for IndicatifSink {
             }
             ProgressEvent::StageEnd { id } => {
                 if let Some(b) = bars.remove(&id) {
-                    b.finish();
+                    // Per-run DP bars (`dp.forward`, `dp.hirschberg`: one per
+                    // pairwise run or MSA merge) go away; stage bars stay.
+                    if id.starts_with("dp.") {
+                        b.finish_and_clear();
+                    } else {
+                        b.finish();
+                    }
                 }
             }
         }
@@ -133,6 +139,13 @@ impl Reporter {
                 JsonSink::line(json!({"event": "Warning", "code": code, "message": message}))
             }
             Reporter::Quiet => eprintln!("warning: {message}"),
+        }
+    }
+
+    /// [`Reporter::warn`] for each manifest warning.
+    pub fn warn_all(&self, ws: &[alignwave_core::bundle::ManifestWarning]) {
+        for w in ws {
+            self.warn(&w.code, &w.message);
         }
     }
 

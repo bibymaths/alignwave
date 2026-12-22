@@ -146,12 +146,9 @@ pub fn run(args: AlignArgs) -> CliResult<()> {
     let mut contents = rep.stage("cli.assemble", "plots and reports", 1, || {
         write_pairwise_bundle_pairs(&pr, &base, &run_stores, &bo)
     })?;
-    for w in &contents.manifest.warnings {
-        // Input warnings were printed above.
-        if w.run_id.is_some() {
-            rep.warn(&w.code, &w.message);
-        }
-    }
+    // The manifest lists the input warnings (printed above) first, then the
+    // results' and the bundle's.
+    rep.warn_all(&contents.manifest.warnings[bo.input_warnings.len()..]);
     let written = outputs.write(&mut contents, &rep)?;
 
     let mut out = color::stdout(args.run.no_color);
