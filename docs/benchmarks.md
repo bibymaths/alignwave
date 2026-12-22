@@ -4,6 +4,9 @@ Every performance number in alignwave's docs comes from a run recorded
 here or next to the number, with the exact command, the commit it ran at
 and the hardware. Numbers from one machine do not carry over to another.
 
+Sections: tile kernels, seed indexes, Library builder memory, and the
+comparison with the C++ tools (written by `bench/compare_cpp.sh`, at the end).
+
 ## Tile kernels
 
 One 256 × 256 DP tile at the matrix origin (65,536 cells), gaps open −5 /
@@ -199,3 +202,120 @@ and far more for `family` (which never reaches the `n − 1` partners per
 residue the bound allows). Before the expected-case model it was the
 threshold's input, which kept the Library builder off from 36 sequences of
 300 residues.
+
+<!-- compare_cpp: begin (written by bench/compare_cpp.sh; edit the script, not this section) -->
+
+## Comparison with the C++ tools
+
+Informative only (spec §12): alignwave has no numerical parity requirement
+with SequenceAligner or SequenceMSAligner, and this comparison never gates a
+merge. It shows score, wall time and peak memory of the same inputs on one
+machine; the numbers do not carry over to other hardware.
+
+Run:
+
+- Command: `bench/compare_cpp.sh` (from the repository root)
+- alignwave commit: `c5fd1ee59ce1795c52840f036cbf459c1d771942` (clean tree), `alignwave` built with `cargo build --release`
+- SequenceAligner: ref `main` = `ea13aeac1bab784446eef47b0726e37411da6866`; CMake Release (cmake -S . -B build -DCMAKE_BUILD_TYPE=Release; cmake --build build)
+- SequenceMSAligner: ref `main` = `c56be4d412015a5a757ac110d9f73289ffd975e6`; CMake configure failed (CMake Error at CMakeLists.txt:37 (find_program):); built with `g++ -std=c++17 -O3 -funroll-loops -mavx2 -mfma -march=native -mtune=native -fopenmp src/main.cpp`, the compile flags its CMakeLists.txt sets for Release on x86_64 (it links OpenMP only)
+- Date: 2026-12-22T15:03:31Z to 2026-12-22T15:42:52Z
+- CPU: AMD EPYC 7451 24-Core Processor; 2 socket(s) × 24 cores × 2 threads = 96 logical CPUs (503 GiB RAM)
+- OS: Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic
+- Compilers: rustc 1.100.1 (20ddd0171 2026-11-25); g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0; cmake version 4.2.3; Open MPI v5.0.10
+- Timing: Python os.wait4 wrapper (ru_maxrss of the child, the counter /usr/bin/time -v reports; GNU time is not installed here); wall time and peak RSS of the whole process; up to 3 runs per row (a row whose first run took over 300 s, or timed out after 1800 s, has one): median wall time, largest peak RSS
+- Memory cap: 128 GiB of address space per run (`ulimit -v`)
+- Threads: every tool at its default, all 96 logical CPUs (OpenMP in the C++ tools, rayon in alignwave); SequenceAligner as one MPI rank
+- Load: shared machine; 1/5/15-minute load average 11.79 39.30 29.76 at the start, 65.73 52.93 29.83 at the end
+
+### Pairwise
+
+Gaps open −5, extend −1 and the alphabet's default matrix (BLOSUM62, EDNAFULL) in both tools; each tool's own score.
+
+| case | tool | command | runs | status | wall time (s) | peak RSS | score | notes |
+|---|---|---|---|---|---|---|---|---|
+| prot1 × prot2, global | SequenceAligner | `aligner --choice 1` | 3 | ok | 0.566 | 50.8 MiB | 47 |  |
+| prot1 × prot2, global | alignwave | `align global` | 3 | ok | 0.211 | 18.4 MiB | 47 |  |
+| prot1 × prot2, global | alignwave | `align global --no-playback` | 3 | ok | 0.211 | 18.5 MiB | 47 |  |
+| prot1 × prot2, local | SequenceAligner | `aligner --choice 2` | 3 | ok | 0.566 | 50.9 MiB | 53 |  |
+| prot1 × prot2, local | alignwave | `align local` | 3 | ok | 0.211 | 18.5 MiB | 53 |  |
+| prot1 × prot2, local | alignwave | `align local --no-playback` | 3 | ok | 0.211 | 18.4 MiB | 53 |  |
+| prot1 × prot2, lcs | SequenceAligner | `aligner --choice 3` | 3 | ok | 0.581 | 50.1 MiB | 46 |  |
+| prot1 × prot2, lcs | alignwave | `align lcs` | 3 | ok | 0.211 | 18.5 MiB | 46 |  |
+| prot1 × prot2, lcs | alignwave | `align lcs --no-playback` | 3 | ok | 0.211 | 18.5 MiB | 46 |  |
+| P00533 × P08581, global | SequenceAligner | `aligner --choice 1` | 3 | ok | 0.637 | 57.7 MiB | 614 |  |
+| P00533 × P08581, global | alignwave | `align global` | 3 | ok | 0.621 | 47.6 MiB | 614 |  |
+| P00533 × P08581, global | alignwave | `align global --no-playback` | 3 | ok | 0.626 | 47.5 MiB | 614 |  |
+| P00533 × P08581, local | SequenceAligner | `aligner --choice 2` | 3 | ok | 0.743 | 92.9 MiB | 796 |  |
+| P00533 × P08581, local | alignwave | `align local` | 3 | ok | 0.606 | 45.2 MiB | 796 |  |
+| P00533 × P08581, local | alignwave | `align local --no-playback` | 3 | ok | 0.611 | 44.5 MiB | 796 |  |
+| P00533 × P08581, lcs | SequenceAligner | `aligner --choice 3` | 3 | ok | 0.601 | 56.9 MiB | 494 |  |
+| P00533 × P08581, lcs | alignwave | `align lcs` | 3 | ok | 0.592 | 45.9 MiB | 494 |  |
+| P00533 × P08581, lcs | alignwave | `align lcs --no-playback` | 3 | ok | 0.581 | 46.1 MiB | 494 |  |
+| dna1 × dna2, global | SequenceAligner | `aligner --choice 1` | 3 | ok | 0.749 | 80.2 MiB | -4822 |  |
+| dna1 × dna2, global | alignwave | `align global` | 3 | ok | 0.459 | 20.7 MiB | -4822 |  |
+| dna1 × dna2, global | alignwave | `align global --no-playback` | 3 | ok | 0.409 | 20.6 MiB | -4822 |  |
+| dna1 × dna2, local | SequenceAligner | `aligner --choice 2` | 3 | ok | 1.098 | 194.0 MiB | 1718 |  |
+| dna1 × dna2, local | alignwave | `align local` | 3 | ok | 0.338 | 20.7 MiB | 1718 |  |
+| dna1 × dna2, local | alignwave | `align local --no-playback` | 3 | ok | 0.277 | 19.8 MiB | 1718 |  |
+| dna1 × dna2, lcs | SequenceAligner | `aligner --choice 3` | 3 | ok | 0.657 | 80.2 MiB | 719 |  |
+| dna1 × dna2, lcs | alignwave | `align lcs` | 3 | ok | 0.424 | 21.5 MiB | 719 |  |
+| dna1 × dna2, lcs | alignwave | `align lcs --no-playback` | 3 | ok | 0.338 | 21.3 MiB | 719 |  |
+| dna3 × dna4, global | SequenceAligner | `aligner --choice 1` | 3 | ok | 117.459 | 15.97 GiB | 78476 |  |
+| dna3 × dna4, global | alignwave | `align global` | 3 | ok | 30.042 | 101.7 MiB | 78476 |  |
+| dna3 × dna4, global | alignwave | `align global --no-playback` | 3 | ok | 121.521 | 55.8 MiB | 78476 |  |
+| dna3 × dna4, global | alignwave | `align global --no-playback --anchor off` | 3 | ok | 119.025 | 56.0 MiB | 78476 |  |
+| dna3 × dna4, local | SequenceAligner | `aligner --choice 2` | 1 | no result (1/1) | *306.597* | *78.31 GiB* | – | stderr: Error: vector::_M_default_append |
+| dna3 × dna4, local | alignwave | `align local` | 3 | ok | 28.572 | 100.3 MiB | 78904 |  |
+| dna3 × dna4, local | alignwave | `align local --no-playback` | 3 | ok | 4.390 | 390.6 MiB | 78904 |  |
+| dna3 × dna4, lcs | SequenceAligner | `aligner --choice 3` | 3 | ok | 41.229 | 15.97 GiB | 36920 |  |
+| dna3 × dna4, lcs | alignwave | `align lcs` | 3 | ok | 27.037 | 98.5 MiB | 36920 |  |
+| dna3 × dna4, lcs | alignwave | `align lcs --no-playback` | 3 | ok | 3.799 | 366.4 MiB | 36920 |  |
+| dna3 × dna4, lcs | alignwave | `align lcs --no-playback --anchor off` | 3 | ok | 3.813 | 370.4 MiB | 36920 |  |
+
+### MSA
+
+Each tool picks its gaps by its own grid search (listed). Every output alignment is then scored by one yardstick, alignwave's `sp_score` example under the matrix's reference gaps (BLOSUM62 −11/−1, EDNAFULL −10/−0.5), so the SP column compares the alignments, not the tools' internal objectives. Higher is better.
+
+| case | tool | command | runs | status | wall time (s) | peak RSS | SP score (common yardstick) | notes |
+|---|---|---|---|---|---|---|---|---|
+| prot1-4 | SequenceMSAligner | `msalign --mode protein` | 3 | ok | 0.490 | 28.8 MiB | -1562 | own gaps -6 / -0.25 |
+| prot1-4 | alignwave | `msa` | 3 | ok | 0.593 | 58.8 MiB | -381 | own gaps -10 / -3.25 |
+| prot1-4 | alignwave | `msa --no-playback` | 3 | ok | 0.614 | 58.0 MiB | -381 | own gaps -10 / -3.25 |
+| prot1-4 + P00533 + P08581 | SequenceMSAligner | `msalign --mode protein` | 3 | ok | 2.398 | 302.4 MiB | -8450 / -8470 | own gaps -6 / -0.25 |
+| prot1-4 + P00533 + P08581 | alignwave | `msa` | 3 | ok | 2.643 | 199.7 MiB | -10017 | own gaps -12 / -1.5 |
+| prot1-4 + P00533 + P08581 | alignwave | `msa --no-playback` | 3 | ok | 2.313 | 202.8 MiB | -10017 | own gaps -12 / -1.5 |
+| dna1-4, first 5000 bases each | SequenceMSAligner | `msalign --mode dna` | 3 | ok | 66.538 | 6.68 GiB | -22531.5 | own gaps -5 / -0.25 |
+| dna1-4, first 5000 bases each | alignwave | `msa` | 3 | ok | 32.418 | 1.81 GiB | 2060 | own gaps -7 / -0.25 |
+| dna1-4, first 5000 bases each | alignwave | `msa --no-playback` | 3 | ok | 25.981 | 1.76 GiB | 2060 | own gaps -7 / -0.25 |
+
+A status other than ok gives the time and peak memory of the failed runs, in italics, up to the point where they stopped.
+
+<!-- compare_cpp: end -->
+
+### Reading the comparison
+
+- The table is one run on a shared machine; the load averages above show
+  other work was running. Small cases (well under a second) mostly measure
+  process start-up (SequenceAligner also initialises MPI).
+- Pairwise scores are equal in every case where both tools finished.
+  SequenceAligner's local mode on dna3 × dna4 stopped with
+  `Error: vector::_M_default_append` after 307 s at 78 GiB peak RSS, under
+  the run's 128 GiB address-space cap. In the first full run, at a 64 GiB
+  cap, it printed `Error: std::bad_alloc` at 59.5 GiB. Both times it exited
+  with status 0, and the script now records that as "no result".
+- alignwave's `--no-playback` global run on dna3 × dna4 takes about 4× as
+  long as the default run with playback (121 s against 30 s), the same as
+  with `--anchor off`. Its local and LCS runs without playback are the
+  fastest rows. This is recorded, not explained here.
+- MSA: SequenceMSAligner's SP score on the six-protein set differed between
+  runs of the same command (the table lists the distinct values; the first
+  full run also gave −9962). alignwave's is the same in every run (seed 42).
+  Under the common yardstick, alignwave scores higher on prot1–4 and on
+  the DNA prefixes, and lower on the six-protein set.
+- The DNA MSA uses the first 5000 bases of dna1–dna4, not the whole files.
+  In trial runs before the scripted one (same host and commits, not
+  repeated), an MSA of the whole dna1–dna4 files did not finish in either
+  tool. SequenceMSAligner was stopped after 15 minutes. alignwave
+  (`alignwave msa` with defaults, at 21f98f1) was stopped after 15.5
+  minutes at 165 GiB peak RSS. A whole-file DNA MSA of this size is beyond
+  what this comparison can run on a shared machine.
