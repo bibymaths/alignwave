@@ -14,6 +14,9 @@
 #   --once-above S      a case whose first run takes longer than S seconds
 #                       (default: 300) is not repeated (the runs column
 #                       says how many runs a row has)
+#   --mem-cap G         address-space limit per run in GiB (ulimit -v;
+#                       default: 64), so a run cannot exhaust a shared host;
+#                       a run that hits it fails and is recorded as failed
 #   --work DIR          scratch directory (default: target/bench-cpp)
 #   --quick             only the smallest pairwise and MSA case (to try the
 #                       script; implies --no-write)
@@ -54,6 +57,7 @@ msa_ref=main
 reps=3
 limit=1800
 once_above=300
+mem_cap=64
 work="$root/target/bench-cpp"
 write=1
 quick=0
@@ -65,6 +69,7 @@ while [ $# -gt 0 ]; do
     --reps) reps="$2"; shift 2 ;;
     --timeout) limit="$2"; shift 2 ;;
     --once-above) once_above="$2"; shift 2 ;;
+    --mem-cap) mem_cap="$2"; shift 2 ;;
     --work) work="$(mkdir -p "$2" && cd "$2" && pwd)"; shift 2 ;;
     --no-write) write=0; shift ;;
     --quick) quick=1; write=0; shift ;;
@@ -107,7 +112,8 @@ if [ -x /usr/bin/time ] && /usr/bin/time -v true 2>&1 | grep -q 'Maximum residen
     local out="$1"; shift
     local t0 t1 st=0
     t0=$(date +%s.%N)
-    timeout "$limit" /usr/bin/time -v -o "$out.time" "$@" >"$out.stdout" 2>"$out.stderr" || st=$?
+    timeout "$limit" /usr/bin/time -v -o "$out.time" bash -c 'ulimit -v "$0" && exec "$@"' "$((mem_cap * 1048576))" "$@" \
+      >"$out.stdout" 2>"$out.stderr" || st=$?
     t1=$(date +%s.%N)
     local rss wall
     rss=$(sed -n 's/^[[:space:]]*Maximum resident set size (kbytes): //p' "$out.time" 2>/dev/null || true)
@@ -118,12 +124,14 @@ else
   timer="Python os.wait4 wrapper (ru_maxrss of the child, the counter /usr/bin/time -v reports; GNU time is not installed here)"
   measure() {
     local out="$1"; shift
-    python3 - "$limit" "$out" "$@" <<'PY'
-import os, subprocess, sys, time
-limit, out, cmd = float(sys.argv[1]), sys.argv[2], sys.argv[3:]
+    python3 - "$limit" "$out" "$((mem_cap * 1048576))" "$@" <<'PY'
+import os, resource, subprocess, sys, time
+limit, out, cap_kb, cmd = float(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4:]
+def cap():
+    resource.setrlimit(resource.RLIMIT_AS, (cap_kb * 1024, cap_kb * 1024))
 with open(out + ".stdout", "wb") as so, open(out + ".stderr", "wb") as se:
     t0 = time.monotonic()
-    p = subprocess.Popen(cmd, stdout=so, stderr=se)
+    p = subprocess.Popen(cmd, stdout=so, stderr=se, preexec_fn=cap)
     st, rss = None, 0
     while st is None:
         pid, status, ru = os.wait4(p.pid, os.WNOHANG)
@@ -267,18 +275,37 @@ for p in "${pairs[@]}"; do
   done
 done
 
-# MSA: name, alphabet, matrix, reference gaps, files
+# DNA MSA input: the first 5000 bases of dna1-dna4 (dna2 has 719), header
+# kept, written to the work directory. The whole files are too large for a
+# routine run: dna3 and dna4 are 51 and 66 kb (docs/benchmarks.md).
+prefix() { # src dst n
+  python3 - "$1" "$2" "$3" <<'PY'
+import sys
+src, dst, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+lines = open(src).read().splitlines()
+seq = "".join(l.strip() for l in lines[1:] if not l.startswith(">"))[:n]
+with open(dst, "w") as f:
+    f.write(lines[0] + "\n" + "\n".join(seq[i:i + 60] for i in range(0, len(seq), 60)) + "\n")
+PY
+}
+mkdir -p "$work/inputs"
+for k in 1 2 3 4; do prefix "$data/dna$k.fasta" "$work/inputs/dna${k}_5000.fasta" 5000; done
+
+# MSA: name, alphabet, matrix, reference gaps, files (under tests/data, or
+# inputs/ of the work directory)
 msas=(
   "prot1-4|protein|BLOSUM62|-11 -1|prot1 prot2 prot3 prot4"
   "prot1-4 + P00533 + P08581|protein|BLOSUM62|-11 -1|prot1 prot2 prot3 prot4 P00533 P08581"
-  "dna1-4|dna|EDNAFULL|-10 -0.5|dna1 dna2 dna3 dna4"
+  "dna1-4, first 5000 bases each|dna|EDNAFULL|-10 -0.5|inputs/dna1_5000 inputs/dna2_5000 inputs/dna3_5000 inputs/dna4_5000"
 )
 [ "$quick" = 1 ] && msas=("${msas[0]}")
 for s in "${msas[@]}"; do
   IFS='|' read -r name alpha matrix refgaps files <<<"$s"
   read -r ro re <<<"$refgaps"
   paths=()
-  for f in $files; do paths+=("$data/$f.fasta"); done
+  for f in $files; do
+    case "$f" in inputs/*) paths+=("$work/$f.fasta") ;; *) paths+=("$data/$f.fasta") ;; esac
+  done
   for rep in $(seq "$reps"); do
     if [ -n "$msa_bin" ] && ! skip "$name|SequenceMSAligner|msalign --mode $alpha"; then
       o="$runs/msa-$(echo "$name" | tr -c 'a-zA-Z0-9' '_')-$rep"
@@ -319,7 +346,7 @@ finished_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 section="$work/section.md"
 export cmdline aw_commit aw_dirty aligner_ref sa_commit sa_build msa_ref msa_commit msa_build \
   started_utc finished_utc cpu_model sockets cores_per_socket threads_per_core logical mem_total \
-  os rustc_v gxx_v cmake_v mpi_v timer reps once_above limit load_start load_end
+  os rustc_v gxx_v cmake_v mpi_v timer reps once_above limit mem_cap load_start load_end
 python3 - "$results" "$section" "$notes" <<'PY'
 import os
 E = os.environ
@@ -349,6 +376,7 @@ w(f"- CPU: {E['cpu_model']}; {E['sockets']} socket(s) × {E['cores_per_socket']}
 w(f"- OS: {E['os']}")
 w(f"- Compilers: {E['rustc_v']}; {E['gxx_v']}; {E['cmake_v']}; {E['mpi_v'] or 'MPI version unknown'}")
 w(f"- Timing: {E['timer']}; wall time and peak RSS of the whole process; up to {E['reps']} runs per row (a row whose first run took over {E['once_above']} s, or timed out after {E['limit']} s, has one): median wall time, largest peak RSS")
+w(f"- Memory cap: {E['mem_cap']} GiB of address space per run (`ulimit -v`)")
 w(f"- Threads: every tool at its default, all {E['logical']} logical CPUs (OpenMP in the C++ tools, rayon in alignwave); SequenceAligner as one MPI rank")
 w(f"- Load: shared machine; 1/5/15-minute load average {E['load_start']} at the start, {E['load_end']} at the end")
 w("")
