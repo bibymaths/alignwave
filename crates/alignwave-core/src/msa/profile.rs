@@ -93,9 +93,13 @@ impl Profile {
 /// cost, [`GapModel::extend`], never `open`. Gaps that the profile DP itself
 /// opens (whole-column Up/Left moves) are still charged `open`/`extend` by
 /// the engine.
-pub struct ProfileScorer<'a> {
-    a: &'a Profile,
-    b: &'a Profile,
+///
+/// The scorer owns everything it needs (it keeps no reference to the
+/// profiles), so it can outlive them, e.g. in a browser tile job.
+pub struct ProfileScorer {
+    /// Columns of `a` (DP rows) and of `b` (DP columns).
+    rows: usize,
+    cols: usize,
     /// `va[i * PROFILE_SLOTS + y]`: sum over the rows of column `a[i]` of
     /// their pair score against one row holding slot `y` (a residue index or
     /// the gap slot).
@@ -127,7 +131,7 @@ fn counts(col: &[f32; PROFILE_SLOTS], nseq: usize) -> [i64; PROFILE_SLOTS] {
     c
 }
 
-impl<'a> ProfileScorer<'a> {
+impl ProfileScorer {
     /// Scorer for `a` (rows) against `b` (columns). `a` and `b` must come
     /// from [`Profile::from_msa`] with the same `m`; panics if `m.size()`
     /// exceeds 31, which `from_msa` rejects.
@@ -135,7 +139,7 @@ impl<'a> ProfileScorer<'a> {
     /// The average is computed exactly: integer row counts (recovered from
     /// the frequencies) times pair scores, divided by `a.nseq * b.nseq` with
     /// integer rounding, so no `f32` error can move a half.
-    pub fn new(a: &'a Profile, b: &'a Profile, m: &SubstMatrix, g: GapModel) -> ProfileScorer<'a> {
+    pub fn new(a: &Profile, b: &Profile, m: &SubstMatrix, g: GapModel) -> ProfileScorer {
         let size = m.size();
         assert!(
             size <= GAP_SLOT,
@@ -184,8 +188,8 @@ impl<'a> ProfileScorer<'a> {
                 .collect()
         };
         ProfileScorer {
-            a,
-            b,
+            rows: a.cols.len(),
+            cols: b.cols.len(),
             va,
             bsparse,
             pairs: (a.nseq as i64 * b.nseq as i64).max(1),
@@ -202,12 +206,12 @@ pub(super) fn div_round(num: i64, den: i64) -> i32 {
     (if num < 0 { -q } else { q }) as i32
 }
 
-impl CellScorer for ProfileScorer<'_> {
+impl CellScorer for ProfileScorer {
     fn rows(&self) -> usize {
-        self.a.cols.len()
+        self.rows
     }
     fn cols(&self) -> usize {
-        self.b.cols.len()
+        self.cols
     }
     fn fill_row(&self, i: usize, j0: usize, out: &mut [i32]) {
         let va = &self.va[i * PROFILE_SLOTS..(i + 1) * PROFILE_SLOTS];

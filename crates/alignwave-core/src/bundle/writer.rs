@@ -308,10 +308,13 @@ impl BundleWriter {
             ));
         };
         let r = (|| -> Result<()> {
-            let mut f = b.finish(manifest, viewer_html)?;
-            f.flush()?;
-            f.sync_all()?;
-            drop(f);
+            {
+                // Closed at the end of this block, before the rename
+                // (Windows cannot rename an open file).
+                let mut f = b.finish(manifest, viewer_html)?;
+                f.flush()?;
+                f.sync_all()?;
+            }
             std::fs::rename(&self.part, &self.target)?;
             Ok(())
         })();

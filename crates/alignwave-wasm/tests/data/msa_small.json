@@ -1,0 +1,156 @@
+{
+  "cases": [
+    {
+      "name": "progressive",
+      "opts": {
+        "builders": [
+          "progressive"
+        ],
+        "gap_extend": -1.0,
+        "gap_open": -6.0,
+        "tile": 16
+      },
+      "result": {
+        "builder_scores": [
+          [
+            "progressive",
+            2964
+          ]
+        ],
+        "chosen": "progressive",
+        "consensus": "MFPQPSKVI-LCSPHKFWHDNAL-CDHNRPRPIVLISFSF-",
+        "newick": "(((seq0:0.125000,seq1:0.125000):0.009615,seq2:0.134615):0.025034,seq3:0.159649);",
+        "refine_trace": [
+          2964,
+          2964,
+          2964
+        ],
+        "rows": [
+          "MFPQPSKAI-LCSPHKFWHDNALMCP-NRPRPIVLISFSF-",
+          "MF--PSKVIGLCSWHPFWHDNAL-CDHNRPRPIVLISKSF-",
+          "MFPQ-CKVI-LCSPHHFWHDNAL-C-HNRPLE-VLISFSFH",
+          "MFPQ-SKVI-LCSPHKFWHVSNL-CHVNRPRPILLIFWSF-"
+        ],
+        "steps": [
+          {
+            "band": null,
+            "index": 0,
+            "left": 0,
+            "ops": "DDUUDDDDDLDDDDDDDDDDDDDUDDLDDDDDDDDDDDDD",
+            "right": 1,
+            "run_id": "progressive-m0",
+            "score": 136.0
+          },
+          {
+            "band": null,
+            "index": 1,
+            "left": 4,
+            "ops": "DDDDUDDDDUDDDDDDDDDDDDDUDUDDDDDDUDDDDDDDL",
+            "right": 2,
+            "run_id": "progressive-m1",
+            "score": 115.0
+          },
+          {
+            "band": null,
+            "index": 2,
+            "left": 5,
+            "ops": "DDDDUDDDDUDDDDDDDDDDDDDUDDDDDDDDDDDDDDDDU",
+            "right": 3,
+            "run_id": "progressive-m2",
+            "score": 112.0
+          }
+        ]
+      }
+    },
+    {
+      "name": "all",
+      "opts": {
+        "builders": [
+          "progressive",
+          "fft",
+          "library"
+        ],
+        "gap_extend": -1.0,
+        "gap_open": -6.0,
+        "tile": 16
+      },
+      "result": {
+        "builder_scores": [
+          [
+            "progressive",
+            2964
+          ],
+          [
+            "fft",
+            2964
+          ],
+          [
+            "library",
+            3052
+          ]
+        ],
+        "chosen": "library",
+        "consensus": "MFPQ-SKVI-LCSPHKFWHDNAL-CHHNRPRPIVLISFSF-",
+        "newick": "(((seq0:0.125000,seq1:0.125000):0.009615,seq2:0.134615):0.025034,seq3:0.159649);",
+        "refine_trace": [
+          3064,
+          3064,
+          3064
+        ],
+        "rows": [
+          "MFPQPSKAI-LCSPHKFWHDNALMCP-NRPRPIVLISFSF-",
+          "MFP--SKVIGLCSWHPFWHDNAL-CDHNRPRPIVLISKSF-",
+          "MFPQ-CKVI-LCSPHHFWHDNAL-CH-NRPLE-VLISFSFH",
+          "MFPQ-SKVI-LCSPHKFWHVSNL-CHVNRPRPILLIFWSF-"
+        ],
+        "steps": [
+          {
+            "band": null,
+            "index": 0,
+            "left": 0,
+            "ops": "DDDUUDDDDLDDDDDDDDDDDDDUDLDDDDDDDDDDDDDD",
+            "right": 1,
+            "run_id": "library-m0",
+            "score": 232.0
+          },
+          {
+            "band": null,
+            "index": 1,
+            "left": 4,
+            "ops": "DDDDUDDDDUDDDDDDDDDDDDDUDUDDDDDDUDDDDDDDL",
+            "right": 2,
+            "run_id": "library-m1",
+            "score": 210.5
+          },
+          {
+            "band": null,
+            "index": 2,
+            "left": 5,
+            "ops": "DDDDUDDDDUDDDDDDDDDDDDDUDDDDDDDDDDDDDDDDU",
+            "right": 3,
+            "run_id": "library-m2",
+            "score": 207.0
+          }
+        ]
+      }
+    }
+  ],
+  "records": [
+    {
+      "id": "seq0",
+      "seq": "MFPQPSKAILCSPHKFWHDNALMCPNRPRPIVLISFSF"
+    },
+    {
+      "id": "seq1",
+      "seq": "MFPSKVIGLCSWHPFWHDNALCDHNRPRPIVLISKSF"
+    },
+    {
+      "id": "seq2",
+      "seq": "MFPQCKVILCSPHHFWHDNALCHNRPLEVLISFSFH"
+    },
+    {
+      "id": "seq3",
+      "seq": "MFPQSKVILCSPHKFWHVSNLCHVNRPRPILLIFWSF"
+    }
+  ]
+}

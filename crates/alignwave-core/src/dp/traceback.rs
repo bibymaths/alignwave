@@ -86,10 +86,16 @@ impl TileView {
         j: usize,
     ) -> Result<TileView> {
         let (ti, tj) = ((i - 1) / s.grid.tile, (j - 1) / s.grid.tile);
-        assert!(
-            mask.is_none_or(|mk| mk.computed(ti, tj)),
-            "traceback entered skipped tile ({ti},{tj}) at cell ({i},{j})"
-        );
+        // From a finite end cell every move goes to a cell with a finite
+        // score, and skipped cells have none, so this happens only when the
+        // store's boundaries are not the forward pass's (corrupt or foreign
+        // tiles, e.g. from a browser's OPFS): an error, not a panic.
+        if mask.is_some_and(|mk| !mk.computed(ti, tj)) {
+            return Err(AwError::Store(format!(
+                "traceback entered skipped tile ({ti},{tj}) at cell ({i},{j}): \
+                 the stored boundaries are inconsistent"
+            )));
+        }
         let (cells, top, left) = recompute_view(p, s, store, mask, ti, tj)?;
         Ok(TileView {
             t: cells.coords,
@@ -173,18 +179,18 @@ pub fn traceback(p: &DpProblem, s: &ForwardSummary, store: &dyn CheckpointStore)
 /// `mask` (`None`: exactly [`traceback`]).
 ///
 /// Skipped tiles are never recomputed or read from `store`; their cells are
-/// [`super::NEG_INF`] to the walk (see [`super::mask`]). The walk asserts
-/// that it never enters a skipped tile: from an end cell with a finite score
-/// every move goes to a cell with a finite score, and skipped cells have
-/// none, so entering one is a bug. Masks that cut every path to the end
-/// cell are rejected up front (below), not by the assertion.
+/// [`super::NEG_INF`] to the walk (see [`super::mask`]). The walk never
+/// enters a skipped tile: from an end cell with a finite score every move
+/// goes to a cell with a finite score, and skipped cells have none, so
+/// entering one means the store does not hold this forward pass's
+/// boundaries, an [`AwError::Store`]. Masks that cut every path to the end
+/// cell are rejected up front (below).
 ///
 /// Errors: as [`traceback`], plus [`AwError::InvalidInput`] when the mask
 /// was made for a different grid shape, when the end cell lies in a skipped
 /// tile, or (Global/Lcs) when the mask cuts every path from `(0, 0)` to the
 /// end cell (its score is below `NEG_INF / 2`, i.e. it was derived only from
-/// skipped cells). These are checked before the walk starts, so the
-/// assertion is left for genuine bugs.
+/// skipped cells). These are checked before the walk starts.
 pub fn traceback_masked(
     p: &DpProblem,
     s: &ForwardSummary,

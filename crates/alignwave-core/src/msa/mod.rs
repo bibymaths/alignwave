@@ -29,15 +29,18 @@ mod tree;
 
 pub use consensus::{consensus, conservation};
 pub use distance::{distance_matrix, STAGE_DISTANCES};
-pub use driver::{run_msa, MsaOptions, MsaResult, STAGE_CONSENSUS, STAGE_TREE};
+pub use driver::{
+    finish_msa, prepare_msa, run_msa, MsaOptions, MsaPrepared, MsaResult, STAGE_CONSENSUS,
+    STAGE_TREE,
+};
 pub use fft_banded::{fft_band, fft_diagonal, fft_half_width, residue_signal, FFT_HALF_WIDTH};
 pub use gapsearch::{gap_search, reference_gaps, GapGrid, STAGE_GAP_SEARCH};
 pub use library::{
-    library_memory_estimate, library_recommended, merge_store_bytes, LIBRARY_DEFAULT_MAX_BYTES,
-    STAGE_LIBRARY_PAIRS,
+    library_memory_estimate, library_recommended, merge_store_bytes, MergeScorer, RowBonus,
+    LIBRARY_DEFAULT_MAX_BYTES, STAGE_LIBRARY_PAIRS,
 };
 pub use profile::{Profile, ProfileScorer, GAP_SLOT, PROFILE_SLOTS};
-pub use progressive::{build, build_all, merge_msas, MsaDp, MSA_TILE};
+pub use progressive::{build, build_all, merge_msas, MergeTask, MsaDp, StepwiseBuild, MSA_TILE};
 pub(crate) use progressive::{replay_merges, Replayed};
 pub use refine::{refine, REFINE_WORKERS, STAGE_REFINE};
 pub use sp::sp_score;

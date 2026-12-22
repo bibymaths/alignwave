@@ -118,10 +118,18 @@ pub fn top_for(
     top_for_masked(p, grid, store, None, ti, tj)
 }
 
-/// [`top_for`] under a tile mask: below a skipped tile the top boundary is
-/// [`NEG_INF`] except its corner (index 0), which is the last cell of the
-/// skipped tile's left boundary.
-pub(crate) fn top_for_masked(
+/// [`top_for`] under a tile mask (`None`: exactly [`top_for`]): below a
+/// skipped tile the top boundary is [`NEG_INF`] except its corner (index
+/// 0), which is the last cell of the skipped tile's left boundary
+/// ([`left_for_masked`] of the tile above, so the stored right boundary of
+/// the diagonal neighbour, or the initial column).
+///
+/// Reads from `store` only: the bottom of `(ti - 1, tj)` when that tile is
+/// computed, otherwise (for `ti > 0`) the right of `(ti - 1, tj - 1)` when
+/// `tj > 0` and that tile is computed. A caller that drives tiles itself
+/// (the browser's worker pool) can therefore hand it a store holding just
+/// those boundaries.
+pub fn top_for_masked(
     p: &DpProblem,
     grid: TileGrid,
     store: &dyn CheckpointStore,
@@ -171,9 +179,11 @@ pub fn left_for(
     left_for_masked(p, grid, store, None, ti, tj)
 }
 
-/// [`left_for`] under a tile mask: right of a skipped tile the left
-/// boundary is all [`NEG_INF`].
-pub(crate) fn left_for_masked(
+/// [`left_for`] under a tile mask (`None`: exactly [`left_for`]): right of
+/// a skipped tile the left boundary is all [`NEG_INF`]. Reads from `store`
+/// only the right of `(ti, tj - 1)`, when `tj > 0` and that tile is
+/// computed.
+pub fn left_for_masked(
     p: &DpProblem,
     grid: TileGrid,
     store: &dyn CheckpointStore,
@@ -334,7 +344,7 @@ fn forward(
         total: grid.tile_count() as u64,
     });
 
-    let mut end = EndCell::new(p, grid);
+    let mut end = EndTracker::new(p.mode, p.gaps, grid);
     for wf in grid.wavefronts() {
         let fill = |t: &TileCoords| -> Result<Option<TileResult>> {
             if mask.is_some_and(|mk| !mk.computed(t.ti, t.tj)) {
@@ -386,25 +396,38 @@ where
     wf.iter().map(f).collect()
 }
 
-/// End-cell accumulator over the candidate sets of each mode.
-struct EndCell {
+/// End-cell accumulator over the candidate sets of each mode (see
+/// [`run_forward`]): offer every computed tile's result with
+/// [`EndTracker::add`], in any order, then read the end cell with
+/// [`EndTracker::finish`]. The forward pass uses it; so does a caller that
+/// fills tiles itself (the browser's worker pool), which gets exactly
+/// [`run_forward`]'s [`ForwardSummary::score`] and [`ForwardSummary::end`].
+///
+/// Order independence: every candidate is compared with
+/// [`super::tiebreak::better_end`], a total order, so the result does not
+/// depend on the order tiles are added in, and adding a tile twice changes
+/// nothing.
+#[derive(Debug, Clone)]
+pub struct EndTracker {
     mode: Mode,
     grid: TileGrid,
     best: (i32, usize, usize),
 }
 
-impl EndCell {
-    fn new(p: &DpProblem, grid: TileGrid) -> EndCell {
+impl EndTracker {
+    /// The tracker of a run in `mode` with `gaps` over `grid` (the gaps
+    /// decide the end score of a Global/Lcs run with `m == 0` or `n == 0`).
+    pub fn new(mode: Mode, gaps: GapModel, grid: TileGrid) -> EndTracker {
         let (m, n) = (grid.m, grid.n);
-        let best = match p.mode {
+        let best = match mode {
             // (m, n) itself; only an empty matrix has no tile covering it.
             Mode::Global | Mode::Lcs => {
                 let h = if m == 0 && n == 0 {
                     0
                 } else if m == 0 {
-                    initial_top(p.mode, p.gaps, 1, n + 1).h[n]
+                    initial_top(mode, gaps, 1, n + 1).h[n]
                 } else if n == 0 {
-                    initial_left(p.mode, p.gaps, 1, m + 1).h[m - 1]
+                    initial_left(mode, gaps, 1, m + 1).h[m - 1]
                 } else {
                     // Replaced by the bottom-right tile; stays NEG_INF only
                     // when a mask skips that tile.
@@ -424,11 +447,7 @@ impl EndCell {
                 }
             }
         };
-        EndCell {
-            mode: p.mode,
-            grid,
-            best,
-        }
+        EndTracker { mode, grid, best }
     }
 
     fn offer(&mut self, c: (i32, usize, usize)) {
@@ -437,7 +456,8 @@ impl EndCell {
         }
     }
 
-    fn add(&mut self, t: &TileCoords, r: &TileResult) {
+    /// Offer the result `r` of tile `t` (a tile of this tracker's grid).
+    pub fn add(&mut self, t: &TileCoords, r: &TileResult) {
         let g = self.grid;
         let last_r = t.ti + 1 == g.tiles_r();
         let last_c = t.tj + 1 == g.tiles_c();
@@ -463,7 +483,9 @@ impl EndCell {
         }
     }
 
-    fn finish(self) -> (i32, usize, usize) {
+    /// The end cell so far as `(score, i, j)`: after every computed tile
+    /// was added, [`run_forward`]'s score and end cell.
+    pub fn finish(&self) -> (i32, usize, usize) {
         self.best
     }
 }

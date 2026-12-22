@@ -104,13 +104,18 @@ pub struct PairwiseResult {
 }
 
 /// Options after validation: the gaps that will run and the resolved kernel.
-pub(crate) struct Prepared {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Prepared {
     pub gaps: GapModel,
     pub kernel: KernelKind,
 }
 
-/// Validate `a`, `b` and `opts` (see [`align`]) and resolve the kernel.
-pub(crate) fn prepare(a: &SeqRecord, b: &SeqRecord, opts: &PairwiseOptions) -> Result<Prepared> {
+/// Validate `a`, `b` and `opts` and resolve the kernel: the checks
+/// [`align`] makes before any DP (its first list item), with the same
+/// errors. A caller that runs the full tiled DP itself (the browser's
+/// worker pool) uses the returned gaps and kernel, then
+/// [`PairwiseResult::from_tiled`].
+pub fn prepare(a: &SeqRecord, b: &SeqRecord, opts: &PairwiseOptions) -> Result<Prepared> {
     for r in [a, b] {
         if r.seq.is_empty() {
             return Err(AwError::InvalidInput(format!(
@@ -306,26 +311,87 @@ fn align_impl(
         Vec::new()
     };
 
+    Ok(assemble(
+        a, b, opts.mode, gaps, kernel, score, path, scorer, hits, warnings,
+    ))
+}
+
+impl PairwiseResult {
+    /// The result of a full tiled DP of `a` vs `b` that the caller ran
+    /// itself, tile by tile: `prep` from [`prepare`], the internal `score`
+    /// and `path` of the forward pass and traceback over
+    /// `TileGrid { m: a.len(), n: b.len(), tile: opts.tile }` with
+    /// `ResidueScorer` over `opts.matrix` (`LcsScorer` in Lcs mode).
+    ///
+    /// It equals [`align`]'s result with `anchoring: Off`, `local_hits: 1`
+    /// and `playback: true` for the same DP: the same score, path, rows,
+    /// stats and run id, no warnings and no windows.
+    pub fn from_tiled(
+        a: &SeqRecord,
+        b: &SeqRecord,
+        opts: &PairwiseOptions,
+        prep: Prepared,
+        score: i32,
+        path: Path,
+    ) -> PairwiseResult {
+        let rs;
+        let ls;
+        let scorer: &dyn CellScorer = if opts.mode == Mode::Lcs {
+            ls = LcsScorer::new(&a.seq, &b.seq);
+            &ls
+        } else {
+            rs = ResidueScorer::new(&a.seq, &b.seq, &opts.matrix);
+            &rs
+        };
+        assemble(
+            a,
+            b,
+            opts.mode,
+            prep.gaps,
+            prep.kernel,
+            score,
+            path,
+            scorer,
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+}
+
+/// A full-DP [`PairwiseResult`] from its parts.
+#[allow(clippy::too_many_arguments)]
+fn assemble(
+    a: &SeqRecord,
+    b: &SeqRecord,
+    mode: Mode,
+    gaps: GapModel,
+    kernel: KernelKind,
+    score: i32,
+    path: Path,
+    scorer: &dyn CellScorer,
+    hits: Vec<Path>,
+    warnings: Vec<Warning>,
+) -> PairwiseResult {
     let (aligned_a, aligned_b) = path.aligned(&a.seq, &b.seq);
     let stats = AlignStats::compute(&path, scorer);
-    Ok(PairwiseResult {
-        mode: opts.mode,
+    PairwiseResult {
+        mode,
         score: from_units(score as i64),
         path,
         aligned_a,
         aligned_b,
         stats,
         hits,
-        run_id: id,
+        run_id: run_id(mode, a, b),
         gaps,
         kernel,
         warnings,
         windows: Vec::new(),
-    })
+    }
 }
 
 /// [`PairwiseResult::run_id`] of `a` vs `b` in `mode`.
-pub(crate) fn run_id(mode: Mode, a: &SeqRecord, b: &SeqRecord) -> String {
+pub fn run_id(mode: Mode, a: &SeqRecord, b: &SeqRecord) -> String {
     format!(
         "pair-{}-{}-{}",
         mode_name(mode),

@@ -69,6 +69,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       # Build the wasm crate alone: adding -p alignwave-core would unify its
       # default (native) features and hide native-only dependencies.
@@ -97,3 +98,14 @@ jobs:
           cargo test -p alignwave-core --target wasm32-unknown-unknown
           --no-default-features --features std,wasm --test kernel_simd
           --test plots_wasm --test bundle_wasm
+      # The JS-visible bindings (tile jobs against the native fixtures, the
+      # stepwise MSA against run_msa, bundles, plots) in Node; stands in for
+      # `wasm-pack test --node`. Task 19's Playwright covers headless Chrome.
+      - name: alignwave-wasm bindings tests
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: cargo test -p alignwave-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32)
+        run: cargo clippy -p alignwave-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: build the browser module
+        run: scripts/build-wasm.sh

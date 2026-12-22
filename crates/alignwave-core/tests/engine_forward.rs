@@ -809,3 +809,78 @@ fn empty_sequences_match_reference() {
         }
     }
 }
+
+// ---------- EndTracker and driving tiles one by one ----------
+
+/// Filling tiles one by one in any wavefront-respecting order (here the
+/// wavefronts reversed within each anti-diagonal), with boundaries from
+/// `top_for_masked` / `left_for_masked` and the end cell from
+/// [`EndTracker`], gives exactly `run_forward`'s summary and tiles, also
+/// under a band mask. This is how the browser's worker pool drives tiles.
+#[test]
+fn end_tracker_and_tile_by_tile_equal_run_forward() {
+    use alignwave_core::dp::{left_for_masked, top_for_masked, EndTracker};
+    let a = pseudo_seq(AA, 37, 3);
+    let b = pseudo_seq(AA, 29, 11);
+    let m = matrix(true);
+    let rs = ResidueScorer::new(&a, &b, &m);
+    let ls = LcsScorer::new(&a, &b);
+    let g = GapModel::new(-5.0, -1.0).unwrap();
+    for mode in MODES {
+        let (gaps, scorer): (GapModel, &dyn CellScorer) = if mode == Mode::Lcs {
+            (LCS_GAPS, &ls)
+        } else {
+            (g, &rs)
+        };
+        let p = problem(mode, gaps, scorer);
+        let grid = TileGrid {
+            m: a.len(),
+            n: b.len(),
+            tile: 8,
+        };
+        for mask in [None, Some(TileMask::band(grid, -10, 4))] {
+            let want_store = MemStore::new();
+            let want =
+                run_forward_masked(&p, grid, &want_store, &NoProgress, mask.as_ref()).unwrap();
+            let store = MemStore::new();
+            let mut end = EndTracker::new(mode, gaps, grid);
+            let kernel = KernelKind::Auto.resolve().unwrap();
+            for wf in grid.wavefronts() {
+                for t in wf.iter().rev() {
+                    if mask.as_ref().is_some_and(|mk| !mk.computed(t.ti, t.tj)) {
+                        continue;
+                    }
+                    let top = top_for_masked(&p, grid, &store, mask.as_ref(), t.ti, t.tj).unwrap();
+                    let left =
+                        left_for_masked(&p, grid, &store, mask.as_ref(), t.ti, t.tj).unwrap();
+                    let r = fill_tile(kernel, mode, gaps, scorer, *t, &top, &left, None);
+                    end.add(t, &r);
+                    // Offering a tile twice changes nothing.
+                    end.add(t, &r);
+                    store.put(*t, &r).unwrap();
+                }
+            }
+            let (score, i, j) = end.finish();
+            assert_eq!((score, (i, j)), (want.score, want.end), "{mode:?} {mask:?}");
+            for wf in grid.wavefronts() {
+                for t in wf {
+                    assert_eq!(store.contains(t.ti, t.tj), want_store.contains(t.ti, t.tj));
+                    if store.contains(t.ti, t.tj) {
+                        assert_eq!(
+                            store.bottom(t.ti, t.tj).unwrap(),
+                            want_store.bottom(t.ti, t.tj).unwrap()
+                        );
+                        assert_eq!(
+                            store.right(t.ti, t.tj).unwrap(),
+                            want_store.right(t.ti, t.tj).unwrap()
+                        );
+                        assert_eq!(
+                            store.lod(t.ti, t.tj).unwrap(),
+                            want_store.lod(t.ti, t.tj).unwrap()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

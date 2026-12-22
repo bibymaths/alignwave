@@ -1,0 +1,215 @@
+# Worker protocol
+
+How the browser app (Task 19) drives alignwave's tiled DP from Web Workers
+through the `alignwave-wasm` bindings. The spec (§9) requires that the UI
+thread never runs a DP and that nothing leaves the machine; everything here
+runs in workers, and the module makes no network requests.
+
+## Build and test
+
+- `scripts/build-wasm.sh [OUT_DIR]` builds `alignwave-wasm` in release for
+  `wasm32-unknown-unknown` with `-C target-feature=+simd128`, then runs
+  `wasm-bindgen --target web --out-dir web/src/wasm` (the default `OUT_DIR`).
+  It needs wasm-bindgen-cli at the `Cargo.lock` version of wasm-bindgen
+  (the script checks). wasm-pack is not used. wasm-opt is optional: when it
+  is on `PATH` the module is also optimised with `-O3`.
+- Tests: `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner
+  RUSTFLAGS="-C target-feature=+simd128" cargo test -p alignwave-wasm
+  --target wasm32-unknown-unknown` runs `crates/alignwave-wasm/tests/web.rs`
+  in Node (CI's wasm job does this; it stands in for `wasm-pack test
+  --node`). Headless Chrome is covered by Task 19's Playwright tests, not by
+  wasm-bindgen-test. The native test `tests/fixtures.rs` (run by
+  `cargo test --workspace`) regenerates the JSON fixtures the wasm test
+  replays and fails if the committed copies are stale.
+
+## Roles
+
+- **UI thread**: drop zone, options, progress, results. Sends commands to the
+  orchestrator and renders what comes back. Never calls a DP export.
+- **Orchestrator** (one dedicated worker): owns the job, schedules the
+  wavefronts, writes tile boundaries to OPFS, runs the traceback, the MSA's
+  whole-job steps (gap search, distances, tree, refinement) and the bundle.
+- **Pool workers** (`navigator.hardwareConcurrency - 1` or so): each has its
+  own instance of the module and runs `compute_tile` / `recompute_tile`.
+
+Every worker instance has its own handle registry: a handle from one worker
+means nothing in another. The orchestrator sends a job's **spec**
+(`job_spec(job)`, plain data) to the pool; each pool worker calls
+`job_from_spec(spec)` once and keeps the handle it gets for that job.
+
+Degraded mode (`file://`, no cross-origin isolation, no OPFS): one worker
+does everything, and tiles are kept in memory (a `Map` of `compute_tile`
+results that `fetch_tile` reads) with the size warning of spec §9.
+
+## Messages
+
+Every message is a structured-clone object with a `type` and the request
+`id` it answers. Typed arrays are transferred (`postMessage(msg, [buf...])`)
+where the sender does not need them again.
+
+| type | direction | payload |
+|---|---|---|
+| `init` | orchestrator → pool | `{id, spec}`: the job spec from `job_spec`. The worker calls `job_from_spec(spec)` and answers `result` with `{job}` (its local handle). |
+| `compute_tile` | orchestrator → pool | `{id, job_id, ti, tj, top, left, diag}`: boundaries as `Int32Array` or `null`, exactly as `tile_deps` says. The worker calls `compute_tile(handle, ti, tj, top, left, diag)`. |
+| `recompute_tile` | orchestrator → pool | `{id, job_id, ti, tj, top, left, diag}`: for DP playback; `recompute_tile(...)`. |
+| `result` | pool → orchestrator, orchestrator → UI | `{id, value}`: the call's return value (`{bottom, right, best, lod}` for `compute_tile`, `{r0, r1, c0, c1, h, e, f}` for `recompute_tile`). |
+| `error` | any → requester | `{id, message}`: the thrown `Error`'s message, the core error text (`invalid input: ...`, `store error: ...`, `unsupported: ...`). The job is left as it was; the orchestrator cancels the run. |
+| `progress` | orchestrator → UI | `{job_id, event}`: one progress event, `{type: "stage_start", id, label, total}`, `{type: "advance", id, n}` or `{type: "stage_end", id}`. The tile schedule reports stage `dp.forward` (one advance per wavefront), as the native engine does; whole-job calls forward the module's own events through their `on_progress` callback. |
+
+The UI → orchestrator commands (`run_pairwise`, `run_msa`, `cancel`,
+`export_bundle`, `open_bundle`, `render_plot`) are Task 19's; they map onto
+the exports below one to one.
+
+Cancel: the orchestrator stops sending `compute_tile`, ignores late results,
+calls `free_job` on its handle and tells the pool to `free_job` theirs (an
+`init`-style message with `{free: job_id}`), then deletes `/<job_id>/`
+from OPFS.
+
+## OPFS layout
+
+```
+/<job_id>/<run_id>/t_<ti>_<tj>.bin
+```
+
+- `<job_id>`: the app's id of one run (one pairwise alignment or one MSA).
+- `<run_id>`: the DP run: `pair-<mode>-<a>-<b>` for pairwise
+  (`plan_pairwise`'s `run_id`), `<builder>-m<k>` for MSA merge `k`
+  (`msa_next_merge`'s `run_id`).
+- Each file is one tile in the **dpbin** format (`docs/formats.md`, the
+  CLI's `.awdp` files): the bytes `encode_tile(job, ti, tj, result)` returns,
+  unchanged. `decode_tile(bytes)` reads them back; `traceback` and
+  `render_plot("dp_heatmap")` accept them directly from `fetch_tile`.
+- Export copies them into the bundle under `dp/<run>/t_<ti>_<tj>.awdp`
+  (`build_bundle` with keys `tiles/<run_id>/t_<ti>_<tj>.bin`).
+
+## Pairwise flow
+
+1. `plan_pairwise(recA, recB, opts)` in the orchestrator →
+   `{job, run_id, grid: {m, n, tile, tiles_r, tiles_c}, wavefronts,
+   computed_tiles, kernel, gaps}`. Send `init` with `job_spec(job)` to the
+   pool.
+2. For `d = 0 .. wavefronts - 1`: for each `[ti, tj]` of `wavefront(job, d)`,
+   read `tile_deps(job, ti, tj)` → `{top, left, diag}` (each a neighbour
+   `[ti, tj]` or `null`), load those boundaries (the neighbour's `bottom`
+   for `top`, its `right` for `left` and `diag`) and send `compute_tile` to a
+   free pool worker. Tiles of one wavefront are independent. On each
+   `result`: `record_tile(job, ti, tj, value)` (the end cell), write
+   `encode_tile(job, ti, tj, value)` to OPFS, keep `bottom`/`right` while the
+   next wavefront needs them, post a `progress` advance after the wavefront.
+3. `forward_summary(job)` → `{score, end, kernel}` once every tile is
+   recorded.
+4. `traceback(job, fetch_tile)`: `fetch_tile(ti, tj)` returns the tile's
+   OPFS bytes (`Uint8Array`) or `null`. It is called synchronously: read
+   OPFS with a `FileSystemSyncAccessHandle` in the orchestrator worker. The
+   walk recomputes only the tiles on the path, so it reads a small part of
+   the store.
+5. `finish_pairwise(job)` → the result object plus a `result` handle (for
+   `build_bundle`, `render_plot`). `free_job(job)` when done.
+
+What the tile path does not cover, `align_pairwise(recA, recB, opts,
+on_progress)` runs as one whole job in a worker: anchoring (`anchoring:
+"force"`, or `auto` above 5·10¹⁰ cells), several local hits and Global
+without playback. The tile path equals native `align()` with anchoring off
+and one hit.
+
+## MSA flow
+
+1. `plan_msa(records, opts, on_progress)` in the orchestrator: validation,
+   the gap search when no gaps are given (whole job, stage
+   `msa.gap_search`), the distances, the guide tree and, for the Library
+   builder, its pair library (stage `msa.library.pairs`). Returns `{msa,
+   gaps, grid, newick, builders: [{name, merges}], kernel, tile}`. Check
+   `library_recommended(records, tile)` first and leave Library out of
+   `builders` unless the user opts in (the estimate is
+   `library_memory_estimate`; the threshold `library_default_max_bytes()`,
+   1 GiB).
+2. For each builder (they are independent and may interleave):
+   `msa_next_merge(msa, builder)` → `null` when done, else a tile job plan
+   `{job, run_id, index, left, right, band, grid, wavefronts,
+   computed_tiles}`. Drive its tiles exactly as in the pairwise flow
+   (`init` the pool with `job_spec(job)`, the wavefronts through
+   `compute_tile`, `record_tile`, OPFS under `/<job_id>/<run_id>/`, then
+   `traceback(job, fetch_tile)`). An `fft` merge computes only the tiles of
+   its band: `wavefront` lists only those and `tile_deps` names the `diag`
+   neighbour below a skipped tile. Then `msa_complete_merge(msa, builder,
+   job)` records the path and score and builds the merged profile;
+   `free_job(job)`.
+3. `msa_finish(msa, on_progress)`: the best builder by SP score, refinement
+   (whole job, stage `msa.refine`), identity, consensus. Returns the result
+   object and a `result` handle. `free_job(msa)`.
+
+The result equals native `run_msa` for the same options: `plan_msa`,
+`msa_next_merge`/`msa_complete_merge` and `msa_finish` are core's
+`prepare_msa`, `StepwiseBuild` and `finish_msa`, the pieces `run_msa` is
+made of, and each merge job scores with core's `MergeScorer` (the profile
+scorer plus the library bonus). The wasm tests check this for all three
+builders.
+
+## Exports
+
+All exports take and return plain JS objects, arrays and typed arrays.
+Boundaries are planar `Int32Array`s: `h` layer, then `e`, then `f` (a top
+boundary of a tile `w` wide has `3 (w + 1)` values, a left one `3 h`).
+Internal scores are quarter units (keys ending in `_units`, tile `best`,
+dpbin); other scores are reported units. Errors throw a JS `Error` whose
+message is the core error text; bad input (lengths, handles, indices,
+boundary values outside the DP range) never panics.
+
+| export | returns |
+|---|---|
+| `version()` | crate version |
+| `kernel_name()` | `"simd128"` (release build) or `"scalar"` |
+| `parse_inputs(files: [{name, bytes}])` | `{records, warnings, alphabet}` |
+| `plan_pairwise(recA, recB, opts)` | job plan |
+| `job_spec(job)` / `job_from_spec(spec)` | spec / job plan in this worker |
+| `wavefront(job, d)` | `[[ti, tj], ...]` computed tiles of wavefront `d` |
+| `tile_deps(job, ti, tj)` | `{computed, top, left, diag}` |
+| `compute_tile(job, ti, tj, top, left, diag)` | `{bottom, right, best, lod}` |
+| `record_tile(job, ti, tj, result)` | — |
+| `forward_summary(job)` | `{score, score_units, end, kernel, computed_tiles}` |
+| `recompute_tile(job, ti, tj, top, left, diag)` | `{r0, r1, c0, c1, h, e, f}` |
+| `traceback(job, fetch_tile)` | `{start, end, ops}` |
+| `encode_tile(job, ti, tj, result)` / `decode_tile(bytes)` | dpbin bytes / tile object |
+| `finish_pairwise(job)` | pairwise result + `result` handle |
+| `align_pairwise(recA, recB, opts, on_progress)` | pairwise result + `result` handle |
+| `plan_msa(records, opts, on_progress)` | MSA plan + `msa` handle |
+| `msa_next_merge(msa, builder)` | merge job plan or `null` |
+| `msa_complete_merge(msa, builder, job)` | `{index, score, completed, merges}` |
+| `msa_finish(msa, on_progress)` | MSA result + `result` handle |
+| `library_memory_estimate(n, total_len, tile)` | bytes |
+| `library_recommended(records, tile)` | boolean |
+| `library_default_max_bytes()` | bytes (1 GiB) |
+| `reference_gaps(matrix)` | `{open, extend}` or `null` |
+| `build_bundle(request, files: Map)` | `.awb` bytes |
+| `open_bundle(bytes)` | `{handle, manifest, files}` |
+| `bundle_file(handle, rel)` | entry bytes |
+| `render_plot(kind, data, format)` | PDF, SVG or PNG bytes |
+| `free_job(handle)` | frees any handle |
+
+Options. Pairwise: `{mode, matrix?, alphabet?, gap_open?, gap_extend?,
+tile?, kernel?, anchoring?, local_hits?}` (defaults as the CLI's `align`).
+MSA: `{alphabet?, matrix?, gap_open?, gap_extend?, ref_gaps?: {open,
+extend}, tree?, builders?, refine_rounds?, refine_iters?, seed?, tile?,
+kernel?, playback?}` (defaults as the CLI's `msa`). `matrix` is a built-in
+name or `{name, text}` with an NCBI matrix file's text.
+
+`build_bundle(request, files)`: `request = {results: [handle...],
+created_utc, command, png?, no_inputs?, bundle_name?, timings_ms?,
+input_warnings?}` (`created_utc` and `command` come from JS; the module
+never reads the clock); `files` maps `inputs/<name>`, `viewer.html` and
+`tiles/<run_id>/t_<ti>_<tj>.bin` to bytes. The bundle has the CLI's layout
+(core's `write_pairwise_bundle_pairs` / `write_msa_bundle` into the
+in-memory `BundleBuilder`).
+
+`render_plot(kind, data, format)`: `kind` one of `identity_heatmap`,
+`dendrogram`, `conservation`, `gap_grid`, `builder_comparison`,
+`refine_trace` (`data = {result, title?}` with an MSA result handle) or
+`dp_heatmap` (`data = {job, fetch_tile, title?}` for a traced tile job);
+`format` `pdf`, `svg` or `png`.
+
+Callbacks (`fetch_tile`, `on_progress`) are called synchronously during the
+call. They may call other exports (`encode_tile` on the same job, say); a
+call that needs the job mutably while it is in use (another `compute_tile`
+on it from inside its own `traceback`) is an error ("is busy"). Exceptions
+from `fetch_tile` become a `store error`; exceptions from `on_progress` are
+ignored.

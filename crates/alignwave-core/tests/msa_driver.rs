@@ -961,3 +961,56 @@ fn gap_search_is_thread_count_independent() {
     };
     assert_eq!(in_pool(1), in_pool(4));
 }
+
+// ---------- prepare_msa / finish_msa (the browser's stepwise driver) ----------
+
+/// `prepare_msa`, the builders run by the caller, then `finish_msa` give
+/// exactly `run_msa`'s result.
+#[test]
+fn prepare_build_finish_equals_run_msa() {
+    use alignwave_core::msa::{finish_msa, prepare_msa};
+    let seqs = family(PROT, 4, 40, 7);
+    let mut opts = MsaOptions::new(Alphabet::Protein).unwrap();
+    opts.gaps = Some(GapModel::new(-6.0, -1.0).unwrap());
+    let mem = |_: &str| -> Result<Box<dyn CheckpointStore>> { Ok(Box::new(MemStore::new())) };
+    let want = run_msa(seqs.clone(), &opts, &mem, &NoProgress).unwrap();
+
+    let prep = prepare_msa(seqs, &opts, &NoProgress).unwrap();
+    assert_eq!(prep.gaps, want.gaps);
+    assert_eq!(prep.tree, want.tree);
+    let results: Vec<_> = prep
+        .builders
+        .iter()
+        .map(|&b| {
+            let (msa, steps) = build(
+                b,
+                &prep.seqs,
+                &prep.tree,
+                &opts.matrix,
+                prep.gaps,
+                prep.dp,
+                &mem,
+                false,
+                &NoProgress,
+            )
+            .unwrap();
+            (b, msa, steps)
+        })
+        .collect();
+    let got = finish_msa(prep, results, &opts, &NoProgress).unwrap();
+    assert_eq!(got, want);
+}
+
+/// `finish_msa` needs one result per prepared builder.
+#[test]
+fn finish_msa_rejects_missing_builders() {
+    use alignwave_core::msa::{finish_msa, prepare_msa};
+    let seqs = family(PROT, 3, 30, 9);
+    let mut opts = MsaOptions::new(Alphabet::Protein).unwrap();
+    opts.gaps = Some(GapModel::new(-6.0, -1.0).unwrap());
+    let prep = prepare_msa(seqs, &opts, &NoProgress).unwrap();
+    assert!(matches!(
+        finish_msa(prep, Vec::new(), &opts, &NoProgress),
+        Err(AwError::InvalidInput(_))
+    ));
+}

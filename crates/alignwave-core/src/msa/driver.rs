@@ -182,6 +182,61 @@ pub fn run_msa(
     store_for: &(dyn Fn(&str) -> Result<Box<dyn CheckpointStore>> + Sync),
     progress: &dyn ProgressSink,
 ) -> Result<MsaResult> {
+    let prep = prepare_msa(seqs, opts, progress)?;
+    let run = |&b: &Builder| {
+        build(
+            b,
+            &prep.seqs,
+            &prep.tree,
+            &opts.matrix,
+            prep.gaps,
+            prep.dp,
+            store_for,
+            opts.playback,
+            progress,
+        )
+        .map(|(a, s)| (b, a, s))
+    };
+    #[cfg(feature = "native")]
+    let results: Vec<Result<(Builder, Msa, Vec<MergeStep>)>> = {
+        use rayon::prelude::*;
+        prep.builders.par_iter().map(run).collect()
+    };
+    #[cfg(not(feature = "native"))]
+    let results: Vec<Result<(Builder, Msa, Vec<MergeStep>)>> =
+        prep.builders.iter().map(run).collect();
+    let results = results.into_iter().collect::<Result<Vec<_>>>()?;
+    finish_msa(prep, results, opts, progress)
+}
+
+/// Steps 1–3 of [`run_msa`] (validation, gaps, distances and tree), for a
+/// caller that runs the builders itself (the browser drives every merge's
+/// tiles through its worker pool, see [`super::StepwiseBuild`]).
+/// [`finish_msa`] does the rest. Errors and progress as [`run_msa`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MsaPrepared {
+    /// The input sequences (ids checked to be unique).
+    pub seqs: Vec<SeqRecord>,
+    /// `opts.builders` as a set, in [`Builder`] order.
+    pub builders: Vec<Builder>,
+    /// The gaps every builder must use.
+    pub gaps: GapModel,
+    /// The grid, when [`gap_search`] ran.
+    pub grid: Option<GapGrid>,
+    pub distances: Vec<Vec<f64>>,
+    pub tree: Tree,
+    /// Tile and resolved kernel of every merge (never `Auto`).
+    pub dp: MsaDp,
+    /// The driver's warnings so far.
+    pub warnings: Vec<Warning>,
+}
+
+/// Steps 1–3 of [`run_msa`]; see [`MsaPrepared`].
+pub fn prepare_msa(
+    seqs: Vec<SeqRecord>,
+    opts: &MsaOptions,
+    progress: &dyn ProgressSink,
+) -> Result<MsaPrepared> {
     if seqs.len() < 2 {
         return Err(AwError::InvalidInput(NEED_TWO.into()));
     }
@@ -249,29 +304,52 @@ pub fn run_msa(
     progress.event(ProgressEvent::StageEnd {
         id: STAGE_TREE.into(),
     });
+    Ok(MsaPrepared {
+        seqs,
+        builders,
+        gaps,
+        grid,
+        distances,
+        tree,
+        dp,
+        warnings,
+    })
+}
 
-    let run = |&b: &Builder| {
-        build(
-            b,
-            &seqs,
-            &tree,
-            m,
-            gaps,
-            dp,
-            store_for,
-            opts.playback,
-            progress,
-        )
-        .map(|(a, s)| (b, a, s))
-    };
-    #[cfg(feature = "native")]
-    let results: Vec<Result<(Builder, Msa, Vec<MergeStep>)>> = {
-        use rayon::prelude::*;
-        builders.par_iter().map(run).collect()
-    };
-    #[cfg(not(feature = "native"))]
-    let results: Vec<Result<(Builder, Msa, Vec<MergeStep>)>> = builders.iter().map(run).collect();
-    let results = results.into_iter().collect::<Result<Vec<_>>>()?;
+/// Steps 5–7 of [`run_msa`] (best of the builders, refinement, identity,
+/// consensus) on `prep` and the builders' results: one
+/// `(builder, msa, steps)` per builder of `prep.builders`, as [`build`]
+/// returns them (any order). `opts` must be the options `prep` was made
+/// with. Errors: `InvalidInput` when `results` do not hold exactly one
+/// result per prepared builder; refinement errors propagate.
+pub fn finish_msa(
+    prep: MsaPrepared,
+    results: Vec<(Builder, Msa, Vec<MergeStep>)>,
+    opts: &MsaOptions,
+    progress: &dyn ProgressSink,
+) -> Result<MsaResult> {
+    let mut got: Vec<Builder> = results.iter().map(|r| r.0).collect();
+    got.sort();
+    if got != prep.builders {
+        return Err(AwError::InvalidInput(format!(
+            "msa finish needs one result per builder {:?}, got {:?}",
+            prep.builders, got
+        )));
+    }
+    let mut results = results;
+    results.sort_by_key(|r| r.0);
+    let MsaPrepared {
+        seqs,
+        gaps,
+        grid,
+        distances,
+        tree,
+        dp,
+        mut warnings,
+        ..
+    } = prep;
+    let m = &opts.matrix;
+    let kernel = dp.kernel;
     let (chosen, msa, steps, builder_scores) = best_of(results, m, gaps);
     let start_sp = sp_score(&msa, m, gaps);
 

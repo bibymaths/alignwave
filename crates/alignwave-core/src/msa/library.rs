@@ -173,8 +173,9 @@ pub(crate) struct PairLibrary {
 }
 
 /// Per DP row (column of `A`), the non-zero bonuses `(column of B, quarter
-/// units)`, sorted by column.
-pub(crate) type RowBonus = Vec<Vec<(usize, i32)>>;
+/// units)`, sorted by column: the library bonus of one
+/// [`super::Builder::Library`] merge ([`super::MergeTask::bonus`]).
+pub type RowBonus = Vec<Vec<(usize, i32)>>;
 
 impl PairLibrary {
     fn pair_index(&self, i: usize, k: usize) -> usize {
@@ -347,20 +348,55 @@ fn primary(a: &SeqRecord, b: &SeqRecord, opts: &PairwiseOptions) -> Result<Vec<O
     Ok(map)
 }
 
-/// [`ProfileScorer`] plus the library bonus.
-pub(crate) struct BonusScorer<'a> {
-    inner: ProfileScorer<'a>,
-    rows: RowBonus,
+/// The cell scorer of one profile merge: [`ProfileScorer`] plus, for a
+/// [`super::Builder::Library`] merge, the library bonus. Every builder's
+/// merges score through it, so a merge driven tile by tile (the browser)
+/// scores exactly as [`super::build`] does. It owns all its data.
+pub struct MergeScorer {
+    inner: ProfileScorer,
+    rows: Option<RowBonus>,
 }
 
-impl<'a> BonusScorer<'a> {
-    pub(crate) fn new(inner: ProfileScorer<'a>, rows: RowBonus) -> BonusScorer<'a> {
-        debug_assert_eq!(rows.len(), inner.rows());
-        BonusScorer { inner, rows }
+impl MergeScorer {
+    /// Scorer of `a` (DP rows) against `b` (DP columns) under `m` and `g`,
+    /// with the optional library `bonus` (one entry per column of `a`,
+    /// each sorted by column of `b`, as [`super::MergeTask::bonus`] gives
+    /// it).
+    ///
+    /// Errors ([`crate::AwError::InvalidInput`]): an invalid MSA (see
+    /// [`super::Profile::from_msa`]), a matrix with more than 31 slots, or
+    /// a bonus with the wrong number of rows, unsorted rows or a column
+    /// outside `b`.
+    pub fn new(
+        a: &Msa,
+        b: &Msa,
+        m: &SubstMatrix,
+        g: GapModel,
+        bonus: Option<RowBonus>,
+    ) -> Result<MergeScorer> {
+        let pa = super::Profile::from_msa(a, m)?;
+        let pb = super::Profile::from_msa(b, m)?;
+        if let Some(rows) = &bonus {
+            let ok = rows.len() == pa.len()
+                && rows.iter().all(|r| {
+                    r.windows(2).all(|w| w[0].0 < w[1].0) && r.iter().all(|&(c, _)| c < pb.len())
+                });
+            if !ok {
+                return Err(crate::AwError::InvalidInput(format!(
+                    "library bonus does not fit a {} x {} merge",
+                    pa.len(),
+                    pb.len()
+                )));
+            }
+        }
+        Ok(MergeScorer {
+            inner: ProfileScorer::new(&pa, &pb, m, g),
+            rows: bonus,
+        })
     }
 }
 
-impl CellScorer for BonusScorer<'_> {
+impl CellScorer for MergeScorer {
     fn rows(&self) -> usize {
         self.inner.rows()
     }
@@ -369,7 +405,10 @@ impl CellScorer for BonusScorer<'_> {
     }
     fn fill_row(&self, i: usize, j0: usize, out: &mut [i32]) {
         self.inner.fill_row(i, j0, out);
-        let row = &self.rows[i];
+        let Some(rows) = &self.rows else {
+            return;
+        };
+        let row = &rows[i];
         let start = row.partition_point(|&(c, _)| c < j0);
         for &(c, b) in &row[start..] {
             if c >= j0 + out.len() {

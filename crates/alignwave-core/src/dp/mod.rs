@@ -16,7 +16,8 @@ pub mod types;
 pub mod reference;
 
 pub use engine::{
-    left_for, recompute_tile, run_forward, run_forward_masked, top_for, DpProblem, ForwardSummary,
+    left_for, left_for_masked, recompute_tile, run_forward, run_forward_masked, top_for,
+    top_for_masked, DpProblem, EndTracker, ForwardSummary,
 };
 pub use full::{assemble_h, traceback_chars, CharMatrix, FullMatrix, FULL_MATRIX_MAX_CELLS};
 pub use grid::TileGrid;

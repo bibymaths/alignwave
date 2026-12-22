@@ -902,3 +902,77 @@ fn merge_steps_keep_their_path_and_band() {
         }
     }
 }
+
+// ---------- stepwise driving (the browser's per-merge tile jobs) ----------
+
+/// Driving the merges one by one through [`StepwiseBuild`] (each merge's
+/// DP run by the caller through the tiled engine with the task's scorer,
+/// grid and mask) gives exactly [`build`]'s MSA and steps, for every
+/// builder.
+#[test]
+fn stepwise_build_equals_build() {
+    use alignwave_core::msa::StepwiseBuild;
+    let seqs = prot_set();
+    let (m, g) = (blosum(), gaps());
+    let t = tree_for(&seqs, &m, g);
+    let dp = MsaDp::default();
+    for b in ALL {
+        let want = build(b, &seqs, &t, &m, g, dp, &mem_factory(), false, &NoProgress).unwrap();
+        let mut sb = StepwiseBuild::new(b, &seqs, &t, &m, g, dp, &NoProgress).unwrap();
+        assert_eq!(sb.merges(), seqs.len() - 1);
+        let mut k = 0;
+        while let Some(task) = sb.next_task().unwrap() {
+            assert_eq!(task.index, k);
+            assert_eq!(task.run_id, format!("{}-m{k}", b.name()));
+            // A second request before completing is refused.
+            assert!(sb.next_task().is_err());
+            let scorer = task.scorer(&m, g).unwrap();
+            let p = DpProblem {
+                mode: Mode::Global,
+                gaps: g,
+                scorer: &scorer,
+                kernel: dp.kernel,
+            };
+            let store = MemStore::new();
+            let mask = task.mask(dp.tile);
+            let s = run_forward_masked(&p, task.grid(dp.tile), &store, &NoProgress, mask.as_ref())
+                .unwrap();
+            let path = traceback_masked(&p, &s, &store, mask.as_ref()).unwrap();
+            sb.complete(task, path, s.score).unwrap();
+            k += 1;
+        }
+        assert_eq!(k, seqs.len() - 1);
+        assert_eq!(sb.finish().unwrap(), want, "{b:?}");
+    }
+}
+
+/// A path that does not fit the task's profiles is refused.
+#[test]
+fn stepwise_build_rejects_a_foreign_path() {
+    use alignwave_core::msa::StepwiseBuild;
+    let seqs = prot_set();
+    let (m, g) = (blosum(), gaps());
+    let t = tree_for(&seqs, &m, g);
+    let mut sb = StepwiseBuild::new(
+        Builder::Progressive,
+        &seqs,
+        &t,
+        &m,
+        g,
+        MsaDp::default(),
+        &NoProgress,
+    )
+    .unwrap();
+    let task = sb.next_task().unwrap().unwrap();
+    let bad = Path {
+        start: (0, 0),
+        end: (1, 1),
+        ops: vec![Op::Diag],
+    };
+    assert!(matches!(
+        sb.complete(task, bad, 0),
+        Err(AwError::InvalidInput(_))
+    ));
+    // finish before every merge is done is refused too.
+    assert!(sb.finish().is_err());
+}

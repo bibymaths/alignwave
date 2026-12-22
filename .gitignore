@@ -29,3 +29,6 @@ web/dist
 *.awb
 .venv
 .superpowers/
+!crates/alignwave-wasm/tests/data/*.awb
+# Output of scripts/build-wasm.sh
+web/src/wasm/
