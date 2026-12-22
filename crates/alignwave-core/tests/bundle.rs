@@ -11,8 +11,8 @@ use std::path::{Path as FsPath, PathBuf};
 
 use alignwave_core::bundle::{
     run_path, write_msa_bundle, write_outdir, write_pairwise_bundle, write_pairwise_bundle_pairs,
-    Bundle, BundleBuilder, BundleContents, BundleOptions, BundleWriter, InputEntry, Manifest,
-    ManifestWarning, PairResults, RunEntry, RunStore, RunStores, FORMAT_VERSION,
+    Bundle, BundleBuilder, BundleContents, BundleOptions, BundleWriter, Environment, InputEntry,
+    Manifest, ManifestWarning, PairResults, RunEntry, RunStore, RunStores, FORMAT_VERSION,
 };
 use alignwave_core::io::TileMeta;
 use alignwave_core::msa::{run_msa, Builder, MsaOptions};
@@ -63,6 +63,7 @@ fn bopts(inputs: Vec<(String, Vec<u8>)>) -> BundleOptions {
         timings_ms: BTreeMap::from([("align".to_string(), 12u64)]),
         viewer_html: VIEWER.to_vec(),
         bundle_name: "result.awb".into(),
+        environment: None,
     }
 }
 
@@ -1278,6 +1279,92 @@ fn manifest_serde_round_trip_with_stable_snake_case_fields() {
     z.write_all(&serde_json::to_vec(&v2).unwrap()).unwrap();
     let bytes = z.finish().unwrap().into_inner();
     assert!(matches!(Bundle::open(&bytes), Err(AwError::Unsupported(_))));
+}
+
+#[test]
+fn manifest_environment_round_trips_and_is_optional() {
+    let mut m = Manifest::new("alignwave align a.fa b.fa", "2026-12-21T00:00:00Z");
+    // An older bundle (no `environment`) still reads, as None, and writes
+    // no key.
+    let v: serde_json::Value = serde_json::from_slice(&m.to_json().unwrap()).unwrap();
+    assert!(v.get("environment").is_none());
+    assert_eq!(
+        Manifest::from_json(&m.to_json().unwrap())
+            .unwrap()
+            .environment,
+        None
+    );
+    // A browser bundle: all four keys.
+    m.environment = Some(Environment {
+        cross_origin_isolated: Some(true),
+        opfs: Some(false),
+        workers: Some(7),
+        simd: Some(true),
+    });
+    let json = m.to_json().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!(
+        v["environment"],
+        serde_json::json!({"cross_origin_isolated": true, "opfs": false, "workers": 7, "simd": true})
+    );
+    assert_eq!(Manifest::from_json(&json).unwrap(), m);
+}
+
+#[test]
+fn native_bundles_record_threads_and_simd_and_omit_browser_keys() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    let env = pool.install(Environment::native);
+    assert_eq!(env.workers, Some(3));
+    assert_eq!(
+        (env.cross_origin_isolated, env.opfs, env.simd),
+        (None, None, None)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let run = pair_all(dir.path());
+    let stores = pair_stores(dir.path(), &run.results);
+    let bo = BundleOptions {
+        environment: Some(env.clone()),
+        ..bopts(pair_inputs())
+    };
+    let c = write_pairwise_bundle(&run.results, &run.a, &run.b, &run.opts, &stores, &bo).unwrap();
+    let simd = run.results.iter().any(|r| r.kernel != KernelKind::Scalar);
+    let got = c.manifest.environment.clone().unwrap();
+    assert_eq!(got.workers, Some(3));
+    assert_eq!(got.simd, Some(simd), "kernel {}", c.manifest.kernel);
+    let b = Bundle::open(&c.to_zip().unwrap()).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&b.file("manifest.json").unwrap()).unwrap();
+    let keys: Vec<&str> = v["environment"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["simd", "workers"]);
+
+    // The scalar kernel is not SIMD; a caller's own `simd` is kept.
+    let mut scalar = run.results.clone();
+    for r in &mut scalar {
+        r.kernel = KernelKind::Scalar;
+    }
+    let c = write_pairwise_bundle(&scalar, &run.a, &run.b, &run.opts, &stores, &bo).unwrap();
+    assert_eq!(c.manifest.environment.unwrap().simd, Some(false));
+    let bo = BundleOptions {
+        environment: Some(Environment {
+            simd: Some(true),
+            ..env
+        }),
+        ..bopts(pair_inputs())
+    };
+    let c = write_pairwise_bundle(&scalar, &run.a, &run.b, &run.opts, &stores, &bo).unwrap();
+    assert_eq!(c.manifest.environment.unwrap().simd, Some(true));
+    // No environment given: none written.
+    let c =
+        write_pairwise_bundle(&scalar, &run.a, &run.b, &run.opts, &stores, &bopts(vec![])).unwrap();
+    assert!(c.manifest.environment.is_none());
 }
 
 // ---------- robustness ----------

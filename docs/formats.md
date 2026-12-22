@@ -193,6 +193,17 @@ within a format version. Readers ignore unknown keys and reject another
 | `timings_ms` | {string: u64} | supplied by the caller |
 | `kernel` | string | resolved kernel (`scalar`, `avx2`, `neon`, `simd128`); comma-separated if results differ |
 | `runs` | [{`run_id`, `kind`, `m`, `n`, `tile`, `mode`}] | every DP run: `kind` `pair` (one per pairwise result), `window` (a window of an anchored result) or `merge` (an MSA merge); `m` x `n` its size, `tile` its tile side, `mode` `global`/`local`/`semiglobal`/`lcs` |
+| `environment` | object, optional | where the run ran (below); absent in bundles written before it was added, which still open |
+
+`environment`: every key optional, and a writer leaves out what does not
+apply. `cross_origin_isolated` (bool, browser only: the page was
+cross-origin isolated), `opfs` (bool, browser only: tiles were kept in the
+origin private file system, otherwise in memory), `workers` (int: tile
+workers in the browser, 1 for the in-process pool of limited mode; worker
+threads, the rayon pool of `--threads`, natively), `simd` (bool: a SIMD
+kernel ran, i.e. `kernel` is not `scalar`). The CLI (and Python) write
+`workers` and `simd`; the browser app writes all four, as its about panel's
+Environment line shows them.
 
 `options`, pairwise: `kind` `"pairwise"`, `a`, `b` (ids), `modes`, `matrix`,
 `gap_open`, `gap_extend` (reported units), `tile`, `kernel` (as requested),

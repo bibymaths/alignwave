@@ -204,6 +204,17 @@ fn inputs(f: &mut Files, bo: &BundleOptions) -> Result<Vec<InputEntry>> {
 fn contents(f: Files, mut manifest: Manifest, bo: &BundleOptions) -> BundleContents {
     manifest.warnings = f.warnings;
     manifest.timings_ms = bo.timings_ms.clone();
+    manifest.environment = bo.environment.clone().map(|mut env| {
+        if env.simd.is_none() {
+            env.simd = Some(
+                manifest
+                    .kernel
+                    .split(',')
+                    .any(|k| !k.is_empty() && k != "scalar"),
+            );
+        }
+        env
+    });
     BundleContents {
         files: f.files,
         viewer_html: bo.viewer_html.clone(),

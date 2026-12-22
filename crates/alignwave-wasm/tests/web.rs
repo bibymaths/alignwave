@@ -919,6 +919,20 @@ fn build_bundle_pairwise_has_the_cli_layout() {
         )
         .unwrap()
     );
+    // No `environment` in the request: none in the manifest. The committed
+    // CLI bundle predates `environment` and still opens (above).
+    assert!(man.get("environment").is_none());
+    assert!(rs(&get(&cli, "manifest")).get("environment").is_none());
+    // The page's environment goes to the manifest, `simd` from the kernel.
+    let mut with_env = req.clone();
+    with_env["environment"] = json!({"cross_origin_isolated": true, "opfs": false, "workers": 5});
+    let zip = build_bundle(js(with_env), &files_map(&refs)).unwrap();
+    let ob2 = open_bundle(&zip).unwrap();
+    assert_eq!(
+        rs(&get(&ob2, "manifest"))["environment"],
+        json!({"cross_origin_isolated": true, "opfs": false, "workers": 5, "simd": true})
+    );
+    free_job(num(&ob2, "handle") as u32).unwrap();
     // A tile key for an unknown run is refused.
     let bad = files_map(&[("tiles/nope/t_0_0.bin", &entries[3].1)]);
     assert!(build_bundle(js(req), &bad).is_err());

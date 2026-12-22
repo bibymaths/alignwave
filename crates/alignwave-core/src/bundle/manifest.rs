@@ -48,6 +48,50 @@ pub struct Manifest {
     pub kernel: String,
     /// Every DP run of the bundle, in result order.
     pub runs: Vec<RunEntry>,
+    /// Where the run ran (see [`Environment`]); absent in bundles written
+    /// before it was added, which still open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<Environment>,
+}
+
+/// The `environment` object of `manifest.json`: what the machine that ran
+/// the alignment offered. Every key is optional and a writer leaves out
+/// what does not apply: native (CLI, Python) bundles have `workers` and
+/// `simd`, browser bundles all four.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Environment {
+    /// Browser only: the page was cross-origin isolated
+    /// (`crossOriginIsolated`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_origin_isolated: Option<bool>,
+    /// Browser only: tiles were kept in the origin private file system
+    /// (otherwise in memory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opfs: Option<bool>,
+    /// Tile workers (browser) or worker threads (native: the rayon pool).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workers: Option<u32>,
+    /// A SIMD kernel ran (`avx2`, `neon` or `simd128`, not `scalar`): see
+    /// the manifest's `kernel`. Filled from the results' kernels when the
+    /// writer's caller leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simd: Option<bool>,
+}
+
+impl Environment {
+    /// The environment of a native run: `workers` is the current rayon
+    /// pool's thread count (1 without feature `native`); `simd` is left to
+    /// the bundle writer, which takes it from the results' kernels.
+    pub fn native() -> Environment {
+        #[cfg(feature = "native")]
+        let workers = rayon::current_num_threads();
+        #[cfg(not(feature = "native"))]
+        let workers = 1usize;
+        Environment {
+            workers: Some(u32::try_from(workers).unwrap_or(u32::MAX)),
+            ..Environment::default()
+        }
+    }
 }
 
 /// One input file: its name as given, the sha256 of its bytes (lower-case
@@ -118,6 +162,7 @@ impl Manifest {
             timings_ms: BTreeMap::new(),
             kernel: String::new(),
             runs: Vec::new(),
+            environment: None,
         }
     }
 

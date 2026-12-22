@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use alignwave_core::bundle::{write_outdir, BundleContents, BundleOptions, RunStore, RunStores};
+use alignwave_core::bundle::{
+    write_outdir, BundleContents, BundleOptions, Environment, RunStore, RunStores,
+};
 use alignwave_core::{
     default_matrix, parse_fasta, Alphabet, AwError, CheckpointStore, DirStore, SeqRecord,
     SubstMatrix, Warning,
@@ -308,6 +310,8 @@ pub fn bundle_options(
         timings_ms,
         viewer_html: VIEWER_HTML.to_vec(),
         bundle_name,
+        // the rayon pool of --threads; `simd` comes from the results' kernels
+        environment: Some(Environment::native()),
     }
 }
 

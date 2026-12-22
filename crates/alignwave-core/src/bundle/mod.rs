@@ -53,7 +53,7 @@ pub use content::{
     write_msa_bundle, write_pairwise_bundle, write_pairwise_bundle_pairs, PairResults,
     BLOCK_MIN_IDENTITY, BLOCK_MIN_LEN, SUPPORT_WINDOW,
 };
-pub use manifest::{InputEntry, Manifest, ManifestWarning, RunEntry, FORMAT_VERSION};
+pub use manifest::{Environment, InputEntry, Manifest, ManifestWarning, RunEntry, FORMAT_VERSION};
 pub use reader::{Bundle, MAX_DP_ENTRY_BYTES, MAX_ENTRY_BYTES};
 pub use writer::{BundleBuilder, BundleWriter};
 
@@ -155,6 +155,10 @@ pub struct BundleOptions {
     /// The bundle's file name (e.g. `result.awb`), for the submission XML's
     /// `outputLocation` and `jobId`; `result.awb` when empty.
     pub bundle_name: String,
+    /// Manifest `environment` ([`Environment::native`] for the CLI and
+    /// Python; the browser fills all four keys). `None` leaves it out. A
+    /// `simd` left `None` is filled from the results' kernels.
+    pub environment: Option<Environment>,
 }
 
 /// Where the checkpoint tiles of one run are.

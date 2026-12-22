@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use alignwave_core::bundle::{
-    write_msa_bundle, write_pairwise_bundle_pairs, Bundle, BundleOptions, PairResults, RunStore,
-    RunStores,
+    write_msa_bundle, write_pairwise_bundle_pairs, Bundle, BundleOptions, Environment, PairResults,
+    RunStore, RunStores,
 };
 use alignwave_core::io::{read_tile_with_meta, TileMeta};
 use alignwave_core::plots::{
@@ -48,6 +48,11 @@ struct BundleRequest {
     /// Required (pass `[]` for none): the `parse_inputs` warnings of the
     /// inputs, which must reach the manifest.
     input_warnings: Vec<WarningIn>,
+    /// The manifest's `environment` (`{cross_origin_isolated, opfs,
+    /// workers, simd}`, each optional; `simd` left out is taken from the
+    /// results' kernels). Absent: no `environment` in the manifest.
+    #[serde(default)]
+    environment: Option<Environment>,
 }
 
 /// `tiles/<run_id>/t_<ti>_<tj>.bin` -> `(run_id, ti, tj)`.
@@ -66,7 +71,9 @@ fn tile_key(k: &str) -> Option<(&str, usize, usize)> {
 ///
 /// `request`: `{results: [handle, ...], created_utc, command, png?,
 /// no_inputs?, bundle_name?, timings_ms?: {stage: ms}, input_warnings:
-/// [{code, message}]}`; `input_warnings` is required: the `warnings` that
+/// [{code, message}], environment?: {cross_origin_isolated?, opfs?,
+/// workers?, simd?}}` (`environment` goes to the manifest as given, a
+/// missing `simd` filled from the results' kernels); `input_warnings` is required: the `warnings` that
 /// `parse_inputs` returned for these inputs (`[]` if none), each of them
 /// with one of core's codes. `results` are handles from `finish_pairwise` /
 /// `align_pairwise` (one or more pairwise results, consecutive results of
@@ -147,6 +154,7 @@ pub fn build_bundle(request: JsValue, files: &Map) -> JsResult<Vec<u8>> {
             timings_ms: req.timings_ms,
             viewer_html: viewer,
             bundle_name: req.bundle_name,
+            environment: req.environment,
         };
 
         // Every DP run of the results, with its mode and gaps.
