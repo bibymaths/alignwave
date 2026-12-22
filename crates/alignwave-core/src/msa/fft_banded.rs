@@ -9,7 +9,7 @@
 //!    upstream `encodeSequence`, lines 270–313).
 //! 3. Cross-correlation by FFT ([`fft_diagonal`], upstream
 //!    `fftCrossCorrelation`, lines 338–375) gives the best diagonal.
-//! 4. A band of half-width [`FFT_HALF_WIDTH`] around it ([`fft_band`],
+//! 4. A band of half-width [`fft_half_width`] around it ([`fft_band`],
 //!    upstream `computeBandedAlignment`, lines 1668–1782, band test
 //!    `|j − i − seed_offset| <= bw` at line 1720), widened so that it
 //!    connects `(0, 0)` with `(m, n)`.
@@ -24,10 +24,6 @@
 //!   upstream centres the band on `j − i = k`. [`fft_diagonal`] returns
 //!   `−k`, the diagonal upstream documents (`seed_offset`, "diagonal offset
 //!   (j − i)").
-//! - Half-width. Upstream's MSA call site passes
-//!   `max(50, max(len) / 4)` (lines 1845–1847); the band here uses the default
-//!   half-width 50 of `computeBandedAlignment`, capped at `max(m, n)` as
-//!   upstream caps it (lines 1680–1681).
 //! - Unreachable corner. Upstream falls back to the full DP when the band
 //!   misses `(m, n)` (lines 1745–1747) and runs the full DP for sequences
 //!   over 2000 residues (lines 1686–1690). Here the band is widened
@@ -44,9 +40,21 @@ use crate::{detect_alphabet, Alphabet, SeqRecord};
 use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 
-/// Band half-width in diagonals (upstream `computeBandedAlignment`'s
-/// default `bandwidth = 50`).
+/// Minimum band half-width in diagonals: the `50` of upstream's MSA call
+/// site `max(50, max(len) / 4)` (see [`fft_half_width`]).
 pub const FFT_HALF_WIDTH: i64 = 50;
+
+/// Band half-width of an `m x n` merge (`m`, `n` the two profiles' column
+/// counts, i.e. their consensus lengths):
+/// `min(max(`[`FFT_HALF_WIDTH`]`, max(m, n) / 4), max(m, n))`, integer
+/// division. The inner term is upstream's MSA call site in
+/// `build_profile_fft` (`src/main.cpp` at c56be4d, lines 1845–1847:
+/// `std::max(50, std::max(consA.size(), consB.size()) / 4)`); the cap at
+/// `max(m, n)` is `computeBandedAlignment`'s (lines 1680–1681).
+pub fn fft_half_width(m: usize, n: usize) -> i64 {
+    let mx = m.max(n) as i64;
+    FFT_HALF_WIDTH.max(mx / 4).min(mx)
+}
 
 /// Upstream `encodeSequence` (lines 270–313): Kyte–Doolittle hydrophobicity
 /// for proteins; for DNA and RNA purines `A`, `G` → +1 and pyrimidines `C`,
@@ -140,8 +148,8 @@ pub fn fft_diagonal(a: &[f64], b: &[f64]) -> i64 {
 /// seeded at `diagonal`.
 ///
 /// `diagonal` is clamped to `[−(m − 1), n − 1]` and the half-width is
-/// `min(`[`FFT_HALF_WIDTH`]`, max(m, n))`, as upstream (lines 1680–1681 and
-/// 1692). The band is then widened minimally to hold diagonal 0 (the start
+/// [`fft_half_width`]`(m, n)` = `min(max(50, max(m, n) / 4), max(m, n))`,
+/// as upstream (lines 1845–1847, 1680–1681 and 1692). The band is then widened minimally to hold diagonal 0 (the start
 /// `(0, 0)`) and `n − m` (the end `(m, n)`), so it contains a monotone path
 /// between them; `widened` says whether that changed it.
 pub fn fft_band(m: usize, n: usize, diagonal: i64) -> (i64, i64, bool) {
@@ -151,7 +159,7 @@ pub fn fft_band(m: usize, n: usize, diagonal: i64) -> (i64, i64, bool) {
     } else {
         0
     };
-    let half = FFT_HALF_WIDTH.min(mi.max(ni));
+    let half = fft_half_width(m, n);
     let (lo, hi) = (d - half, d + half);
     let end = ni - mi;
     let (wlo, whi) = (lo.min(0).min(end), hi.max(0).max(end));

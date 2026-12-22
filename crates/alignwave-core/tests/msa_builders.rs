@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use alignwave_core::msa::{
-    best_of, build, build_all, fft_band, fft_diagonal, merge_msas, residue_signal, sp_score,
-    Builder, MergeStep, MsaDp, FFT_HALF_WIDTH, MSA_TILE,
+    best_of, build, build_all, fft_band, fft_diagonal, fft_half_width, merge_msas, residue_signal,
+    sp_score, Builder, MergeStep, MsaDp, FFT_HALF_WIDTH, MSA_TILE,
 };
 use alignwave_core::*;
 
@@ -537,15 +537,26 @@ fn fft_diagonal_finds_the_shift() {
 #[test]
 fn band_is_widened_to_connect_the_corners() {
     assert_eq!(FFT_HALF_WIDTH, 50);
+    // Half-width max(50, max(m, n) / 4) (upstream's MSA call site),
+    // capped at max(m, n).
+    assert_eq!(fft_half_width(200, 200), 50);
+    assert_eq!(fft_half_width(203, 10), 50);
+    assert_eq!(fft_half_width(204, 10), 51);
+    assert_eq!(fft_half_width(100, 400), 100);
+    assert_eq!(fft_half_width(10, 10), 10);
+    assert_eq!(fft_half_width(0, 0), 0);
     // Square, centred: no widening.
     assert_eq!(fft_band(200, 200, 0), (-50, 50, false));
+    assert_eq!(fft_band(400, 400, 0), (-100, 100, false));
     // Diagonal clamped to [-(m-1), n-1] and half-width capped at max(m, n),
     // as upstream does.
     assert_eq!(fft_band(10, 10, 99), (-1, 19, false));
-    // 300 x 30: the end corner is on diagonal -270, far outside -60..40.
-    assert_eq!(fft_band(300, 30, -10), (-270, 40, true));
-    // 20 x 400: diagonal 380 at the end; offset 300 leaves (0,0) out.
-    assert_eq!(fft_band(20, 400, 300), (0, 380, true));
+    // 300 x 30 (half-width 75): the end corner is on diagonal -270, far
+    // outside -85..65.
+    assert_eq!(fft_band(300, 30, -10), (-270, 65, true));
+    // 20 x 400 (half-width 100): diagonal 380 at the end; offset 300
+    // leaves (0,0) out.
+    assert_eq!(fft_band(20, 400, 300), (0, 400, true));
 }
 
 #[test]
@@ -636,9 +647,13 @@ fn banded_run_skips_tiles_and_traceback_never_enters_them() {
         .flat_map(|ti| (0..grid.tiles_c()).map(move |tj| (ti, tj)))
         .filter(|&(ti, tj)| !mask.computed(ti, tj))
         .collect();
+    // Half-width max(50, 700 / 4) = 175 around -20: the two corners
+    // outside the band are skipped.
     assert!(
-        skipped.len() > grid.tile_count() / 2,
-        "the band skips most tiles"
+        skipped.len() > grid.tile_count() / 4,
+        "the band skips the off-diagonal corners: {} of {}",
+        skipped.len(),
+        grid.tile_count()
     );
     assert_eq!(mask.computed_count() + skipped.len(), grid.tile_count());
 
@@ -787,7 +802,7 @@ fn msa_cells(out: &Msa, r0: usize, r1: usize) -> Vec<(i64, i64)> {
 #[test]
 fn fft_band_sign_is_pinned_at_merge_level() {
     // a = P + C, b = C + Q: the shared block C sits on diagonal -150, and a
-    // band of the wrong sign (0..=200 after widening) could not hold it.
+    // band of the wrong sign (0..=262 after widening) could not hold it.
     let mut next = lcg(21);
     let (pp, cc, qq) = (
         random_seq(PROT, 150, &mut next),
@@ -802,7 +817,8 @@ fn fft_band_sign_is_pinned_at_merge_level() {
     );
     assert_eq!(d, -150);
     let (lo, hi, widened) = fft_band(a.len(), b.len(), d);
-    assert_eq!((lo, hi, widened), (-200, 0, true));
+    // 450 x 450: half-width 112 around -150, widened to hold diagonal 0.
+    assert_eq!((lo, hi, widened), (-262, 0, true));
 
     let seqs = vec![rec("a", &a), rec("b", &b)];
     let m = blosum();
