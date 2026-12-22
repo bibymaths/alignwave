@@ -12,24 +12,24 @@ sequence, and the UI thread never runs a DP. Each release ships the page as
 | How | Isolation | Workers | Tiles kept in |
 |---|---|---|---|
 | `alignwave serve` / `alignwave view result.awb` (localhost) | COOP/COEP headers from the CLI | a pool | OPFS (origin private file system) |
-| GitHub Pages (`https://bibymaths.github.io/alignwave/`, once deployed) | `coi-serviceworker.js`, a COOP/COEP service-worker shim, loaded by a relative URL | a pool | OPFS |
+| GitHub Pages (<https://bibymaths.github.io/alignwave/>) | `coi-serviceworker.js`, a COOP/COEP service-worker shim, loaded by a relative URL | a pool | OPFS |
 | the downloaded `.html` opened from disk (`file://`) | none | one | memory |
 
 The worker pool and OPFS need a secure, cross-origin-isolated context,
 which `file://` does not give. A page opened from disk runs in **limited
 mode**: one worker, tiles kept in memory, and a banner pointing to
 `alignwave serve` for large runs. It still aligns, replays and exports
-bundles. The release workflow's last job opens the release page this way
-(Chromium and Firefox) and checks that it aligns `prot1`/`prot2` with the
-release CLI's score.
+bundles. Before anything is published, the release workflow opens the
+release page this way (Chromium and Firefox) and checks that it aligns
+`prot1`/`prot2` with the release CLI's score.
 
 Pages deployment runs only as the last job of a successful `v*` tag release
 (`pages-deploy` in `.github/workflows/release.yml`, after the GitHub release);
 `.github/workflows/pages.yml` only builds the page, on pushes and pull
-requests. The `github-pages` environment must allow `v*` tags for it.
-Until the first release is deployed, whether the shim gives isolation on
-Pages in Chrome, Firefox and Safari is untested. If it does not, the page
-falls back to limited mode rather than failing.
+requests. Whether the shim gives isolation on Pages in Chrome, Firefox and
+Safari was not tested before the 0.1.0 release. Where it does not, the page
+falls back to limited mode rather than failing; the about panel's
+Environment line shows whether it is cross-origin isolated.
 
 ## Using it
 
@@ -91,8 +91,8 @@ npm --prefix web run build            # web/dist/index.html + coi-serviceworker.
 ALIGNWAVE_WEB_DIST=web/dist cargo build --release -p alignwave-cli   # embed it in the CLI
 ```
 
-`web/README.md` covers development, the Playwright tests and the known
-limitations: very wide alignments, bundles of large runs built on request,
-and the memory of the cell-level playback cache with its measurements.
-`docs/worker-protocol.md` describes the messages between the page, the
-orchestrator and the pool.
+[web/README.md](../web/README.md) covers development, the Playwright tests
+and the known limitations: very wide alignments, bundles of large runs
+built on request, and the memory of the cell-level playback cache with its
+measurements. [worker-protocol.md](worker-protocol.md) describes the
+messages between the page, the orchestrator and the pool.

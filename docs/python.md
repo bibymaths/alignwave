@@ -5,7 +5,7 @@ wheels: one wheel per platform for every CPython ≥ 3.9. NumPy ≥ 2.0 is the
 only dependency.
 
 ```sh
-pip install alignwave          # once it is on PyPI (see the README's install section)
+pip install alignwave
 ```
 
 ## Quick start
