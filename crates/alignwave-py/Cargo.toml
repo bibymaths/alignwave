@@ -1,0 +1,40 @@
+[package]
+name = "alignwave-py"
+description = "Python bindings for alignwave"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+# Embeds web/dist/index.html (or a stub) as every bundle's viewer.html and
+# the git hash for the manifest, through alignwave-buildinfo as the CLI does.
+build = "build.rs"
+# Not on crates.io: the Python package ships as wheels on PyPI, the wasm
+# module only inside the web app page.
+publish = false
+
+[lib]
+# `_alignwave`, the Python extension module's own name (maturin
+# `module-name = "alignwave._alignwave"`); `alignwave` would collide with the
+# CLI binary's output files (cargo warns, e.g. alignwave.pdb on Windows).
+name = "_alignwave"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# maturin enables pyo3/extension-module via pyproject.toml; kept off so
+# `cargo test --workspace` can link.
+default = []
+
+[build-dependencies]
+alignwave-buildinfo = { path = "../alignwave-buildinfo" }
+
+[dependencies]
+alignwave-core = { path = "../alignwave-core" }
+# 0.30: Python 3.14 support; abi3-py39 keeps one wheel per platform for
+# CPython 3.9 and later.
+pyo3 = { version = "0.30.1", features = ["abi3-py39"] }
+numpy = "0.30.0"
+# gzip FASTA, read from the same bytes that are hashed into the manifest
+# (as the CLI does).
+flate2 = "1"

@@ -1,0 +1,87 @@
+[package]
+name = "alignwave-core"
+description = "Pairwise and multiple sequence alignment: SIMD kernels, tiled DP engine, IO and bundles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["std", "native"]
+std = []
+native = ["dep:rayon"]
+wasm = []
+testing = []
+# Optional second seed index (awry: AVX2/NEON, native only).
+awry = ["dep:awry", "dep:tempfile"]
+
+[dependencies]
+rayon = { version = "1", optional = true }
+flate2 = "1"
+# Seed index for anchoring (all targets, wasm32 included); see
+# docs/fmindex-choice.md.
+fm-index = "0.3.1"
+rustfft = { version = "6", default-features = false }
+# write_pair_stats_json relies on serde_json's default sorted (BTreeMap) key
+# order: do not enable its `preserve_order` feature.
+serde_json = "1"
+# Plots (src/plots): charton draws the charts as SVG (no charton features:
+# its pdf/png backends read system fonts); usvg + svg2pdf turn SVG into PDF
+# and resvg into PNG, all with the embedded font in assets/fonts. All three
+# are pure Rust and build for wasm32.
+charton = { version = "0.10.0", default-features = false }
+svg2pdf = { version = "0.13.0", default-features = false, features = ["text", "image"] }
+resvg = { version = "0.45.1", default-features = false, features = ["text", "raster-images"] }
+# Result bundles (src/bundle): zip with pure-Rust deflate only (flate2's
+# default miniz_oxide backend; no zlib, bzip2, zstd or aes C code), so the
+# in-memory writer and reader build for wasm32. No `time` feature: entries
+# carry the zip epoch, so a bundle's bytes do not depend on the clock.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+serde = { version = "1", features = ["derive"] }
+# sha256 of every input file in the manifest.
+sha2 = "0.10"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+awry = { version = "0.3.1", optional = true }
+tempfile = { version = "3", optional = true }
+
+[dev-dependencies]
+# default-features = false so that a wasm32 test build with
+# --no-default-features does not pull `native` (rayon) back in.
+alignwave-core = { path = ".", default-features = false, features = ["testing"] }
+
+# Native-only test and bench dependencies (criterion 0.5: 0.8 needs a C
+# cross compiler for `alloca`, which breaks the aarch64 check). On wasm32 only
+# `tests/kernel_simd.rs` is built, under wasm-bindgen-test.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tempfile = "3"
+# Golden-file snapshots in tests/formats.rs (committed under tests/snapshots).
+insta = "1"
+# 1-thread pools in tests/msa_tree.rs (thread-count independence).
+rayon = "1"
+bio = "2"
+# Well-formedness checks of plot SVGs and decoding their embedded PNGs in
+# tests/plots.rs (both already in the tree through usvg / image).
+roxmltree = "0.20"
+base64 = "0.22"
+proptest = "1"
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+# Reference index in benches/fm.rs only (docs/fmindex-choice.md); not used by
+# the library.
+sview-fmindex = "=0.1.2"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[[bench]]
+name = "kernels"
+harness = false
+
+# Seed index comparison for docs/fmindex-choice.md (native only: awry does
+# not build for wasm32).
+[[bench]]
+name = "fm"
+harness = false
+required-features = ["awry"]

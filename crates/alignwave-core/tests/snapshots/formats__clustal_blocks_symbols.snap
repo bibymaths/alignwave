@@ -1,0 +1,20 @@
+---
+source: crates/alignwave-core/tests/formats.rs
+expression: text
+---
+CLUSTAL multiple sequence alignment by alignwave
+
+seq1             MKV-LAAG
+seq2             MKVILAAG
+seq3             MRV-LSAG
+                 *:* *:**
+
+seq1             IVALLLAA
+seq2             LVALL-AA
+seq3             IVGLLLAA
+                 :*.** **
+
+seq1             GCSA
+seq2             GCTA
+seq3             G-SA
+                 * :*

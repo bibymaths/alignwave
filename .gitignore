@@ -22,3 +22,22 @@ rustc-ice-*.txt
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# alignwave
+web/node_modules
+web/dist
+*.awb
+.venv
+.superpowers/
+!crates/alignwave-wasm/tests/data/*.awb
+# The release page and hash copied into the buildinfo package (release jobs)
+crates/alignwave-buildinfo/bundled/
+# Output of scripts/build-wasm.sh
+web/src/wasm/
+web/test-results
+web/playwright-report
+
+# Python bindings (maturin develop output)
+__pycache__/
+crates/alignwave-py/python/alignwave/*.so
+crates/alignwave-py/python/alignwave/*.pyd

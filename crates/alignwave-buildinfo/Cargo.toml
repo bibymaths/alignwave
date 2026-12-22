@@ -1,0 +1,19 @@
+[package]
+name = "alignwave-buildinfo"
+description = "Build-script helper of alignwave: embeds the web app page and the git hash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+# Published to crates.io with alignwave-core and alignwave-cli (before the
+# CLI): `cargo publish` needs every path dependency, build-dependencies
+# included, to be on crates.io. No dependencies of its own.
+# `bundled/` holds the web app page and git hash that the release jobs copy
+# here before packaging (never committed: .gitignore), so builds from
+# crates.io and from the Python sdist embed the real page. Under 10 MB with
+# the page (about 3 MB, less compressed).
+include = ["Cargo.toml", "LICENSE", "src/**", "bundled/index.html", "bundled/git-hash"]
+
+[dependencies]

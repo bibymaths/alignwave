@@ -1,0 +1,258 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+# Least privilege: no job here writes to the repository.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # The workspace rust-version (Cargo.toml). `cargo +1.90` overrides
+  # rust-toolchain.toml (channel stable). 1.90 is the lowest that builds:
+  # charton 0.10 uses const f64::round (stable in 1.90) and the bio
+  # dev-dependency's ordered-float 5.5 declares rust-version 1.90.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo +1.90 check --workspace --all-targets
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-15 is arm64: `cargo test` there runs the NEON kernel tests
+        # (tests/kernel_simd.rs runs every kernel the machine has).
+        os: [ubuntu-latest, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --workspace
+      # The release-only tests, ignored in debug builds: the plot test
+      # (10 000 x 10 000 DP heatmap render time) and the full prot1-4 gap
+      # search grid (msa_driver).
+      - name: release-only tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --release -p alignwave-core --test plots --test msa_driver
+
+  # The Python bindings (crates/alignwave-py, abi3-py39): maturin develop
+  # (debug) into a venv, then pytest, on the oldest supported and the latest
+  # stable Python, plus one macOS (arm64) leg. The ubuntu 3.9 leg also checks
+  # that the wheel is tagged cp39-abi3 (one wheel for every CPython >= 3.9).
+  python:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.9" }
+          - { os: ubuntu-latest, python: "3.14" }
+          - { os: macos-15, python: "3.14" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # uv-managed CPython (python-build-standalone), not setup-python: the
+      # runner images drop old versions (setup-python has no 3.9 for the
+      # ubuntu-latest image, Ubuntu 26.04).
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - name: venv with maturin, numpy and pytest
+        run: |
+          uv python install ${{ matrix.python }}
+          uv venv -p ${{ matrix.python }} .venv
+          uv pip install -p .venv "maturin>=1.5,<2" numpy pytest
+          .venv/bin/python --version
+      - name: maturin develop
+        run: |
+          . .venv/bin/activate
+          maturin develop --uv -m crates/alignwave-py/Cargo.toml
+      - name: pytest
+        run: .venv/bin/python -m pytest -v crates/alignwave-py/tests
+      - name: wheel tag is cp39-abi3
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.9'
+        run: |
+          . .venv/bin/activate
+          maturin build -m crates/alignwave-py/Cargo.toml -o "$RUNNER_TEMP/wheels"
+          ls "$RUNNER_TEMP/wheels"
+          ls "$RUNNER_TEMP/wheels" | grep -q -- '-cp39-abi3-'
+
+  wasm:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C target-feature=+simd128"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # Build the wasm crate alone: adding -p alignwave-core would unify its
+      # default (native) features and hide native-only dependencies.
+      - run: cargo build -p alignwave-wasm --target wasm32-unknown-unknown
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+      - name: wasm-bindgen-cli and binaryen (sha256-checked)
+        uses: ./.github/actions/wasm-tools
+      # The simd128 kernel equivalence tests and the plot and bundle smoke
+      # tests, under wasm-bindgen-test in Node. Core alone without `native`, so rayon is
+      # not pulled in.
+      - name: simd128 kernel, plot and bundle tests
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: >
+          cargo test -p alignwave-core --target wasm32-unknown-unknown
+          --no-default-features --features std,wasm --test kernel_simd
+          --test plots_wasm --test bundle_wasm
+      # The JS-visible bindings (tile jobs against the native fixtures, the
+      # stepwise MSA against run_msa, bundles, plots) in Node; stands in for
+      # `wasm-pack test --node`. Task 19's Playwright covers headless Chrome.
+      - name: alignwave-wasm bindings tests
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+        run: cargo test -p alignwave-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32)
+        run: cargo clippy -p alignwave-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: build the browser module
+        run: |
+          wasm-opt --version
+          scripts/build-wasm.sh "$RUNNER_TEMP/wasm-out"
+      - name: module size
+        run: |
+          f="$RUNNER_TEMP/wasm-out/alignwave_wasm_bg.wasm"
+          raw=$(wc -c <"$f"); gz=$(gzip -9 -c "$f" | wc -c)
+          echo "alignwave_wasm_bg.wasm: $raw bytes, $gz gzipped"
+          echo "alignwave_wasm_bg.wasm: $raw bytes raw, $gz bytes gzip -9" >> "$GITHUB_STEP_SUMMARY"
+
+  # The browser app end to end (web/tests, Playwright) in Chromium, Firefox
+  # and WebKit: the wasm module, the single-file build, the CLI embedding
+  # it (`alignwave serve` is Playwright's web server), then the tests.
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: wasm-bindgen-cli and binaryen (sha256-checked)
+        uses: ./.github/actions/wasm-tools
+      - name: build the browser module
+        run: scripts/build-wasm.sh
+      - name: build the web app
+        working-directory: web
+        run: |
+          npm ci
+          npm run check
+          npm run build
+          ls -l dist
+      - name: build the CLI with the web app embedded
+        env:
+          ALIGNWAVE_WEB_DIST: web/dist
+        run: |
+          cargo build --release -p alignwave-cli
+          # the native reference of the 20 kb x 20 kb playback test
+          cargo build --release -p alignwave-core --example tile_cells
+      - name: install the browsers
+        working-directory: web
+        run: npx playwright install --with-deps chromium firefox webkit
+      - name: Playwright (Chromium, Firefox, WebKit)
+        working-directory: web
+        env:
+          ALIGNWAVE_E2E_WEBKIT: "1"
+        run: npm run test:e2e
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: |
+            web/playwright-report
+            web/test-results
+          retention-days: 7
+
+  # The playback zoom tests (settle, tile sizes 1 and 4, resize) 20 times on WebKit, no retries (a flake on
+  # WebKit shows here as a failure). Opt-in: runs only for a pushed head
+  # commit whose message contains [e2e-stress].
+  e2e-stress:
+    if: contains(github.event.head_commit.message, '[e2e-stress]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: wasm-bindgen-cli and binaryen (sha256-checked)
+        uses: ./.github/actions/wasm-tools
+      - name: build the browser module
+        run: scripts/build-wasm.sh
+      - name: build the web app
+        working-directory: web
+        run: |
+          npm ci
+          npm run check
+          npm run build
+          ls -l dist
+      - name: build the CLI with the web app embedded
+        env:
+          ALIGNWAVE_WEB_DIST: web/dist
+        run: |
+          cargo build --release -p alignwave-cli
+      - name: install WebKit
+        working-directory: web
+        run: npx playwright install --with-deps webkit
+      - name: Playwright (WebKit, playback zoom tests x 20, no retries)
+        working-directory: web
+        env:
+          ALIGNWAVE_E2E_WEBKIT: "1"
+        run: >-
+          npx playwright test --project=webkit --repeat-each=20 --retries=0
+          -g "recompute requests stop once the view settles|playback at tile size|a resize keeps the zoom"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: playwright-report-stress
+          path: |
+            web/playwright-report
+            web/test-results
+          retention-days: 7

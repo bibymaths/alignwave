@@ -1,0 +1,45 @@
+name: wasm tools
+description: >
+  wasm-bindgen-cli at the Cargo.lock version (built with cargo install) and
+  binaryen's wasm-opt from its GitHub release, checked against a pinned
+  sha256. Used by ci (wasm, e2e, e2e-stress), pages and release, so the
+  versions and the checksum live in one place. Needs a checked-out
+  repository and a Rust toolchain. x86_64 Linux runners only.
+
+inputs:
+  binaryen-version:
+    description: binaryen release tag
+    default: version_123
+  binaryen-sha256:
+    description: sha256 of binaryen-<version>-x86_64-linux.tar.gz
+    # Of the version_123 asset; equal to the release's own .sha256 file.
+    default: e959f2170af4c20c552e9de3a0253704d6a9d2766e8fdb88e4d6ac4bae9388fe
+
+runs:
+  using: composite
+  steps:
+    - name: Install wasm-bindgen-cli (Cargo.lock version)
+      shell: bash
+      env:
+        RUSTFLAGS: "" # host build: no wasm target features
+      run: |
+        v=$(cargo metadata --format-version 1 --locked \
+          | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version' | sort -u)
+        if [ "$(printf '%s\n' "$v" | wc -l)" -ne 1 ] || [ -z "$v" ]; then
+          echo "expected exactly one wasm-bindgen version in Cargo.lock, got: $v" >&2
+          exit 1
+        fi
+        cargo install wasm-bindgen-cli --version "$v" --locked
+    - name: Install binaryen (wasm-opt), sha256-checked
+      shell: bash
+      env:
+        V: ${{ inputs.binaryen-version }}
+        SHA: ${{ inputs.binaryen-sha256 }}
+      run: |
+        f="$RUNNER_TEMP/binaryen.tar.gz"
+        curl -sSfL -o "$f" \
+          "https://github.com/WebAssembly/binaryen/releases/download/$V/binaryen-$V-x86_64-linux.tar.gz"
+        echo "$SHA  $f" | sha256sum -c -
+        tar -xzf "$f" -C "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/binaryen-$V/bin" >> "$GITHUB_PATH"
+        "$RUNNER_TEMP/binaryen-$V/bin/wasm-opt" --version

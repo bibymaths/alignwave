@@ -1,0 +1,10 @@
+---
+source: crates/alignwave-core/tests/formats.rs
+expression: "s(&|w| write_fasta_aln(&msa3(), w, 0))"
+---
+>seq1
+MKV-LAAGIVALLLAAGCSA
+>seq2
+MKVILAAGLVALL-AAGCTA
+>seq3
+MRV-LSAGIVGLLLAAG-SA

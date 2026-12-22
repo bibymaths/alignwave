@@ -1,0 +1,36 @@
+---
+source: crates/alignwave-core/tests/formats.rs
+expression: json
+---
+{
+  "gaps": {
+    "extend": -1.0,
+    "open": -5.0
+  },
+  "kernel": "scalar",
+  "mode": "global",
+  "path": {
+    "columns": 11,
+    "end": [
+      10,
+      7
+    ],
+    "start": [
+      0,
+      0
+    ]
+  },
+  "run_id": "pair-global-alpha-beta",
+  "score": 14.0,
+  "score_scale": 4,
+  "stats": {
+    "gap_opens": 3,
+    "gaps": 5,
+    "identities": 5,
+    "identity_pct": 45.45454545454545,
+    "length": 11,
+    "similarities": 5,
+    "similarity_pct": 45.45454545454545
+  },
+  "warnings": []
+}

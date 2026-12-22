@@ -1,0 +1,12 @@
+---
+source: crates/alignwave-core/tests/formats.rs
+expression: "s(&|w| write_pair_plain(&r, (\"alpha\", \"beta\"), w, 5))"
+---
+>alpha
+HEAGA
+WGHE-
+E
+>beta
+---PA
+W-HEA
+E
