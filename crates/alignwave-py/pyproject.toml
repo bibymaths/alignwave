@@ -13,7 +13,8 @@ classifiers = [
     "Programming Language :: Python :: Implementation :: CPython",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
-dependencies = ["numpy>=1.21"]
+# Tested with numpy 2.0.2 (Python 3.9) and 2.5.x (3.14); 1.x is not tested.
+dependencies = ["numpy>=2.0"]
 dynamic = ["version"]
 
 [project.optional-dependencies]

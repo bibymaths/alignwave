@@ -37,5 +37,5 @@ web/playwright-report
 
 # Python bindings (maturin develop output)
 __pycache__/
-*.so
-*.pyd
+crates/alignwave-py/python/alignwave/*.so
+crates/alignwave-py/python/alignwave/*.pyd

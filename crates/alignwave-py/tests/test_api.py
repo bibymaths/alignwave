@@ -132,10 +132,48 @@ def test_matrix_and_gap_validation():
 
 
 def test_input_changes_are_warnings():
-    r = aw.align("acgt-acgt", "ACGTACGT")
+    with pytest.warns(aw.AlignwaveWarning) as caught:
+        r = aw.align("acgt-acgt", "ACGTACGT")
     codes = {w["code"] for w in r.warnings}
     assert {"lowercase", "gap_in_input"} <= codes
     assert all(set(w) >= {"code", "message"} for w in r.warnings)
+    # The same changes are emitted as Python warnings, as read_fasta does.
+    emitted = " ".join(str(w.message) for w in caught)
+    assert "lowercase" in emitted and "gap_in_input" in emitted
+
+
+def test_msa_strings_emit_warnings_and_rename_duplicates():
+    seqs = [aw.Record("x", "ACGTACGTTAGC"), aw.Record("x", "acgtccgttagc"), "ACGTACGTAGC"]
+    with pytest.warns(aw.AlignwaveWarning) as caught:
+        m = aw.msa(seqs, builders=["progressive"], gap_open=-5, gap_extend=-1, refine_rounds=0)
+    assert m.ids == ["x", "x_2", "seq3"]
+    codes = {w["code"] for w in m.warnings}
+    assert {"duplicate_id", "lowercase"} <= codes
+    emitted = " ".join(str(w.message) for w in caught)
+    assert "duplicate_id" in emitted
+
+
+def test_align_keeps_ids_as_the_cli_does():
+    # Each align argument is its own input, as two CLI files are: no rename.
+    r = aw.align(aw.Record("x", "ACGT"), aw.Record("x", "ACGA"))
+    assert (r.id_a, r.id_b) == ("x", "x")
+    assert r.run_id == "pair-global-x-x"
+    assert not any(w["code"] == "duplicate_id" for w in r.warnings)
+
+
+def test_command_is_python_source(tmp_path):
+    r = aw.align(aw.Record("it's", "ACGT"), "ACGA")
+    p = tmp_path / "c.awb"
+    aw.write_bundle(r, p)
+    cmd = aw.read_bundle(p).manifest["command"]
+    assert cmd.startswith("alignwave.align(\"it's\", 'b', mode='global', ")
+    assert "gap_open=-5.0" in cmd and "playback=False" in cmd
+    m = aw.msa(["ACGTAC", "ACGTTC"], builders=["progressive"], refine_rounds=0)
+    aw.write_bundle(m, p)
+    cmd = aw.read_bundle(p).manifest["command"]
+    assert cmd.startswith("alignwave.msa(<2 sequences>, alphabet='dna', ")
+    assert "gap_open=None" in cmd and "ref_gaps=None" in cmd
+    assert "builders=['progressive']" in cmd and "seed=42" in cmd
 
 
 def test_gil_released_threads_run_concurrently():
@@ -163,28 +201,6 @@ def test_gil_is_released_during_compute():
     t.join()
     # With the GIL held for the whole call this loop would barely run.
     assert spins > 1000
-
-
-def test_keyboard_interrupt_stops_a_long_call():
-    import _thread
-    import threading
-    import time
-
-    # Size the call to take about 30 s on this build (debug or release),
-    # in linear space (global, no playback: Hirschberg).
-    t0 = time.monotonic()
-    aw.align("ACGT" * 250, "TGCA" * 250)
-    per_cell = max(time.monotonic() - t0, 1e-4) / 1e6
-    side = min(int((30.0 / per_cell) ** 0.5), 400_000)
-    a, b = "ACGT" * (side // 4), "TGCA" * (side // 4)
-    timer = threading.Timer(0.5, _thread.interrupt_main)
-    t0 = time.monotonic()
-    timer.start()
-    with pytest.raises(KeyboardInterrupt):
-        aw.align(a, b)
-    assert time.monotonic() - t0 < 5.0
-    # The module still works afterwards.
-    assert aw.align("ACGT", "ACGT").score > 0
 
 
 # ---------------------------------------------------------------- fasta
@@ -303,3 +319,30 @@ def test_plots_writes_charton_figures(tmp_path):
     assert all(Path(w).is_file() for w in written)
     png = aw.plots(r, tmp_path / "png", formats=("svg",), png=True)
     assert {os.path.splitext(w)[1] for w in png} == {".svg", ".png"}
+
+
+# ---------------------------------------------------------------- interrupt
+# Last in the file: an interrupted worker unwinds at its next progress event.
+
+
+def test_keyboard_interrupt_stops_a_long_call():
+    import _thread
+    import threading
+    import time
+
+    # Size the call to take about 6 s on this build (debug or release), in
+    # linear space (global, no playback: Hirschberg); interrupt it after
+    # 0.3 s and require control back well before it would have finished.
+    t0 = time.monotonic()
+    aw.align("ACGT" * 250, "TGCA" * 250)
+    per_cell = max(time.monotonic() - t0, 1e-4) / 1e6
+    side = min(int((6.0 / per_cell) ** 0.5), 400_000)
+    a, b = "ACGT" * (side // 4), "TGCA" * (side // 4)
+    timer = threading.Timer(0.3, _thread.interrupt_main)
+    t0 = time.monotonic()
+    timer.start()
+    with pytest.raises(KeyboardInterrupt):
+        aw.align(a, b)
+    assert time.monotonic() - t0 < 2.5
+    # The module still works afterwards.
+    assert aw.align("ACGT", "ACGT").score > 0

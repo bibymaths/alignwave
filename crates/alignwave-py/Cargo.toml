@@ -8,7 +8,7 @@ repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 # Embeds web/dist/index.html (or a stub) as every bundle's viewer.html and
-# the git hash for the manifest, as the CLI's build script does.
+# the git hash for the manifest, through alignwave-buildinfo as the CLI does.
 build = "build.rs"
 
 [lib]
@@ -19,6 +19,9 @@ crate-type = ["cdylib", "rlib"]
 # maturin enables pyo3/extension-module via pyproject.toml; kept off so
 # `cargo test --workspace` can link.
 default = []
+
+[build-dependencies]
+alignwave-buildinfo = { path = "../alignwave-buildinfo" }
 
 [dependencies]
 alignwave-core = { path = "../alignwave-core" }

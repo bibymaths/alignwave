@@ -196,9 +196,27 @@ pub struct Inputs {
     pub warnings: Vec<Warning>,
 }
 
+/// How ids are made unique, as the CLI does for the same inputs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ids {
+    /// `align`: each argument stands for its own input file, and the CLI
+    /// renames only within a file, so ids are left as they are.
+    AsGiven,
+    /// `msa`: unique within the synthetic file (as within any FASTA file),
+    /// then over all records (the CLI's `msa` does both).
+    Unique,
+}
+
 /// Turn `items` into [`Inputs`] (see the module docs). `default_id(k)` is
-/// the id of the k-th item when it is a plain string.
-pub fn gather(items: Vec<SeqIn>, default_id: impl Fn(usize) -> String) -> PyResult<Inputs> {
+/// the id of the k-th item when it is a plain string. Warnings about the
+/// synthetic input and id renames are also emitted as
+/// [`AlignwaveWarning`]s (those of files were emitted by [`read_fasta`]).
+pub fn gather(
+    py: Python<'_>,
+    items: Vec<SeqIn>,
+    default_id: impl Fn(usize) -> String,
+    ids: Ids,
+) -> PyResult<Inputs> {
     // Synthetic FASTA of the strings and Python-made records.
     let mut text = String::new();
     let mut synthetic = 0usize;
@@ -270,12 +288,17 @@ pub fn gather(items: Vec<SeqIn>, default_id: impl Fn(usize) -> String) -> PyResu
                 recs.len()
             )));
         }
+        let (mut recs, mut ws) = (recs, ws);
+        if ids == Ids::Unique {
+            make_ids_unique(&mut recs, &mut ws);
+        }
+        emit(py, &ws)?;
         parsed = recs;
         warnings.extend(ws);
         files[at].1 = text.into_bytes();
     }
     let mut parsed: Vec<Option<SeqRecord>> = parsed.into_iter().map(Some).collect();
-    let records = slots
+    let mut records: Vec<SeqRecord> = slots
         .into_iter()
         .map(|s| match s {
             Ok(r) => r,
@@ -284,19 +307,18 @@ pub fn gather(items: Vec<SeqIn>, default_id: impl Fn(usize) -> String) -> PyResu
                 .expect("each synthetic record is used once"),
         })
         .collect();
+    if ids == Ids::Unique {
+        // Records of different files may still clash.
+        let mut ws = Vec::new();
+        make_ids_unique(&mut records, &mut ws);
+        emit(py, &ws)?;
+        warnings.extend(ws);
+    }
     Ok(Inputs {
         records,
         files,
         warnings,
     })
-}
-
-impl Inputs {
-    /// Make ids unique over all records (records of different files may
-    /// clash), as the CLI's `msa` does.
-    pub fn unique_ids(&mut self) {
-        make_ids_unique(&mut self.records, &mut self.warnings);
-    }
 }
 
 pub fn parse_alphabet(s: Option<&str>, seqs: &[&SeqRecord]) -> PyResult<Alphabet> {

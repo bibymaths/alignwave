@@ -124,3 +124,40 @@ pub fn utc_now(py: Python<'_>) -> PyResult<String> {
 pub fn ms_since(t: std::time::Instant) -> u64 {
     t.elapsed().as_millis() as u64
 }
+
+/// `value` as a Python object, for [`call_text`].
+pub fn obj<'py, T>(py: Python<'py>, value: T) -> PyResult<Bound<'py, PyAny>>
+where
+    T: IntoPyObject<'py>,
+    T::Error: Into<PyErr>,
+{
+    use pyo3::BoundObject;
+    Ok(value
+        .into_pyobject(py)
+        .map_err(Into::into)?
+        .into_bound()
+        .into_any())
+}
+
+/// A call as Python source, for the manifest's `command`:
+/// `name(<lead>, repr(arg), ..., key=repr(value), ...)` with Python's own
+/// `repr`, so strings, floats, `None`, tuples and lists read as Python
+/// literals. `lead` (when not empty) goes first verbatim.
+pub fn call_text(
+    name: &str,
+    lead: &str,
+    args: &[Bound<'_, PyAny>],
+    kwargs: &[(&str, Bound<'_, PyAny>)],
+) -> PyResult<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if !lead.is_empty() {
+        parts.push(lead.to_string());
+    }
+    for a in args {
+        parts.push(a.repr()?.to_string());
+    }
+    for (k, v) in kwargs {
+        parts.push(format!("{k}={}", v.repr()?));
+    }
+    Ok(format!("{name}({})", parts.join(", ")))
+}

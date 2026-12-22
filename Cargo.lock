@@ -27,9 +27,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "alignwave-buildinfo"
+version = "0.1.0"
+
+[[package]]
 name = "alignwave-cli"
 version = "0.1.0"
 dependencies = [
+ "alignwave-buildinfo",
  "alignwave-core",
  "anstream",
  "assert_cmd",
@@ -79,6 +84,7 @@ dependencies = [
 name = "alignwave-py"
 version = "0.1.0"
 dependencies = [
+ "alignwave-buildinfo",
  "alignwave-core",
  "flate2",
  "numpy",

@@ -206,13 +206,17 @@ kernel ran, i.e. `kernel` is not `scalar`). The CLI (and Python) write
 Environment line shows them.
 
 Python bundles (`alignwave.write_bundle`): `command` is the call with its
-resolved options, e.g. `alignwave.align("a", "b", mode="global",
-matrix="EDNAFULL", ...)` or `alignwave.msa(<4 sequences>, ...)`; `timings_ms`
+resolved options as Python source (values in Python's `repr`), e.g.
+`alignwave.align('a', 'b', mode='global', matrix='EDNAFULL', gap_open=-5.0,
+...)` or `alignwave.msa(<4 sequences>, alphabet='dna', ..., gap_open=None,
+...)` (the sequences are not repeated there); `timings_ms`
 has `align` or `msa`. `inputs` lists the FASTA files the records were read
 from (`alignwave.read_fasta`, bytes as read), and, when plain strings or
 records made in Python were passed, one synthetic `python_input.fasta`
 holding them as given (ids `a`/`b` for `align`, `seq1`, `seq2`, ... for
-`msa` unless a `Record` names them). Both go through the same FASTA parser
+`msa` unless a `Record` names them). Ids are renamed as the CLI would:
+`msa` makes them unique (`duplicate_id` warning), `align` leaves them as
+given (each argument is its own input, like two CLI files). Both go through the same FASTA parser
 as files, so every change to them is a warning.
 
 `options`, pairwise: `kind` `"pairwise"`, `a`, `b` (ids), `modes`, `matrix`,

@@ -12,9 +12,9 @@ use numpy::{IntoPyArray, PyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use crate::input::{gather, load_matrix, parse_alphabet, warnings_list, Inputs, SeqIn};
+use crate::input::{gather, load_matrix, parse_alphabet, warnings_list, Ids, Inputs, SeqIn};
 use crate::pair::parse_kernel;
-use crate::run::{ms_since, py_err, run, value_err};
+use crate::run::{call_text, ms_since, obj, py_err, run, value_err};
 use crate::store::Kept;
 
 fn parse_builder(s: &str) -> PyResult<Builder> {
@@ -237,8 +237,7 @@ pub fn msa(
     for (k, obj) in seqs.try_iter()?.enumerate() {
         items.push(SeqIn::extract(&obj?, &format!("seqs[{k}]"))?);
     }
-    let mut inputs = gather(items, |k| format!("seq{}", k + 1))?;
-    inputs.unique_ids();
+    let inputs = gather(py, items, |k| format!("seq{}", k + 1), Ids::Unique)?;
     let refs: Vec<&SeqRecord> = inputs.records.iter().collect();
     let alpha = parse_alphabet(alphabet.as_deref(), &refs)?;
     let mut opts = MsaOptions::new(alpha).map_err(py_err)?;
@@ -276,25 +275,35 @@ pub fn msa(
     opts.kernel = parse_kernel(kernel)?;
     opts.playback = playback;
 
-    let command = format!(
-        "alignwave.msa(<{} sequences>, alphabet={:?}, matrix={:?}, gap_open={:?}, \
-         gap_extend={:?}, ref_gaps={:?}, tree={:?}, builders={:?}, refine_rounds={}, \
-         refine_iters={}, seed={}, tile={}, kernel={:?}, playback={})",
-        inputs.records.len(),
-        format!("{alpha:?}").to_ascii_lowercase(),
-        opts.matrix.name,
-        gap_open,
-        gap_extend,
-        ref_gaps,
-        tree.to_ascii_lowercase(),
-        opts.builders.iter().map(|b| b.name()).collect::<Vec<_>>(),
-        refine_rounds,
-        refine_iters,
-        opts.seed,
-        tile,
-        opts.kernel.name(),
-        if playback { "True" } else { "False" },
-    );
+    let command = call_text(
+        "alignwave.msa",
+        &format!("<{} sequences>", inputs.records.len()),
+        &[],
+        &[
+            (
+                "alphabet",
+                obj(py, format!("{alpha:?}").to_ascii_lowercase())?,
+            ),
+            ("matrix", obj(py, &opts.matrix.name)?),
+            ("gap_open", obj(py, gap_open)?),
+            ("gap_extend", obj(py, gap_extend)?),
+            ("ref_gaps", obj(py, ref_gaps)?),
+            ("tree", obj(py, tree.to_ascii_lowercase())?),
+            (
+                "builders",
+                obj(
+                    py,
+                    opts.builders.iter().map(|b| b.name()).collect::<Vec<_>>(),
+                )?,
+            ),
+            ("refine_rounds", obj(py, refine_rounds)?),
+            ("refine_iters", obj(py, refine_iters)?),
+            ("seed", obj(py, opts.seed)?),
+            ("tile", obj(py, tile)?),
+            ("kernel", obj(py, opts.kernel.name())?),
+            ("playback", obj(py, playback)?),
+        ],
+    )?;
 
     let kept = Kept::default();
     let (seqs2, opts2, k2) = (inputs.records.clone(), opts.clone(), kept.clone());

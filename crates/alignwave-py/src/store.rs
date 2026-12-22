@@ -43,7 +43,12 @@ pub struct Kept(Arc<Mutex<Runs>>);
 type Runs = Vec<(String, Arc<MemStore>)>;
 
 impl Kept {
-    /// A new store for run `id` (replacing an earlier one of that id).
+    /// A new store for run `id` (replacing an earlier one of that id, as
+    /// the CLI's `RunStores::insert` keeps the last). Core never requests
+    /// one id twice: pairwise runs and windows have distinct ids, and in an
+    /// MSA only the builders' merges (`<builder>-m<k>`) ask for stores (gap
+    /// search and refinement do not); for dna1-4 the Python bundle has the
+    /// same files as the CLI's.
     pub fn store_for(&self, id: &str) -> Shared {
         let s = Arc::new(MemStore::new());
         let mut v = self.0.lock().unwrap_or_else(|p| p.into_inner());

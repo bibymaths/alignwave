@@ -13,6 +13,9 @@ build = "build.rs"
 name = "alignwave"
 path = "src/main.rs"
 
+[build-dependencies]
+alignwave-buildinfo = { path = "../alignwave-buildinfo" }
+
 [dependencies]
 alignwave-core = { path = "../alignwave-core" }
 clap = { version = "4.5", features = ["derive"] }

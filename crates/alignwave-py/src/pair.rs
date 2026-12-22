@@ -16,8 +16,8 @@ use numpy::{IntoPyArray, PyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use crate::input::{gather, load_matrix, parse_alphabet, warnings_list, Inputs, SeqIn};
-use crate::run::{ms_since, py_err, run, value_err};
+use crate::input::{gather, load_matrix, parse_alphabet, warnings_list, Ids, Inputs, SeqIn};
+use crate::run::{call_text, ms_since, obj, py_err, run, value_err};
 use crate::store::Kept;
 
 /// Largest `(m + 1) * (n + 1)` that [`PyPairwiseResult::dp`] returns whole.
@@ -518,7 +518,12 @@ pub fn align(
 ) -> PyResult<PyPairwiseResult> {
     let mode_k = parse_mode(mode)?;
     let items = vec![SeqIn::extract(a, "a")?, SeqIn::extract(b, "b")?];
-    let inputs = gather(items, |k| if k == 0 { "a".into() } else { "b".into() })?;
+    let inputs = gather(
+        py,
+        items,
+        |k| if k == 0 { "a".into() } else { "b".into() },
+        Ids::AsGiven,
+    )?;
     let (ra, rb) = (inputs.records[0].clone(), inputs.records[1].clone());
     let alpha = parse_alphabet(alphabet.as_deref(), &[&ra, &rb])?;
     let subst = match (r#match, mismatch, &matrix) {
@@ -549,22 +554,26 @@ pub fn align(
     opts.anchoring = parse_anchoring(anchoring)?;
     opts.local_hits = local_hits;
 
-    let command = format!(
-        "alignwave.align({:?}, {:?}, mode={:?}, matrix={:?}, gap_open={}, gap_extend={}, \
-         alphabet={:?}, playback={}, tile={}, kernel={:?}, anchoring={:?}, local_hits={})",
-        ra.id,
-        rb.id,
-        mode_k.name(),
-        opts.matrix.name,
-        from_units(opts.gaps.open as i64),
-        from_units(opts.gaps.extend as i64),
-        format!("{alpha:?}").to_ascii_lowercase(),
-        if playback { "True" } else { "False" },
-        tile,
-        opts.kernel.name(),
-        anchoring.to_ascii_lowercase(),
-        local_hits
-    );
+    let command = call_text(
+        "alignwave.align",
+        "",
+        &[obj(py, &ra.id)?, obj(py, &rb.id)?],
+        &[
+            ("mode", obj(py, mode_k.name())?),
+            ("matrix", obj(py, &opts.matrix.name)?),
+            ("gap_open", obj(py, from_units(opts.gaps.open as i64))?),
+            ("gap_extend", obj(py, from_units(opts.gaps.extend as i64))?),
+            (
+                "alphabet",
+                obj(py, format!("{alpha:?}").to_ascii_lowercase())?,
+            ),
+            ("playback", obj(py, playback)?),
+            ("tile", obj(py, tile)?),
+            ("kernel", obj(py, opts.kernel.name())?),
+            ("anchoring", obj(py, anchoring.to_ascii_lowercase())?),
+            ("local_hits", obj(py, local_hits)?),
+        ],
+    )?;
 
     let (a, b, opts) = (Arc::new(ra), Arc::new(rb), Arc::new(opts));
     let kept = Kept::default();
