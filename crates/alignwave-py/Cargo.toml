@@ -15,7 +15,10 @@ build = "build.rs"
 publish = false
 
 [lib]
-name = "alignwave"
+# `_alignwave`, the Python extension module's own name (maturin
+# `module-name = "alignwave._alignwave"`); `alignwave` would collide with the
+# CLI binary's output files (cargo warns, e.g. alignwave.pdb on Windows).
+name = "_alignwave"
 crate-type = ["cdylib", "rlib"]
 
 [features]
