@@ -50,6 +50,11 @@ impl Bundle {
     ///
     /// Bytes that are not a zip archive (truncated, garbage) are
     /// `InvalidInput` or `Io`; opening never panics.
+    ///
+    /// Memory: the bundle keeps its own copy of `bytes`, so while the
+    /// caller still holds its buffer the bundle is in memory twice. That
+    /// is harmless natively; in wasm32 (4 GiB at most) it bounds the size
+    /// of a bundle the browser can open (docs/browser.md, "Memory limits").
     pub fn open(bytes: &[u8]) -> Result<Bundle> {
         Bundle::open_limited(bytes, (MAX_ENTRY_BYTES, MAX_DP_ENTRY_BYTES))
     }

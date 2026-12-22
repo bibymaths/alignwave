@@ -806,6 +806,12 @@ async function openBundle(msg: { bytes: Uint8Array; name: string }): Promise<Imp
   } catch (e) {
     if (isFatal(e)) throw e;
     runs = [];
+    // a tile worker failed outside a run's own setup: replace the pool now
+    // and say so (the bundle still opens, without playback)
+    if (e instanceof PoolBrokenError) {
+      dropPool();
+      crash = e.message;
+    }
   }
   return {
     crash,

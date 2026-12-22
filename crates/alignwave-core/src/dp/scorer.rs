@@ -25,6 +25,10 @@ pub struct ResidueScorer<'a> {
 }
 
 impl<'a> ResidueScorer<'a> {
+    /// Builds the profile of `b`: `m.size() × b.len() × 4` bytes, about
+    /// 100 bytes per residue of `b` for a protein matrix (0.5 GB for 5 Mb).
+    /// That bounds the column length in wasm32 (docs/browser.md, "Memory
+    /// limits"); a per-strip profile would lift it.
     pub fn new(a: &'a [u8], b: &'a [u8], m: &'a SubstMatrix) -> ResidueScorer<'a> {
         let n = b.len();
         let bidx: Vec<u8> = b.iter().map(|&c| m.index(c)).collect();
